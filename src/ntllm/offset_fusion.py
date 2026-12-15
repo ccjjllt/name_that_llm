@@ -1,0 +1,1245 @@
+"""Strictly cross-fitted, shrinkage-controlled logit fusion (Blueprint Sec. 6).
+
+All fitters use prompt-grouped 5-fold cross-fitting (GroupKFold on
+``prompts``) to produce honest out-of-fold log-probabilities, and return
+the parameters refitted on all rows for deployment.  Losses are
+class-balanced weighted NLL (weights sum to ``n``) plus an L2 penalty
+``l2 * ||params||^2`` on the stated scale.  ``y`` is an integer code
+array aligned with the columns of the score matrices (string labels are
+mapped by sorted unique order).
+"""
+from __future__ import annotations
+
+import numpy as np
+from scipy.optimize import minimize
+from scipy.special import expit, log_softmax, logsumexp
+
+__all__ = [
+    "fit_stage1_simplex",
+    "apply_stage1_simplex",
+    "fit_simplex_blend",
+    "fit_simplex_global_temp",
+    "apply_simplex_global_temp",
+    "fit_offset_stage",
+    "apply_offset_stage",
+    "fit_family_mass_preserving_offset",
+    "apply_family_mass_preserving_offset",
+    "fit_shared_family_offset",
+    "apply_shared_family_offset",
+    "family_topk_mask",
+    "fit_hierarchical_cnn_gbw",
+    "apply_hierarchical_cnn_gbw",
+    "fit_hierarchical_cnn_gbw_nested_cv",
+    "GBW_LAMBDA_GRID",
+    "combine_three_branches",
+    "fit_group_residual_gate",
+    "apply_group_residual_gate",
+]
+
+
+# ----------------------------------------------------------------------
+# Shared helpers
+# ----------------------------------------------------------------------
+def _encode_y(y, C):
+    arr = np.asarray(y)
+    if arr.dtype.kind in "iub":
+        codes = arr.astype(np.int64).ravel()
+    elif arr.dtype.kind == "f" and np.isfinite(arr).all() and (arr == np.round(arr)).all():
+        codes = arr.astype(np.int64).ravel()
+    else:
+        _, codes = np.unique(arr.ravel(), return_inverse=True)
+        codes = np.asarray(codes).ravel().astype(np.int64)
+    if codes.size == 0 or codes.min() < 0 or codes.max() >= C:
+        raise ValueError(f"y codes must lie in [0, {C})")
+    return codes
+
+
+def _balanced_weights(codes, C, balanced=True):
+    n = codes.size
+    if not balanced:
+        return np.ones(n, dtype=np.float64)
+    counts = np.bincount(codes, minlength=C).astype(np.float64)
+    present = int((counts > 0).sum())
+    return n / (present * counts[codes])
+
+
+def _group_folds(prompts, n, n_splits=5):
+    if prompts is None:
+        return []
+    arr = np.asarray(prompts).ravel()
+    if arr.size != n or np.unique(arr).size < 2:
+        return []
+    from sklearn.model_selection import GroupKFold
+    k = int(min(int(n_splits), np.unique(arr).size))
+    gkf = GroupKFold(n_splits=k)
+    return list(gkf.split(np.zeros(n), np.zeros(n), arr))
+
+
+def _as_scores(x, n, C, name):
+    a = np.asarray(x, dtype=np.float64)
+    if a.shape != (n, C):
+        raise ValueError(f"{name} must have shape ({n}, {C}), got {a.shape}")
+    if np.isnan(a).any() or np.isposinf(a).any():
+        raise ValueError(f"{name} must not contain NaN or +inf")
+    return a
+
+
+def _as_feature_matrix(features, n):
+    if hasattr(features, "to_numpy") and hasattr(features, "columns"):
+        X = np.asarray(features.to_numpy(dtype=np.float64))
+    elif isinstance(features, dict):
+        cols = []
+        for value in features.values():
+            a = np.asarray(value, dtype=np.float64)
+            if a.ndim == 1:
+                a = a.reshape(-1, 1)
+            if a.ndim != 2:
+                raise ValueError("each feature entry must be 1-D or 2-D")
+            cols.append(a)
+        if not cols:
+            raise ValueError("features dict is empty")
+        X = np.hstack(cols)
+    else:
+        X = np.asarray(features, dtype=np.float64)
+        if X.ndim == 1:
+            X = X.reshape(-1, 1)
+    if X.ndim != 2 or X.shape[0] != n or not np.isfinite(X).all():
+        raise ValueError(f"features must be a finite (n={n}, F) matrix")
+    return X
+
+
+def _maybe_log_probs(a):
+    """Probability rows -> log-probs; anything else is taken as log-scores."""
+    if (a.min() >= -1e-12 and a.max() <= 1.0 + 1e-9
+            and np.allclose(a.sum(axis=1), 1.0, atol=1e-6)):
+        return np.log(np.clip(a, 1e-300, None))
+    return a
+
+
+def _log_probs_from_scores(a, name="scores"):
+    """Finite (n, C) probs or log-scores -> normalised log-probs."""
+    a = np.asarray(a, dtype=np.float64)
+    if a.ndim != 2:
+        raise ValueError(f"{name} must be a 2-D (n, C) array")
+    if np.isnan(a).any() or np.isposinf(a).any():
+        raise ValueError(f"{name} must not contain NaN or +inf")
+    if (a.min() >= -1e-12 and a.max() <= 1.0 + 1e-9
+            and np.allclose(a.sum(axis=1), 1.0, atol=1e-6)):
+        return np.log(np.clip(a, 1e-300, None))
+    return log_softmax(a, axis=1)
+
+
+def _probs_from_scores(a, name="scores"):
+    return np.exp(_log_probs_from_scores(a, name))
+
+
+# ----------------------------------------------------------------------
+# Stage 1: simplex blend of centred reader log-probs
+# ----------------------------------------------------------------------
+def _centered_stack(oofs_dict):
+    if isinstance(oofs_dict, dict):
+        items = list(oofs_dict.items())
+    else:
+        items = [(str(i), a) for i, a in enumerate(oofs_dict)]
+    if not items:
+        raise ValueError("oofs_dict must contain at least one reader")
+    lps = []
+    shape = None
+    for _, a in items:
+        a = np.asarray(a, dtype=np.float64)
+        if a.ndim != 2:
+            raise ValueError("each reader output must be a 2-D (n, C) array")
+        if shape is None:
+            shape = a.shape
+        elif a.shape != shape:
+            raise ValueError("all reader outputs must share the same (n, C) shape")
+        lp = _maybe_log_probs(a)
+        lps.append(lp - lp.mean(axis=1, keepdims=True))
+    return [k for k, _ in items], np.stack(lps)
+
+
+def _blend_simplex(stack, alpha, temperature):
+    coeff = np.asarray(alpha, dtype=np.float64) / np.asarray(temperature, dtype=np.float64)
+    z = np.einsum("m,mnc->nc", coeff, stack)
+    return log_softmax(z, axis=1)
+
+
+def _fit_simplex_core(stack, codes, weights, ridge_temp):
+    M = stack.shape[0]
+    w = weights / weights.sum()
+    rows = np.arange(codes.size)
+
+    def objective(x):
+        alpha, logT = x[:M], x[M:]
+        z = np.einsum("m,mnc->nc", alpha / np.exp(logT), stack)
+        lp = log_softmax(z, axis=1)
+        return float(-np.sum(w * lp[rows, codes]) + ridge_temp * np.mean(logT ** 2))
+
+    x0 = np.concatenate([np.full(M, 1.0 / M), np.zeros(M)])
+    bounds = [(0.0, 1.0)] * M + [(-2.3, 2.3)] * M
+    res = minimize(objective, x0, method="SLSQP", bounds=bounds,
+                   constraints=[{"type": "eq", "fun": lambda x: x[:M].sum() - 1.0}],
+                   options={"maxiter": 300, "ftol": 1e-12})
+    alpha = np.clip(np.asarray(res.x[:M], dtype=np.float64), 0.0, None)
+    alpha = alpha / alpha.sum() if alpha.sum() > 0 else np.full(M, 1.0 / M)
+    temperature = np.exp(np.clip(np.asarray(res.x[M:], dtype=np.float64), -2.3, 2.3))
+    return alpha, temperature
+
+
+def _fit_simplex_global_core(stack, codes, weights, alpha0=None,
+                             lam_alpha=0.0, ridge_temp=0.0):
+    """One global temperature: z = (1/T) * sum_m alpha_m * centred_m.
+
+    Minimises the *mean* class-balanced NLL plus
+    ``lam_alpha * ||alpha - alpha0||^2 + ridge_temp * log(T)^2``.
+    """
+    M = stack.shape[0]
+    w = weights / weights.sum()
+    if alpha0 is None:
+        a0 = np.full(M, 1.0 / M)
+    else:
+        a0 = np.clip(np.asarray(alpha0, dtype=np.float64).ravel(), 0.0, None)
+        if a0.size != M or a0.sum() <= 0:
+            raise ValueError("alpha0 must be a non-negative vector of length M")
+        a0 = a0 / a0.sum()
+    rows = np.arange(codes.size)
+
+    def objective(x):
+        alpha, logT = x[:M], x[M]
+        z = np.einsum("m,mnc->nc", alpha / np.exp(logT), stack)
+        lp = log_softmax(z, axis=1)
+        pen = float(lam_alpha) * float(np.sum((alpha - a0) ** 2)) \
+            + float(ridge_temp) * float(logT ** 2)
+        return float(-np.sum(w * lp[rows, codes]) + pen)
+
+    x0 = np.concatenate([a0, [0.0]])
+    bounds = [(0.0, 1.0)] * M + [(-2.3, 2.3)]
+    res = minimize(objective, x0, method="SLSQP", bounds=bounds,
+                   constraints=[{"type": "eq", "fun": lambda x: x[:M].sum() - 1.0}],
+                   options={"maxiter": 300, "ftol": 1e-12})
+    alpha = np.clip(np.asarray(res.x[:M], dtype=np.float64), 0.0, None)
+    alpha = alpha / alpha.sum() if alpha.sum() > 0 else a0.copy()
+    temperature = float(np.exp(np.clip(res.x[M], -2.3, 2.3)))
+    return alpha, temperature
+
+
+def apply_stage1_simplex(oofs_dict, alpha, temperature):
+    _, stack = _centered_stack(oofs_dict)
+    return _blend_simplex(stack, np.asarray(alpha, dtype=np.float64),
+                           np.asarray(temperature, dtype=np.float64))
+
+
+def fit_stage1_simplex(oofs_dict, y, prompts, ridge_temp=0.05, n_splits=5,
+                       class_balanced=True, single_temp=True, alpha0=None,
+                       lam_alpha=0.0):
+    """Temperature-calibrated simplex blend of centred Stage-1 log-probs.
+
+    ``oofs_dict`` maps reader name -> (n, C) log-probs; each is row-centred
+    and blended as ``z = sum_m alpha_m * centred_m / T_m`` with
+    ``alpha >= 0``, ``sum alpha = 1`` (SLSQP on the mean class-balanced
+    NLL).  With ``single_temp=True`` (default; Codex Sec. 2.1A) there is a
+    single global ``T`` instead of the redundant per-reader ``T_m`` (only
+    ``alpha_m / T_m`` enters the prediction), plus the optional prior
+    shrinkage ``lam_alpha * ||alpha - alpha0||^2`` (``alpha0`` defaults to
+    uniform).  ``single_temp=False`` restores the legacy per-reader
+    temperatures with ``ridge_temp * mean(log T)^2``.
+    Returns ``(alpha, temperature, oof_lp)``: ``temperature`` is a float
+    when ``single_temp`` else an array aligned with ``list(oofs_dict)``;
+    parameters are refitted on all rows and ``oof_lp`` is prompt-grouped
+    cross-fitted (in-sample blend if fewer than two prompt groups).
+    """
+    names, stack = _centered_stack(oofs_dict)
+    n, C = stack.shape[1], stack.shape[2]
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match the reader outputs")
+    if single_temp:
+        alpha, temperature = _fit_simplex_global_core(
+            stack, codes, _balanced_weights(codes, C, class_balanced),
+            alpha0=alpha0, lam_alpha=float(lam_alpha), ridge_temp=float(ridge_temp))
+    else:
+        alpha, temperature = _fit_simplex_core(
+            stack, codes, _balanced_weights(codes, C, class_balanced), ridge_temp)
+    oof_lp = _blend_simplex(stack, alpha, temperature)
+    for train_idx, test_idx in _group_folds(prompts, n, n_splits):
+        w_tr = _balanced_weights(codes[train_idx], C, class_balanced)
+        if single_temp:
+            a_tr, t_tr = _fit_simplex_global_core(
+                stack[:, train_idx, :], codes[train_idx], w_tr,
+                alpha0=alpha0, lam_alpha=float(lam_alpha), ridge_temp=float(ridge_temp))
+        else:
+            a_tr, t_tr = _fit_simplex_core(
+                stack[:, train_idx, :], codes[train_idx], w_tr, ridge_temp)
+        oof_lp[test_idx] = _blend_simplex(stack[:, test_idx, :], a_tr, t_tr)
+    return alpha, temperature, oof_lp
+
+
+def fit_simplex_blend(oofs_dict, y, prompts, **kwargs):
+    """Alias of :func:`fit_stage1_simplex` (``single_temp=True`` default)."""
+    return fit_stage1_simplex(oofs_dict, y, prompts, **kwargs)
+
+
+def apply_simplex_global_temp(oofs_dict, alpha, temperature):
+    """Apply a simplex blend with one global ``temperature`` (scalar)."""
+    return apply_stage1_simplex(oofs_dict, alpha, temperature)
+
+
+def fit_simplex_global_temp(oofs_dict, y, prompts, alpha0=None, lam_alpha=0.0,
+                            ridge_temp=0.05, n_splits=5, class_balanced=True,
+                            lam=None):
+    """Simplex blend with a single global temperature $T$.
+
+    $z = (1/T) \\sum_m \\alpha_m z_m$ on row-centred reader log-probs,
+    minimising mean balanced NLL $+\\ \\lambda\\|\\alpha-\\alpha_0\\|_2^2$
+    (``lam_alpha``, alias ``lam``; $\\alpha_0$ defaults to uniform) plus
+    ``ridge_temp * log(T)^2``.  Returns ``(alpha, T, oof_lp)`` with ``T`` a
+    float, prompt-grouped cross-fitted ``oof_lp``.
+    """
+    if lam is not None:
+        lam_alpha = float(lam)
+    return fit_stage1_simplex(
+        oofs_dict, y, prompts, ridge_temp=ridge_temp, n_splits=n_splits,
+        class_balanced=class_balanced, single_temp=True, alpha0=alpha0,
+        lam_alpha=float(lam_alpha))
+
+
+# ----------------------------------------------------------------------
+# Fixed-base conditional offset stage
+# ----------------------------------------------------------------------
+def _allowed_mask(allowed_cols, C):
+    if allowed_cols is None:
+        return np.ones(C, dtype=bool)
+    if isinstance(allowed_cols, (int, np.integer)):
+        allowed_cols = [int(allowed_cols)]
+    arr = np.asarray(allowed_cols)
+    if arr.dtype.kind == "b" and arr.shape == (C,):
+        return arr.copy()
+    mask = np.zeros(C, dtype=bool)
+    cols = arr.ravel().astype(int)
+    if cols.min() < 0 or cols.max() >= C:
+        raise ValueError(f"allowed_cols indices must lie in [0, {C})")
+    mask[cols] = True
+    return mask
+
+
+def _fit_offset_core(base, X, codes, weights, mask, l2):
+    n, C = base.shape
+    F = X.shape[1]
+    cols = np.flatnonzero(mask)
+    rows = np.arange(n)
+
+    def fun_grad(wflat):
+        Wsub = wflat.reshape(F, cols.size)
+        Z = base.copy()
+        Z[:, cols] += X @ Wsub
+        lp = log_softmax(Z, axis=1)
+        loss = float(weights @ (-lp[rows, codes]) + l2 * np.sum(Wsub ** 2))
+        D = np.exp(lp)
+        D[rows, codes] -= 1.0
+        D *= weights[:, None]
+        grad = X.T @ D[:, cols] + 2.0 * l2 * Wsub
+        return loss, grad.ravel()
+
+    res = minimize(fun_grad, np.zeros(F * cols.size), jac=True, method="L-BFGS-B",
+                   options={"maxiter": 300})
+    W = np.zeros((F, C), dtype=np.float64)
+    W[:, cols] = np.asarray(res.x, dtype=np.float64).reshape(F, cols.size)
+    return W
+
+
+def apply_offset_stage(base_lp, features, W):
+    base = np.asarray(base_lp, dtype=np.float64)
+    X = _as_feature_matrix(features, base.shape[0])
+    W = np.asarray(W, dtype=np.float64)
+    return log_softmax(base + X @ W, axis=1)
+
+
+def fit_offset_stage(base_lp, features, y, prompts, allowed_cols=None, l2=10.0,
+                     class_balanced=True, lam=None):
+    """Fixed-base conditional offset ``log p ~ base_lp + X W``.
+
+    ``W`` (returned full-size, shape ``(F, C)``) is nonzero only on the
+    class columns in ``allowed_cols`` (indices, or a bool mask of length
+    ``C``; default all classes).  Trained by L-BFGS on the (class-balanced,
+    weights sum to ``n``) NLL plus ``l2 * ||W_allowed||_F^2``, with the base
+    coefficient fixed at 1.  Returns ``(W, oof_lp)`` with ``oof_lp``
+    cross-fitted by prompt groups.
+
+    Ridge scaling (Codex Sec. 2.4): legacy ``l2`` multiplies the *summed*
+    loss.  If ``lam`` is given it is on the *mean*-loss scale and the
+    effective penalty per fit is ``l2 = n_train * lam`` (``n_train`` is
+    the full row count for the refit and the fold-train count inside
+    cross-fitting), overriding ``l2``.
+    """
+    base = np.asarray(base_lp, dtype=np.float64)
+    if base.ndim != 2:
+        raise ValueError("base_lp must be a 2-D (n, C) array")
+    n, C = base.shape
+    X = _as_feature_matrix(features, n)
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match base_lp")
+    mask = _allowed_mask(allowed_cols, C)
+
+    def _l2_for(n_train):
+        return float(lam) * int(n_train) if lam is not None else float(l2)
+
+    W = _fit_offset_core(base, X, codes, _balanced_weights(codes, C, class_balanced),
+                         mask, _l2_for(n))
+    oof_lp = apply_offset_stage(base, X, W)
+    for train_idx, test_idx in _group_folds(prompts, n):
+        W_tr = _fit_offset_core(base[train_idx], X[train_idx], codes[train_idx],
+                                _balanced_weights(codes[train_idx], C, class_balanced),
+                                mask, _l2_for(len(train_idx)))
+        oof_lp[test_idx] = log_softmax(base[test_idx] + X[test_idx] @ W_tr, axis=1)
+    return W, oof_lp
+
+
+# ----------------------------------------------------------------------
+# Family-mass-preserving intra-family offset
+# ----------------------------------------------------------------------
+def _is_collection(v):
+    return isinstance(v, (list, tuple, np.ndarray)) and not isinstance(v, (str, bytes))
+
+
+def _parse_families(family_cols, C):
+    families, mode = [], None
+    if isinstance(family_cols, dict):
+        mode = "dict"
+        items = list(family_cols.items())
+    elif isinstance(family_cols, np.ndarray) and family_cols.ndim == 1 and family_cols.size == C \
+            and family_cols.dtype.kind not in "f":
+        mode = "id"
+        items = []
+        seen = {}
+        for c, fid in enumerate(family_cols):
+            key = fid.item() if hasattr(fid, "item") else fid
+            if key not in seen:
+                seen[key] = len(items)
+                items.append((key, []))
+            items[seen[key]][1].append(c)
+    elif _is_collection(family_cols):
+        seq = list(family_cols)
+        if len(seq) == C and all(not _is_collection(v) for v in seq):
+            mode = "id"
+            items, seen = [], {}
+            for c, fid in enumerate(seq):
+                key = fid.item() if hasattr(fid, "item") else fid
+                if key not in seen:
+                    seen[key] = len(items)
+                    items.append((key, []))
+                items[seen[key]][1].append(c)
+        elif all(_is_collection(v) for v in seq):
+            mode = "list"
+            items = [(i, [int(c) for c in v]) for i, v in enumerate(seq)]
+        elif seq and all(isinstance(v, (int, np.integer)) for v in seq):
+            mode = "list"
+            items = [(0, [int(c) for c in seq])]
+        else:
+            raise ValueError("family_cols must be a dict, a list of column lists, "
+                             "or a per-class family-id array")
+    else:
+        raise ValueError("family_cols must be a dict, a list of column lists, "
+                         "or a per-class family-id array")
+    used = np.zeros(C, dtype=bool)
+    for key, cols in items:
+        cols = [int(c) for c in cols]
+        if not cols or min(cols) < 0 or max(cols) >= C or used[cols].any():
+            raise ValueError("families must be non-empty, disjoint, in-range column sets")
+        used[cols] = True
+        families.append((key, cols))
+    return families, mode
+
+
+def _format_betas(beta_vec, families, mode):
+    if mode == "list":
+        return np.asarray(beta_vec, dtype=np.float64)
+    return {key: float(beta_vec[i]) for i, (key, _) in enumerate(families)}
+
+
+def _beta_vector(betas, families):
+    if isinstance(betas, dict):
+        return np.array([float(betas[key]) for key, _ in families], dtype=np.float64)
+    vec = np.asarray(betas, dtype=np.float64).ravel()
+    if vec.size != len(families):
+        raise ValueError("betas length must match the number of families")
+    return vec
+
+
+def _family_apply_logp(base_lp, delta, beta_vec, families):
+    base_logp = log_softmax(np.asarray(base_lp, dtype=np.float64), axis=1)
+    delta = np.asarray(delta, dtype=np.float64)
+    out = base_logp.copy()
+    for f, (_, cols) in enumerate(families):
+        if len(cols) <= 1:
+            continue
+        cols_arr = np.asarray(cols)
+        log_num = base_logp[:, cols_arr] + beta_vec[f] * delta[:, cols_arr]
+        log_mass = logsumexp(base_logp[:, cols_arr], axis=1)
+        out[:, cols_arr] = (log_mass[:, None] + log_num
+                            - logsumexp(log_num, axis=1)[:, None])
+    return out
+
+
+def _fit_family_core(base_lp, delta, codes, weights, families, l2):
+    rows = np.arange(codes.size)
+
+    def objective(beta):
+        lp = _family_apply_logp(base_lp, delta, beta, families)
+        return float(weights @ (-lp[rows, codes]) + l2 * np.sum(beta ** 2))
+
+    res = minimize(objective, np.zeros(len(families)), method="L-BFGS-B",
+                   bounds=[(-20.0, 20.0)] * len(families), options={"maxiter": 200})
+    return np.asarray(res.x, dtype=np.float64)
+
+
+def apply_family_mass_preserving_offset(base_lp, expert_delta, betas, family_cols):
+    """Apply ``p'_c = P_f p_c exp(beta_f d_c) / sum_{d in f} p_d exp(beta_f d_d)``."""
+    base = np.asarray(base_lp, dtype=np.float64)
+    families, _ = _parse_families(family_cols, base.shape[1])
+    return _family_apply_logp(base, expert_delta, _beta_vector(betas, families), families)
+
+
+def fit_family_mass_preserving_offset(base_lp, expert_delta, y, prompts, family_cols,
+                                      l2=5.0, class_balanced=True):
+    """Learn one ``beta_f`` per family; cross-family mass is preserved exactly.
+
+    ``family_cols`` is a dict ``{family: [class cols]}``, a list of column
+    lists, or a per-class family-id array.  Returns ``(betas, oof_lp)`` where
+    ``betas`` is a dict keyed by family (dict/id input) or a float array
+    aligned with the list of families, refitted on all rows; ``oof_lp`` is
+    prompt-group cross-fitted.
+    """
+    base_raw = np.asarray(base_lp, dtype=np.float64)
+    if base_raw.ndim != 2:
+        raise ValueError("base_lp must be a 2-D (n, C) array")
+    base = _as_scores(base_raw, base_raw.shape[0], base_raw.shape[1], "base_lp")
+    n, C = base.shape
+    delta = _as_scores(expert_delta, n, C, "expert_delta")
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match base_lp")
+    families, mode = _parse_families(family_cols, C)
+    beta = _fit_family_core(base, delta, codes,
+                            _balanced_weights(codes, C, class_balanced), families, float(l2))
+    oof_lp = _family_apply_logp(base, delta, beta, families)
+    for train_idx, test_idx in _group_folds(prompts, n):
+        beta_tr = _fit_family_core(base[train_idx], delta[train_idx], codes[train_idx],
+                                   _balanced_weights(codes[train_idx], C, class_balanced),
+                                   families, float(l2))
+        oof_lp[test_idx] = _family_apply_logp(base[test_idx], delta[test_idx], beta_tr, families)
+    return _format_betas(beta, families, mode), oof_lp
+
+
+# ----------------------------------------------------------------------
+# Deployment top-k replay mask and shared-coefficient family offset
+# (Codex Sec. 2.1D / 2.2)
+# ----------------------------------------------------------------------
+def family_topk_mask(base_probs, family_cols, topk=3):
+    """Exact deployment top-k family-route replay mask $M_{iF}$.
+
+    $M_{iF} = 1\\{F \\cap \\mathrm{TopK}(p_i^{pre}) \\ne \\emptyset\\}$ for
+    each family in ``family_cols`` (parsed as in
+    :func:`fit_family_mass_preserving_offset`).  Ties are broken by the
+    lower column index (stable descending sort), matching a deterministic
+    deployment replay; ``base_probs`` may equally be log-probs/log-scores
+    (ordering is what matters).  Returns a bool ``(n, F)`` array aligned
+    with the parsed family order.
+    """
+    scores = np.asarray(base_probs, dtype=np.float64)
+    if scores.ndim != 2:
+        raise ValueError("base_probs must be a 2-D (n, C) array")
+    n, C = scores.shape
+    k = int(topk)
+    if k < 1 or k > C:
+        raise ValueError(f"topk must lie in [1, {C}]")
+    families, _ = _parse_families(family_cols, C)
+    top = np.argsort(-scores, axis=1, kind="stable")[:, :k]
+    mask = np.zeros((n, len(families)), dtype=bool)
+    for f, (_, cols) in enumerate(families):
+        mask[:, f] = np.isin(top, np.asarray(cols)).any(axis=1)
+    return mask
+
+
+def _shared_beta_vector(betas):
+    if isinstance(betas, dict):
+        try:
+            beta_l = betas["beta_L"] if "beta_L" in betas else betas["L"]
+            beta_c = betas["beta_C"] if "beta_C" in betas else betas["C"]
+        except KeyError as exc:
+            raise ValueError("betas dict must contain beta_L/L and beta_C/C") from exc
+        return np.array([float(beta_l), float(beta_c)], dtype=np.float64)
+    vec = np.asarray(betas, dtype=np.float64).ravel()
+    if vec.size != 2:
+        raise ValueError("betas must be (beta_L, beta_C) or a dict with those keys")
+    return vec
+
+
+def _shared_mask(mask, n, C, families):
+    """Normalise a route mask to ('family', (n,F) bool) or ('cols', (n,C))."""
+    F = len(families)
+    if mask is None:
+        return "family", np.ones((n, F), dtype=bool)
+    if isinstance(mask, dict):
+        fam_mask = np.zeros((n, F), dtype=bool)
+        for f, (key, _) in enumerate(families):
+            if key not in mask and str(key) not in mask:
+                raise ValueError("route mask dict must cover every family")
+            v = np.asarray(mask[key] if key in mask else mask[str(key)])
+            fam_mask[:, f] = v.ravel().astype(bool) if v.ndim == 1 else v.any(axis=1)
+        return "family", fam_mask
+    arr = np.asarray(mask)
+    if arr.dtype.kind != "b":
+        arr = arr.astype(bool)
+    if arr.shape == (n, F):
+        return "family", arr.copy()
+    if arr.shape == (n, C):
+        return "cols", arr.copy()
+    if arr.shape == (F,):
+        return "family", np.broadcast_to(arr, (n, F)).copy()
+    if arr.shape == (n,):
+        return "family", np.broadcast_to(arr[:, None], (n, F)).copy()
+    raise ValueError(f"mask must have shape (n, F)=({n}, {F}) or (n, C)=({n}, {C})")
+
+
+def _slice_shared_mask(mask_info, idx):
+    # _shared_mask always materialises a leading row axis of length n.
+    kind, arr = mask_info
+    return kind, arr[np.asarray(idx)]
+
+
+def _shared_family_apply_logp(base_lp, ll_delta, cnn_delta, beta_vec,
+                              families, mask_info):
+    """$p'_c=P(F)p_c\\exp(M_F d_c)/\\sum_{j\\in F}p_j\\exp(M_F d_j)$ per family.
+
+    ``d = beta_L * ll + beta_C * cnn`` with coefficients shared across all
+    families.  A ('cols') mask instead renormalises only over the computed
+    candidate subset of each family (inactives keep their base mass).
+    """
+    kind, mask = mask_info
+    base_logp = _log_probs_from_scores(base_lp, "base_lp")
+    p = np.exp(base_logp)
+    d = float(beta_vec[0]) * np.asarray(ll_delta, dtype=np.float64) \
+        + float(beta_vec[1]) * np.asarray(cnn_delta, dtype=np.float64)
+    out = p.copy()
+    for f, (_, cols) in enumerate(families):
+        if len(cols) <= 1:
+            continue
+        cols_arr = np.asarray(cols, dtype=np.int64)
+        if kind == "family":
+            active = mask[:, f]
+            if not active.any():
+                continue
+            sub_p = p[np.ix_(active, cols_arr)]
+            sub_d = d[np.ix_(active, cols_arr)]
+            mass = sub_p.sum(axis=1, keepdims=True)
+            wgt = sub_p * np.exp(sub_d - sub_d.max(axis=1, keepdims=True))
+            denom = wgt.sum(axis=1, keepdims=True)
+            new = np.where(denom > 0, mass * wgt / np.where(denom > 0, denom, 1.0), sub_p)
+            out[np.ix_(active, cols_arr)] = new
+        else:
+            for i in np.flatnonzero(mask[:, cols_arr].any(axis=1)):
+                act = cols_arr[mask[i, cols_arr]]
+                if act.size <= 1:
+                    continue
+                sub_p = p[i, act]
+                mass = float(sub_p.sum())
+                if mass <= 0:
+                    continue
+                wgt = sub_p * np.exp(d[i, act] - d[i, act].max())
+                denom = float(wgt.sum())
+                if denom > 0:
+                    out[i, act] = mass * wgt / denom
+    out = np.clip(out, 0.0, None)
+    rows = out.sum(axis=1, keepdims=True)
+    out = out / np.where(rows > 0, rows, 1.0)
+    return np.log(np.clip(out, 1e-300, None))
+
+
+def apply_shared_family_offset(base_lp, ll_delta, cnn_delta, betas, family_cols,
+                               mask=None, route_mask=None):
+    """Shared ``(beta_L, beta_C)`` mass-preserving family offset (Sec. 2.1D).
+
+    $d^F_{ic} = \\beta_L \\widetilde{LL}_{ic} + \\beta_C \\widetilde z^{CNN}_{ic}$
+    is shared across the given families (Claude/GPT/Gemini); the family
+    mass $P_i(F)$ is preserved exactly when ``mask`` is None or a
+    family-level ``(n, F)`` route mask (see :func:`family_topk_mask`).
+    Inputs LL/CNN deltas should already be within-family centred and
+    scaled on the training fold.  ``betas`` is ``(beta_L, beta_C)`` or a
+    dict ``{"beta_L": ..., "beta_C": ...}``.  Returns log-probs.
+    """
+    if route_mask is not None:
+        mask = route_mask
+    base = np.asarray(base_lp, dtype=np.float64)
+    if base.ndim != 2:
+        raise ValueError("base_lp must be a 2-D (n, C) array")
+    n, C = base.shape
+    ll = _as_scores(ll_delta, n, C, "ll_delta")
+    cnn = _as_scores(cnn_delta, n, C, "cnn_delta")
+    families, _ = _parse_families(family_cols, C)
+    return _shared_family_apply_logp(
+        base, ll, cnn, _shared_beta_vector(betas), families,
+        _shared_mask(mask, n, C, families))
+
+
+def _fit_shared_family_core(base_logp, ll, cnn, codes, weights, families,
+                            mask_info, l2):
+    rows = np.arange(codes.size)
+
+    def objective(beta):
+        lp = _shared_family_apply_logp(base_logp, ll, cnn, beta, families, mask_info)
+        return float(weights @ (-lp[rows, codes]) + float(l2) * np.sum(beta ** 2))
+
+    res = minimize(objective, np.zeros(2), method="L-BFGS-B",
+                   bounds=[(-20.0, 20.0)] * 2, options={"maxiter": 200})
+    return np.asarray(res.x, dtype=np.float64)
+
+
+def fit_shared_family_offset(base_lp, ll_delta, cnn_delta, y, prompts, family_cols,
+                             mask=None, route_mask=None, l2=5.0, lam=None,
+                             class_balanced=True):
+    """Fit shared ``(beta_L, beta_C)`` across families (Codex Sec. 2.1D).
+
+    Only routed rows/families receive an offset (``mask`` as in
+    :func:`apply_shared_family_offset`); unrouted entries keep the base
+    prediction exactly.  Loss is the class-balanced (weights sum to ``n``)
+    NLL plus ``l2 * (beta_L^2 + beta_C^2)``; with ``lam`` instead, the
+    penalty is on the mean-loss scale, ``l2 = n_train * lam`` per fit.
+    Returns ``(betas, oof_lp)`` where ``betas = np.array([beta_L, beta_C])``
+    refitted on all rows; ``oof_lp`` is prompt-group cross-fitted.
+    """
+    if route_mask is not None:
+        mask = route_mask
+    base_raw = np.asarray(base_lp, dtype=np.float64)
+    if base_raw.ndim != 2:
+        raise ValueError("base_lp must be a 2-D (n, C) array")
+    base_logp = _log_probs_from_scores(
+        _as_scores(base_raw, base_raw.shape[0], base_raw.shape[1], "base_lp"), "base_lp")
+    n, C = base_logp.shape
+    ll = _as_scores(ll_delta, n, C, "ll_delta")
+    cnn = _as_scores(cnn_delta, n, C, "cnn_delta")
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match base_lp")
+    families, _ = _parse_families(family_cols, C)
+    mask_info = _shared_mask(mask, n, C, families)
+
+    def _l2_for(n_train):
+        return float(lam) * int(n_train) if lam is not None else float(l2)
+
+    beta = _fit_shared_family_core(
+        base_logp, ll, cnn, codes, _balanced_weights(codes, C, class_balanced),
+        families, mask_info, _l2_for(n))
+    oof_lp = _shared_family_apply_logp(base_logp, ll, cnn, beta, families, mask_info)
+    for train_idx, test_idx in _group_folds(prompts, n):
+        beta_tr = _fit_shared_family_core(
+            base_logp[train_idx], ll[train_idx], cnn[train_idx], codes[train_idx],
+            _balanced_weights(codes[train_idx], C, class_balanced),
+            families, _slice_shared_mask(mask_info, train_idx), _l2_for(len(train_idx)))
+        oof_lp[test_idx] = _shared_family_apply_logp(
+            base_logp[test_idx], ll[test_idx], cnn[test_idx], beta_tr, families,
+            _slice_shared_mask(mask_info, test_idx))
+    return beta, oof_lp
+
+
+def fit_shared_coefficient_family_offset(*args, **kwargs):
+    """Alias of :func:`fit_shared_family_offset`."""
+    return fit_shared_family_offset(*args, **kwargs)
+
+
+# ----------------------------------------------------------------------
+# Gated group-residual fusion
+# ----------------------------------------------------------------------
+def _fit_gate_core(base, delta_score, X, codes, weights, l2):
+    rows = np.arange(codes.size)
+    penalty_mask = (X.std(axis=0) > 1e-12).astype(np.float64) if X.shape[1] else np.zeros(0)
+
+    def fun_grad(w):
+        gate = expit(X @ w)
+        Z = base + gate[:, None] * delta_score
+        lp = log_softmax(Z, axis=1)
+        loss = float(weights @ (-lp[rows, codes]) + l2 * np.sum(penalty_mask * w ** 2))
+        D = np.exp(lp)
+        D[rows, codes] -= 1.0
+        D *= weights[:, None]
+        d_gate = gate * (1.0 - gate) * np.sum(D * delta_score, axis=1)
+        grad = X.T @ d_gate + 2.0 * l2 * penalty_mask * w
+        return loss, grad
+
+    res = minimize(fun_grad, np.zeros(X.shape[1]), jac=True, method="L-BFGS-B",
+                   options={"maxiter": 300})
+    return np.asarray(res.x, dtype=np.float64)
+
+
+def apply_group_residual_gate(base_lp, group_lp, meta_feats, w, single_lp=None):
+    """``z1 = base + sigma(w^T m) (group - single)``; single defaults to base."""
+    base = np.asarray(base_lp, dtype=np.float64)
+    group = np.asarray(group_lp, dtype=np.float64)
+    single = base if single_lp is None else np.asarray(single_lp, dtype=np.float64)
+    X = _as_feature_matrix(meta_feats, base.shape[0])
+    gate = expit(X @ np.asarray(w, dtype=np.float64))
+    return log_softmax(base + gate[:, None] * (group - single), axis=1)
+
+
+def fit_group_residual_gate(base_lp, group_lp, meta_feats, y, prompts, l2=10.0,
+                            class_balanced=True, single_lp=None):
+    """Gated residual fusion ``z^(1) = z^(0) + sigma(w^T m)(z_group - z_single)``.
+
+    ``z_single`` is ``single_lp`` if given, else ``base_lp`` (the Stage-1
+    single-reader blend).  ``meta_feats`` should include a constant column
+    for the gate intercept (constant columns are exempt from the L2
+    penalty).  Returns ``(w, oof_lp)`` with ``oof_lp`` prompt-group
+    cross-fitted.
+    """
+    base = np.asarray(base_lp, dtype=np.float64)
+    if base.ndim != 2:
+        raise ValueError("base_lp must be a 2-D (n, C) array")
+    n, C = base.shape
+    group = _as_scores(group_lp, n, C, "group_lp")
+    single = base if single_lp is None else _as_scores(single_lp, n, C, "single_lp")
+    delta_score = group - single
+    X = _as_feature_matrix(meta_feats, n)
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match base_lp")
+    w = _fit_gate_core(base, delta_score, X, codes,
+                       _balanced_weights(codes, C, class_balanced), float(l2))
+    oof_lp = apply_group_residual_gate(base, group, X, w, single_lp=single)
+    for train_idx, test_idx in _group_folds(prompts, n):
+        w_tr = _fit_gate_core(base[train_idx], delta_score[train_idx], X[train_idx],
+                              codes[train_idx],
+                              _balanced_weights(codes[train_idx], C, class_balanced),
+                              float(l2))
+        gate = expit(X[test_idx] @ w_tr)
+        oof_lp[test_idx] = log_softmax(
+            base[test_idx] + gate[:, None] * delta_score[test_idx], axis=1)
+    return w, oof_lp
+
+
+# ----------------------------------------------------------------------
+# Hierarchical 3-parameter CNN update (Codex Sec. 1.2) and three-branch
+# convex combination (Sec. 2.3)
+# ----------------------------------------------------------------------
+def _gbw_grid():
+    grid = []
+    for lam_g in (1e-4, 1e-3, 1e-2, 1e-1):
+        for ratio_b in (1.0, 10.0, np.inf):
+            lam_b = np.inf if np.isinf(ratio_b) else lam_g * ratio_b
+            for ratio_w in (1.0, 10.0, np.inf):
+                lam_w = np.inf if (np.isinf(lam_b) or np.isinf(ratio_w)) \
+                    else lam_b * ratio_w
+                combo = (float(lam_g), float(lam_b), float(lam_w))
+                if combo not in grid:
+                    grid.append(combo)
+    return tuple(grid)
+
+
+GBW_LAMBDA_GRID = _gbw_grid()
+
+
+def _as_col_list(v):
+    if isinstance(v, (int, np.integer)):
+        return [int(v)]
+    arr = np.asarray(v)
+    if arr.ndim == 0:
+        return [int(arr)]
+    return [int(c) for c in arr.ravel()]
+
+
+def _parse_glm_groups(glm_cols, C, families, labels=None):
+    """Return ([glm-main cols], [glm-flash cols]); see fit docstring."""
+    def classify(key, cols):
+        s = str(key).lower()
+        return ("flash", cols) if ("flash" in s and "glm" in s) else ("main", cols)
+
+    main, flash = [], []
+    if glm_cols is None:
+        if labels is not None:
+            labs = list(labels)
+            if len(labs) != C:
+                raise ValueError("labels length must match the number of classes")
+            for c, lab in enumerate(labs):
+                s = str(lab).lower()
+                if "glm" in s:
+                    (flash if "flash" in s else main).append(c)
+            return main, flash
+        for key, cols in families:
+            s = str(key).lower()
+            if "glm" in s:
+                (flash if "flash" in s else main).extend(cols)
+        return main, flash
+    if isinstance(glm_cols, dict):
+        for key, cols in glm_cols.items():
+            kind, cl = classify(key, _as_col_list(cols))
+            (flash if kind == "flash" else main).extend(cl)
+        return main, flash
+    if isinstance(glm_cols, (list, tuple)) and len(glm_cols) == 2 \
+            and all(_is_collection(v) or isinstance(v, (int, np.integer))
+                    for v in glm_cols):
+        return _as_col_list(glm_cols[0]), _as_col_list(glm_cols[1])
+    return _as_col_list(glm_cols), []
+
+
+# Sorted-label 18-class default (np.unique order of the train models):
+# Claude x5, Gemini x4, GLM-5.3, GLM-5.3-Flash, GPT x5, Kimi, Qwen.
+_GBW_DEFAULT18_FAMILIES = {
+    "Claude": [0, 1, 2, 3, 4],
+    "Gemini": [5, 6, 7, 8],
+    "GLM": [9],
+    "GLM-5.3-Flash": [10],
+    "GPT": [11, 12, 13, 14, 15],
+    "Kimi": [16],
+    "Qwen": [17],
+}
+
+
+def _gbw_levels(C, family_cols, glm_cols, labels=None, glm_groups=None):
+    """Tree levels [G, B, W]; each level is [(parent_cols, [child_cols])]."""
+    if glm_groups is not None:
+        glm_cols = glm_groups
+    if family_cols is None and glm_cols is None and labels is None and C == 18:
+        family_cols = dict(_GBW_DEFAULT18_FAMILIES)
+        glm_cols = ([9], [10])
+    if family_cols is None and labels is not None:
+        fam = {}
+        for c, lab in enumerate(labels):
+            key = str(lab).lower().split("-")[0].split("_")[0]
+            fam.setdefault(key, []).append(c)
+        families = list(fam.items())
+    elif family_cols is None:
+        families = [(c, [c]) for c in range(C)]
+    else:
+        families, _ = _parse_families(family_cols, C)
+    glm_main, glm_flash = _parse_glm_groups(glm_cols, C, families, labels=labels)
+    if set(glm_main) & set(glm_flash) or \
+            any(c < 0 or c >= C for c in glm_main + glm_flash):
+        raise ValueError("glm_cols groups must be disjoint in-range columns")
+    glm_set = set(glm_main) | set(glm_flash)
+    other = [c for c in range(C) if c not in glm_set]
+    g_children = [g for g in (glm_main, glm_flash, other) if g]
+    level_g = [(list(range(C)), g_children)] if len(g_children) > 1 else []
+    b_children, covered = [], set()
+    for _, cols in families:
+        sub = [c for c in cols if c in set(other)]
+        if sub:
+            b_children.append(sub)
+            covered.update(sub)
+    for c in other:
+        if c not in covered:
+            b_children.append([c])
+    level_b = [(other, b_children)] if other and len(b_children) > 1 else []
+    level_w = []
+    for grp in list(b_children) + [g for g in (glm_main, glm_flash) if g]:
+        if len(grp) > 1:
+            level_w.append((list(grp), [[c] for c in grp]))
+    return [level_g, level_b, level_w]
+
+
+def _gbw_beta_vector(betas):
+    if isinstance(betas, dict):
+        def get(*keys):
+            for k in keys:
+                if k in betas:
+                    return float(betas[k])
+            raise ValueError(f"betas dict must contain one of {keys}")
+        vec = np.array([get("beta_G", "G"), get("beta_B", "B"),
+                        get("beta_W", "W")], dtype=np.float64)
+    else:
+        vec = np.asarray(betas, dtype=np.float64).ravel()
+        if vec.size != 3:
+            raise ValueError("betas must be (beta_G, beta_B, beta_W)")
+    if not np.isfinite(vec).all() or (vec < -1e-12).any():
+        raise ValueError("betas must be finite and >= 0")
+    return np.clip(vec, 0.0, None)
+
+
+def _validate_gbw_lambdas(lambdas, lam_g, lam_b, lam_w):
+    if lambdas is not None:
+        vals = tuple(float(v) for v in np.asarray(lambdas, dtype=np.float64).ravel())
+        if len(vals) != 3:
+            raise ValueError("lambdas must be (lambda_G, lambda_B, lambda_W)")
+    else:
+        vals = (float(lam_g), float(lam_b), float(lam_w))
+    if any(np.isnan(v) or v < 0 for v in vals):
+        raise ValueError("lambdas must be >= 0 (inf disables a channel)")
+    if not (vals[0] <= vals[1] <= vals[2]):
+        raise ValueError("lambdas must be ordered: lambda_G <= lambda_B <= lambda_W")
+    return vals
+
+
+def _hier_apply_probs(base_p, cnn_p, beta_vec, levels):
+    out = np.array(base_p, dtype=np.float64, copy=True)
+    for level_idx, parents in enumerate(levels):
+        beta = float(beta_vec[level_idx])
+        if beta == 0.0:
+            continue
+        for parent_cols, children in parents:
+            if len(children) <= 1:
+                continue
+            p_child = np.column_stack(
+                [out[:, ch].sum(axis=1) for ch in children])
+            r_child = np.column_stack(
+                [cnn_p[:, ch].sum(axis=1) for ch in children])
+            r_parent = r_child.sum(axis=1, keepdims=True)
+            sizes = np.array([len(ch) for ch in children], dtype=np.float64)
+            uniform = sizes / float(len(parent_cols))
+            cond_r = np.where(r_parent > 0, r_child / np.where(r_parent > 0, r_parent, 1.0),
+                              uniform[None, :])
+            v = np.log(np.clip(cond_r, 1e-300, None)) - np.log(uniform)[None, :]
+            logits = beta * v
+            exp_w = np.exp(logits - logits.max(axis=1, keepdims=True))
+            unnorm = p_child * exp_w
+            denom = unnorm.sum(axis=1, keepdims=True)
+            p_parent = p_child.sum(axis=1, keepdims=True)
+            new_mass = np.where(denom > 0, p_parent * unnorm / np.where(denom > 0, denom, 1.0),
+                                p_child)
+            ratio = np.where(p_child > 0, new_mass / np.where(p_child > 0, p_child, 1.0), 0.0)
+            for j, ch in enumerate(children):
+                out[:, ch] = out[:, ch] * ratio[:, j:j + 1]
+    return out
+
+
+def _fit_gbw_core(base_p, cnn_p, codes, weights, levels, lambdas):
+    """Mean balanced NLL + sum_h lam_h beta_h^2, beta_h >= 0 (inf -> off)."""
+    w = weights / weights.sum()
+    rows = np.arange(codes.size)
+    active = [h for h, lam in enumerate(lambdas) if np.isfinite(lam)]
+    if not active:
+        return np.zeros(3)
+    lam_arr = np.asarray(lambdas, dtype=np.float64)
+
+    def objective(x):
+        beta = np.zeros(3)
+        beta[active] = x
+        p = _hier_apply_probs(base_p, cnn_p, beta, levels)
+        lp = np.log(np.clip(p, 1e-300, None))
+        pen = float(np.sum(lam_arr[active] * beta[active] ** 2))
+        return float(-np.sum(w * lp[rows, codes]) + pen)
+
+    res = minimize(objective, np.zeros(len(active)), method="L-BFGS-B",
+                   bounds=[(0.0, None)] * len(active), options={"maxiter": 200})
+    beta = np.zeros(3)
+    beta[active] = np.clip(np.asarray(res.x, dtype=np.float64), 0.0, None)
+    return beta
+
+
+def _gbw_probs(base_probs, cnn_probs):
+    base_raw = np.asarray(base_probs, dtype=np.float64)
+    cnn_raw = np.asarray(cnn_probs, dtype=np.float64)
+    if base_raw.ndim != 2 or cnn_raw.shape != base_raw.shape:
+        raise ValueError("base_probs and cnn_probs must be matching (n, C) arrays")
+    n, C = base_raw.shape
+    base_p = _probs_from_scores(_as_scores(base_raw, n, C, "base_probs"), "base_probs")
+    cnn_p = _probs_from_scores(_as_scores(cnn_raw, n, C, "cnn_probs"), "cnn_probs")
+    return base_p, cnn_p, n, C
+
+
+def apply_hierarchical_cnn_gbw(base_probs, cnn_probs, betas, family_cols=None,
+                               glm_cols=None, *, labels=None, glm_groups=None):
+    """Apply the exact 3-parameter tree update (Codex Sec. 1.2).
+
+    $v_{A|P}=\\log r(A|P)-\\log(|A|/|P|)$ and
+    $p'(A|P)\\propto p(A|P)\\exp(\\beta_h v_{A|P})$ per level
+    $h\\in\\{G,B,W\\}$: G = GLM-5.3 / GLM-5.3-Flash / Other, B = the five
+    non-GLM families inside Other, W = authors inside each family.
+    ``betas`` is ``(beta_G, beta_B, beta_W)`` (all ``>= 0``) or a dict with
+    ``beta_G/beta_B/beta_W`` keys.  ``family_cols``/``glm_cols`` follow
+    :func:`fit_hierarchical_cnn_gbw`.  Returns log-probs.
+    """
+    base_p, cnn_p, n, C = _gbw_probs(base_probs, cnn_probs)
+    levels = _gbw_levels(C, family_cols, glm_cols, labels=labels,
+                         glm_groups=glm_groups)
+    p = _hier_apply_probs(base_p, cnn_p, _gbw_beta_vector(betas), levels)
+    return np.log(np.clip(p, 1e-300, None))
+
+
+def fit_hierarchical_cnn_gbw(base_probs, cnn_probs, y, prompts, family_cols=None,
+                             glm_cols=None, *, labels=None, glm_groups=None,
+                             lambdas=None, lam_g=1e-3, lam_b=1e-2, lam_w=1e-1,
+                             class_balanced=True, n_splits=5):
+    """Fit ``(beta_G, beta_B, beta_W)`` for the hierarchical CNN update.
+
+    ``base_probs`` is the fixed PB115-style base $p$, ``cnn_probs`` the
+    18-way CNN $r$ (probabilities or log-scores both accepted).  Only
+    three supervised parameters are learned, minimising mean balanced NLL
+    $+\\lambda_G\\beta_G^2+\\lambda_B\\beta_B^2+\\lambda_W\\beta_W^2$ with
+    $\\beta_h\\ge0$ and ordered $\\lambda_G\\le\\lambda_B\\le\\lambda_W$;
+    a ``lambda_h = inf`` disables that channel exactly (beta fixed at 0).
+
+    Tree specification: ``family_cols`` as in
+    :func:`fit_family_mass_preserving_offset` (all families, or only the
+    non-GLM ones); ``glm_cols`` (alias ``glm_groups``) is either a pair
+    ``(main_cols, flash_cols)``, a dict keyed by GLM/flash names, or a
+    flat column list (main only, no flash split).  If omitted they are
+    inferred from ``labels`` (``glm``/``flash`` substrings, family =
+    prefix before ``-``/``_``), else from GLM keys in a dict
+    ``family_cols``, else the sorted-label 18-class default tree
+    (Claude x5, Gemini x4, GLM-5.3, GLM-5.3-Flash, GPT x5, Kimi, Qwen).
+
+    Returns ``(beta, oof_lp)`` with ``beta`` shape ``(3,)`` ordered
+    ``(G, B, W)`` refitted on all rows; ``oof_lp`` is the prompt-grouped
+    5-fold cross-fitted log-prob (in-sample if <2 prompt groups).  For
+    leakage-strict selection over the preset lambda grid use
+    :func:`fit_hierarchical_cnn_gbw_nested_cv`.
+    """
+    lam_td = _validate_gbw_lambdas(lambdas, lam_g, lam_b, lam_w)
+    base_p, cnn_p, n, C = _gbw_probs(base_probs, cnn_probs)
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match base_probs")
+    levels = _gbw_levels(C, family_cols, glm_cols, labels=labels,
+                         glm_groups=glm_groups)
+    beta = _fit_gbw_core(base_p, cnn_p, codes,
+                         _balanced_weights(codes, C, class_balanced), levels, lam_td)
+    oof_lp = np.log(np.clip(_hier_apply_probs(base_p, cnn_p, beta, levels), 1e-300, None))
+    for train_idx, test_idx in _group_folds(prompts, n, n_splits):
+        beta_tr = _fit_gbw_core(
+            base_p[train_idx], cnn_p[train_idx], codes[train_idx],
+            _balanced_weights(codes[train_idx], C, class_balanced), levels, lam_td)
+        oof_lp[test_idx] = np.log(np.clip(
+            _hier_apply_probs(base_p[test_idx], cnn_p[test_idx], beta_tr, levels),
+            1e-300, None))
+    return beta, oof_lp
+
+
+def _gbw_mean_balanced_nll(lp, codes, C, class_balanced=True):
+    w = _balanced_weights(codes, C, class_balanced)
+    w = w / w.sum()
+    return float(-np.sum(w * lp[np.arange(codes.size), codes]))
+
+
+def fit_hierarchical_cnn_gbw_nested_cv(base_probs, cnn_probs, y, prompts,
+                                       family_cols=None, glm_cols=None, *,
+                                       labels=None, glm_groups=None, grid=None,
+                                       outer_splits=5, inner_splits=4,
+                                       class_balanced=True, one_se=False):
+    """Strict prompt-grouped nested CV over the preset ordered lambda grid.
+
+    Grid: $\\lambda_G\\in\\{10^{-4},10^{-3},10^{-2},10^{-1}\\}$,
+    $\\lambda_B/\\lambda_G\\in\\{1,10,\\infty\\}$,
+    $\\lambda_W/\\lambda_B\\in\\{1,10,\\infty\\}$ ($\\infty$ disables the
+    channel; see ``GBW_LAMBDA_GRID``).  Outer 5-fold / inner 4-fold, all
+    splits by prompt: each outer fold selects lambdas by pooled inner-OOF
+    mean balanced NLL on the outer-train prompts only, refits on
+    outer-train and predicts the untouched outer-test prompts.  With
+    ``one_se=True`` the strongest-shrinkage combo within one standard
+    error (across inner folds) of the best is selected instead.
+    Finally lambdas are re-selected by inner CV on all rows and refit.
+
+    Returns a dict with ``beta`` (deployment fit on all rows),
+    ``oof_lp`` (outer nested OOF log-probs), ``selected_lambdas``,
+    ``outer_selections`` (per-fold lambdas/beta), ``grid``,
+    ``inner_scores`` (final selection scores aligned with ``grid``) and
+    ``levels`` tree description inputs echoed as given.
+    """
+    base_p, cnn_p, n, C = _gbw_probs(base_probs, cnn_probs)
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match base_probs")
+    levels = _gbw_levels(C, family_cols, glm_cols, labels=labels,
+                         glm_groups=glm_groups)
+    combos = [tuple(float(v) for v in c) for c in (grid if grid is not None
+                                                    else GBW_LAMBDA_GRID)]
+    for c in combos:
+        _validate_gbw_lambdas(c, 0.0, 0.0, 0.0)
+    outer = _group_folds(prompts, n, int(outer_splits))
+    if not outer:
+        raise ValueError("nested CV requires at least two prompt groups")
+
+    def inner_select(train_idx):
+        tr = np.asarray(train_idx)
+        inner = _group_folds(np.asarray(prompts).ravel()[tr], tr.size, int(inner_splits))
+        if not inner:
+            raise ValueError("inner CV requires at least two prompt groups in train")
+        pooled_lp = [np.full((tr.size, C), -np.inf) for _ in combos]
+        fold_scores = [[] for _ in combos]
+        for itr_rel, ite_rel in inner:
+            itr, ite = tr[itr_rel], tr[ite_rel]
+            w_tr = _balanced_weights(codes[itr], C, class_balanced)
+            for gi, lam_td in enumerate(combos):
+                b = _fit_gbw_core(base_p[itr], cnn_p[itr], codes[itr], w_tr, levels, lam_td)
+                lp = np.log(np.clip(
+                    _hier_apply_probs(base_p[ite], cnn_p[ite], b, levels), 1e-300, None))
+                pooled_lp[gi][ite_rel] = lp
+                fold_scores[gi].append(
+                    _gbw_mean_balanced_nll(lp, codes[ite], C, class_balanced))
+        scores = [_gbw_mean_balanced_nll(plp, codes[tr], C, class_balanced)
+                  for plp in pooled_lp]
+        best = int(np.argmin(scores))
+        if one_se and len(inner) > 1:
+            fs = np.asarray(fold_scores[best], dtype=np.float64)
+            thresh = scores[best] + float(fs.std(ddof=1) / np.sqrt(fs.size))
+            eligible = [gi for gi, s in enumerate(scores) if s <= thresh]
+            def strength(gi):
+                lam_td = combos[gi]
+                return (sum(np.isinf(v) for v in lam_td), lam_td[2], lam_td[1], lam_td[0])
+            best = max(eligible, key=strength)
+        return combos[best], scores
+
+    oof_lp = np.full((n, C), -np.inf)
+    selections = []
+    for fold, (train_idx, test_idx) in enumerate(outer):
+        lam_td, _ = inner_select(train_idx)
+        beta_tr = _fit_gbw_core(
+            base_p[train_idx], cnn_p[train_idx], codes[train_idx],
+            _balanced_weights(codes[train_idx], C, class_balanced), levels, lam_td)
+        oof_lp[test_idx] = np.log(np.clip(
+            _hier_apply_probs(base_p[test_idx], cnn_p[test_idx], beta_tr, levels),
+            1e-300, None))
+        selections.append({
+            "outer_fold": int(fold),
+            "lambdas": tuple(float(v) for v in lam_td),
+            "lambda_g": float(lam_td[0]), "lambda_b": float(lam_td[1]),
+            "lambda_w": float(lam_td[2]),
+            "beta": beta_tr,
+        })
+    all_idx = np.arange(n)
+    lam_final, final_scores = inner_select(all_idx)
+    beta_final = _fit_gbw_core(
+        base_p, cnn_p, codes, _balanced_weights(codes, C, class_balanced),
+        levels, lam_final)
+    return {
+        "beta": beta_final,
+        "betas": beta_final,
+        "oof_lp": oof_lp,
+        "outer_oof_lp": oof_lp,
+        "selected_lambdas": tuple(float(v) for v in lam_final),
+        "lambda_g": float(lam_final[0]),
+        "lambda_b": float(lam_final[1]),
+        "lambda_w": float(lam_final[2]),
+        "outer_selections": selections,
+        "grid": combos,
+        "inner_scores": [float(s) for s in final_scores],
+        "levels": levels,
+    }
+
+
+def combine_three_branches(s0, s_group, s_dp, rho_g, rho_d):
+    """Non-double-counting convex combination (Codex Sec. 2.3).
+
+    $s=(1-\\rho_G-\\rho_D)s_0+\\rho_G s_G+\\rho_D s_D$ with
+    $\\rho_G,\\rho_D\\ge0$, $\\rho_G+\\rho_D\\le1$, where ``s0`` is the
+    single-row branch, ``s_group`` the group-residual branch and ``s_dp``
+    the injective-DP branch already decoded as $q^{DP}/\\hat\\pi$.
+    Branches may be probabilities or log-probs/log-scores; returns
+    normalised probabilities (rows sum to 1).
+    """
+    rg, rd = float(rho_g), float(rho_d)
+    if not (np.isfinite(rg) and np.isfinite(rd)) or rg < -1e-12 or rd < -1e-12:
+        raise ValueError("rho_g and rho_d must be finite and >= 0")
+    rg, rd = max(rg, 0.0), max(rd, 0.0)
+    if rg + rd > 1.0 + 1e-12:
+        raise ValueError("rho_g + rho_d must be <= 1")
+    rg, rd = min(rg, 1.0), min(rd, 1.0 - rg) if rg + rd > 1.0 else rd
+    p0_raw = np.asarray(s0, dtype=np.float64)
+    if p0_raw.ndim != 2:
+        raise ValueError("branches must be 2-D (n, C) arrays")
+    n, C = p0_raw.shape
+    p0 = _probs_from_scores(_as_scores(p0_raw, n, C, "s0"), "s0")
+    pg = _probs_from_scores(_as_scores(np.asarray(s_group, dtype=np.float64), n, C, "s_group"),
+                            "s_group")
+    pd = _probs_from_scores(_as_scores(np.asarray(s_dp, dtype=np.float64), n, C, "s_dp"),
+                            "s_dp")
+    s = (1.0 - rg - rd) * p0 + rg * pg + rd * pd
+    rows = s.sum(axis=1, keepdims=True)
+    return s / np.where(rows > 0, rows, 1.0)

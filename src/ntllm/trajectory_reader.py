@@ -1,0 +1,956 @@
+"""Token-Level Trajectory Sequence Reader (Codex §5.4).
+
+A small (50k-200k parameter) multi-scale Conv1D sequence model over
+per-token, multi-channel likelihood trajectories. Two modes:
+
+- ``multiclass``: ordinary classification over stacked per-model channels
+  (e.g. 3-way GLM-5.3 / GLM-5.3-Flash / non-GLM, or 18-way over Family-CLM
+  per-author log-likelihood trajectories).
+- ``pairwise``: sibling-pair scoring with an *antisymmetric* head
+  ``D_ab = (f(v_ab) - f(v_ba)) / 2`` so ``D_ba = -D_ab`` exactly, where
+  ``v_ba`` is ``v_ab`` with the two candidates' channels swapped (and
+  difference channels such as ``dlp`` sign-flipped).
+
+Channel builders in this module produce the canonical layouts:
+
+- Pairwise (from aligned per-token arrays of two candidate models):
+  ``[lp_a, lp_b, dlp, ent_a, ent_b, (m2_a, m2_b), (top1_a, top1_b),
+  (z_a, z_b), (logrank_a, logrank_b), pos]`` keeping only channels both
+  models provide. ``z = (lp + ent) / sqrt(max(m2 - ent^2, eps))`` and
+  ``logrank = log1p(rank)`` follow §5.4 and ``glm_paired_features``.
+  IMPORTANT (§5.4 strict requirement 1): per-token channels of two models
+  may only be subtracted position-wise when the tokens are aligned
+  (same-token tokenization, common byte span, or word boundaries). The
+  builders here require equal per-row lengths and raise otherwise; use
+  ``glm_paired_features.aligned_rows`` style checks upstream.
+
+- Stacked multiclass: per-model derived channels concatenated plus ``pos``.
+
+Accepted sequence inputs (``train_and_eval_oof`` / ``predict_logprobs``):
+a list of ``[L_i, C]`` arrays, a packed ``(flat [total, C], offsets)``
+tuple, or a padded ``[N, T, C]`` array together with ``lengths``.
+
+Family-CLM packed inference files (``train_family_clm.py --infer``) use
+keys ``ids, authors, ll [N,K], n_tok [N], traj_offsets [N*K+1],
+traj_lp/traj_ent/traj_top1`` (fp16, row-major over ``(row, author)``);
+``pair_channels_from_clm`` / ``multiclass_channels_from_clm`` convert them.
+GLM cache files (``{tag}_scores.npz`` in the public GLM likelihood cache)
+use ``scores [total, 4]`` = ``(lp, ent, m2, rank)`` plus ``offsets``;
+``load_glm_pair_channels`` reads them.
+
+Training is strict 5-fold ``GroupKFold`` by ``prompt_id`` with an inner
+group split for early stopping (the outer fold is never used for model
+selection), cosine LR schedule, AdamW weight decay, and returns OOF
+log-probabilities plus balanced accuracy / AUC / NLL. Saved reader
+weights are fp16 (well under 1 MB) for instant Kaggle inference via
+``load_reader``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+GLM_COLUMNS = ("lp", "ent", "m2", "rank")
+CLM_COLUMNS = ("lp", "ent", "top1")
+# Canonical derived per-model channels, in builder output order.
+DERIVED_ORDER = ("lp", "ent", "m2", "top1", "z", "logrank")
+
+
+# --------------------------------------------------------------------------
+# Channel derivation and builders
+# --------------------------------------------------------------------------
+
+def _derive_channels(raw, columns):
+    """Per-token dict of derived channels from a ``[L, C]`` raw array."""
+    raw = np.asarray(raw, dtype=np.float64)
+    if raw.ndim != 2 or raw.shape[0] < 1:
+        raise ValueError(f"Expected a nonempty [L, C] array, got shape {raw.shape}.")
+    if len(columns) != raw.shape[1]:
+        raise ValueError(f"columns {columns} do not match array width {raw.shape[1]}.")
+    col = {name: i for i, name in enumerate(columns)}
+    out = {}
+    for name in ("lp", "ent", "m2", "top1"):
+        if name in col:
+            out[name] = raw[:, col[name]]
+    if "z" in col:
+        out["z"] = raw[:, col["z"]]
+    elif {"lp", "ent", "m2"} <= col.keys():
+        lp, ent, m2 = raw[:, col["lp"]], raw[:, col["ent"]], raw[:, col["m2"]]
+        out["z"] = np.clip((lp + ent) / np.sqrt(np.maximum(m2 - ent ** 2, 1e-6)), -10.0, 10.0)
+    if "rank" in col:
+        out["logrank"] = np.log1p(np.maximum(raw[:, col["rank"]], 0.0))
+    if "logrank" in col:
+        out["logrank"] = raw[:, col["logrank"]]
+    if "lp" not in out:
+        raise ValueError("Per-token arrays must provide an 'lp' channel.")
+    return out
+
+
+def _pos(length):
+    return np.linspace(0.0, 1.0, length) if length > 1 else np.zeros(1)
+
+
+def build_pair_channels(seqs_a, seqs_b, columns_a=GLM_COLUMNS, columns_b=None,
+                        channels=DERIVED_ORDER):
+    """Build antisymmetric pair sequences ``v_ab`` from two aligned models.
+
+    ``seqs_a`` / ``seqs_b`` are lists of ``[L_i, C]`` per-token arrays with
+    equal lengths per row (aligned-token prerequisite, see module docstring).
+    Returns ``(seqs, channel_names, swap_pairs, flip_channels)`` where
+    ``swap_pairs`` are ``(idx_a, idx_b)`` channel pairs to exchange and
+    ``flip_channels`` (the ``dlp`` channel) must be negated under swapping.
+    """
+    if columns_b is None:
+        columns_b = columns_a
+    if len(seqs_a) != len(seqs_b) or not seqs_a:
+        raise ValueError("Pair builders need equal, nonempty row lists for both models.")
+    rows_a = [_derive_channels(s, columns_a) for s in seqs_a]
+    rows_b = [_derive_channels(s, columns_b) for s in seqs_b]
+    avail = [c for c in channels
+             if all(c in ra and c in rb for ra, rb in zip(rows_a, rows_b))]
+    names, swap_pairs, flip_channels = [], [], []
+    seqs = []
+    for ra, rb in zip(rows_a, rows_b):
+        length = len(ra["lp"])
+        if len(rb["lp"]) != length:
+            raise ValueError("Candidate token sequences are not aligned (different lengths); "
+                             "align by shared token / byte span before pairing.")
+        cols = []
+        for ch in avail:
+            cols.append(ra[ch]); cols.append(rb[ch])
+            if ch == "lp":
+                cols.append(ra[ch] - rb[ch])
+        cols.append(_pos(length))
+        seqs.append(np.stack(cols, axis=1).astype(np.float32))
+    # Channel bookkeeping (independent of rows).
+    for ch in avail:
+        ia = len(names); names.append(f"{ch}_a")
+        ib = len(names); names.append(f"{ch}_b")
+        swap_pairs.append((ia, ib))
+        if ch == "lp":
+            flip_channels.append(len(names)); names.append("dlp")
+    names.append("pos")
+    return seqs, names, swap_pairs, flip_channels
+
+
+def build_stacked_channels(seqs_per_model, columns_per_model=None,
+                           channels=DERIVED_ORDER):
+    """Stack per-model derived channels plus ``pos`` for multiclass mode."""
+    if not seqs_per_model or not seqs_per_model[0]:
+        raise ValueError("Stacked builder needs at least one model with rows.")
+    if columns_per_model is None:
+        columns_per_model = [GLM_COLUMNS] * len(seqs_per_model)
+    derived = [[_derive_channels(s, c) for s in seqs]
+               for seqs, c in zip(seqs_per_model, columns_per_model)]
+    n_rows = len(seqs_per_model[0])
+    if any(len(s) != n_rows for s in seqs_per_model):
+        raise ValueError("All models must provide the same number of rows.")
+    avail = [c for c in channels
+             if all(c in d for model in derived for d in model)]
+    names = [f"m{m}:{ch}" for m in range(len(derived)) for ch in avail] + ["pos"]
+    seqs = []
+    for i in range(n_rows):
+        cols = [derived[m][i][ch] for m in range(len(derived)) for ch in avail]
+        length = len(derived[0][i]["lp"])
+        if any(len(derived[m][i]["lp"]) != length for m in range(len(derived))):
+            raise ValueError("Stacked routes require aligned token lengths per row.")
+        cols.append(_pos(length))
+        seqs.append(np.stack(cols, axis=1).astype(np.float32))
+    return seqs, names
+
+
+def swap_pair_channels(x, swap_pairs, flip_channels=()):
+    """Swap candidate channels of a ``[..., C]`` tensor and negate flips."""
+    perm = list(range(x.shape[-1]))
+    for a, b in swap_pairs:
+        perm[a], perm[b] = b, a
+    y = x[..., perm]
+    if len(flip_channels):
+        y = y.clone()
+        y[..., list(flip_channels)] *= -1.0
+    return y
+
+
+def unpack_packed(flat, offsets):
+    """Split a packed ``[total, C]`` array by ``offsets`` into row arrays."""
+    flat = np.asarray(flat)
+    offsets = np.asarray(offsets).astype(np.int64)
+    if offsets.ndim != 1 or offsets[0] != 0 or offsets[-1] != len(flat) \
+            or (np.diff(offsets) < 0).any():
+        raise ValueError("Packed offsets are inconsistent with the flat array.")
+    return [flat[s:e] for s, e in zip(offsets[:-1], offsets[1:])]
+
+
+def load_glm_scores(cache_dir, tag):
+    """Read one ``{tag}_scores.npz`` (keys ``scores``/``offsets``) as row lists."""
+    with np.load(Path(cache_dir) / f"{tag}_scores.npz", allow_pickle=False) as z:
+        scores, offsets = np.asarray(z["scores"]), np.asarray(z["offsets"])
+    if scores.ndim != 2 or scores.shape[1] != 4 or not np.isfinite(scores).all():
+        raise ValueError(f"{tag} scores must be finite [total, 4] = (lp, ent, m2, rank).")
+    return unpack_packed(scores, offsets)
+
+
+def _convert_glm_rank_to_top1(seqs):
+    """``[L, 4]`` ``(lp, ent, m2, rank)`` -> ``(lp, ent, m2, top1)`` rows."""
+    converted = []
+    for arr in seqs:
+        arr = np.asarray(arr, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 4:
+            raise ValueError(f"GLM rows must be [L, 4] = (lp, ent, m2, rank), got {arr.shape}.")
+        rank = arr[:, 3]
+        top1 = (rank == 0).astype(np.float64)
+        converted.append(np.stack([arr[:, 0], arr[:, 1], arr[:, 2], top1], axis=1))
+    return converted
+
+
+def _glm_pair_channels_from_seqs(seqs_a, seqs_b, binary_top1_only=False):
+    if binary_top1_only:
+        # Drop rank/logrank; DERIVED_ORDER then gives exactly the canonical
+        # 12 channels [lp_a, lp_b, dlp, ent_a, ent_b, m2_a, m2_b,
+        # top1_a, top1_b, z_a, z_b, pos] (train/test parity with cols4).
+        cols = ("lp", "ent", "m2", "top1")
+        return build_pair_channels(_convert_glm_rank_to_top1(seqs_a),
+                                   _convert_glm_rank_to_top1(seqs_b),
+                                   columns_a=cols, columns_b=cols)
+    return build_pair_channels(seqs_a, seqs_b)
+
+
+def load_glm_pair_channels(cache_dir, tag_a="glm53", tag_b="flash", ids=None,
+                           binary_top1_only: bool = False):
+    """Pair channels from a two-model GLM likelihood cache.
+
+    Rows follow the cache order unless ``ids`` is given, in which case both
+    ``{tag}_features.csv`` id orders are used to select/reorder rows. With
+    ``binary_top1_only=True`` raw ``rank`` becomes ``top1 = (rank == 0)``
+    and ``rank``/``logrank`` are dropped (canonical 12 channels).
+    """
+    import pandas as pd
+    seqs_a, seqs_b = load_glm_scores(cache_dir, tag_a), load_glm_scores(cache_dir, tag_b)
+    if ids is not None:
+        ids = [str(i) for i in ids]
+        picked = []
+        for tag, seqs in ((tag_a, seqs_a), (tag_b, seqs_b)):
+            npz_path = Path(cache_dir) / f"{tag}_scores.npz"
+            with np.load(npz_path, allow_pickle=False) as z:
+                if "ids" in z.files:
+                    order = [str(x) for x in z["ids"].tolist()]
+                else:
+                    order = pd.read_csv(Path(cache_dir) / f"{tag}_features.csv",
+                                        usecols=["id"], dtype={"id": str})["id"].tolist()
+            pos = {row_id: i for i, row_id in enumerate(order)}
+            if any(i not in pos for i in ids):
+                raise ValueError(f"{tag} cache is missing requested ids.")
+            picked.append([seqs[pos[i]] for i in ids])
+        seqs_a, seqs_b = picked
+    return _glm_pair_channels_from_seqs(seqs_a, seqs_b,
+                                       binary_top1_only=binary_top1_only)
+
+
+def _parse_cols4_series(field):
+    text = str(field).strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if not text.strip():
+        return np.empty(0, dtype=np.float64)
+    toks = [t for t in re.split(r"[\s,]+", text.strip()) if t]
+    return np.array([float(t) for t in toks], dtype=np.float64)
+
+
+def _parse_glm_cols4_tsv(path):
+    """Parse one ``glm_stage.py --cols4`` TSV into ``{id: [L, 4]}`` rows.
+
+    Row layout: ``<id>\\t<lp...>\\t<ent...>\\t<m2...>\\t<rank01...>`` with
+    each series space-separated inside its tab field; ``rank01`` values are
+    stored in the raw-``rank`` column (0 -> top1 1.0, 1 -> top1 0.0).
+    """
+    path = Path(path)
+    rows: dict[str, np.ndarray] = {}
+    with open(path) as fh:
+        for lineno, line in enumerate(fh, 1):
+            line = line.rstrip("\r\n")
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            _first = parts[0].strip().split()
+            if _first and _first[0].lower() == "id":
+                continue  # optional header row
+            if len(parts) == 5:
+                row_id = parts[0].strip()
+                cols = [_parse_cols4_series(p) for p in parts[1:]]
+                if len({len(c) for c in cols}) != 1:
+                    raise ValueError(f"{path}:{lineno}: cols4 series lengths differ "
+                                     f"{[len(c) for c in cols]}.")
+                arr = (np.stack(cols, axis=1).astype(np.float64) if cols[0].size
+                       else np.empty((0, 4), dtype=np.float64))
+            elif len(parts) > 5 or len(parts) == 1:
+                toks = line.split() if len(parts) == 1 else parts
+                row_id = toks[0].strip()
+                vals = np.array([float(x) for x in toks[1:]], dtype=np.float64)
+                if len(vals) % 4:
+                    raise ValueError(f"{path}:{lineno}: expected 4 values per token.")
+                length = len(vals) // 4
+                blocked, interleaved = vals.reshape(4, length).T, vals.reshape(length, 4)
+                def _rank01_ok(a):
+                    return bool(np.isin(a[:, 3], [0.0, 1.0]).all()) if length else True
+                arr = interleaved if (_rank01_ok(interleaved)
+                                      and not _rank01_ok(blocked)) else blocked
+                arr = np.asarray(arr, dtype=np.float64)
+            else:
+                raise ValueError(f"{path}:{lineno}: expected <id>\\t<lp...>\\t<ent...>\\t"
+                                 f"<m2...>\\t<rank01...>, got {len(parts)} fields.")
+            if row_id in rows and arr.shape[0] == 1:
+                # One-token-per-line variant: append in file order.
+                rows[row_id] = np.concatenate([rows[row_id], arr], axis=0)
+            elif row_id in rows:
+                raise ValueError(f"{path}:{lineno}: duplicate id {row_id!r}.")
+            else:
+                rows[row_id] = arr
+    if not rows:
+        raise ValueError(f"no data rows in {path}.")
+    return rows
+
+
+def load_glm_cols4_tsv_pair(tsv_a, tsv_b, ids=None):
+    """Pair channels from two ``glm_stage.py --cols4`` TSV files.
+
+    ``rank01 == 0`` means ``top1 = 1.0`` and ``rank01 == 1`` means
+    ``top1 = 0.0``; rows are aligned to ``ids`` (default: ``tsv_a`` order)
+    and per-row token lengths of the two models must match. Uses the exact
+    same ``binary_top1_only=True`` builder as ``load_glm_pair_channels``,
+    giving bit-identical canonical 12 channels for Kaggle test inference.
+    """
+    rows_a, rows_b = _parse_glm_cols4_tsv(tsv_a), _parse_glm_cols4_tsv(tsv_b)
+    if ids is None:
+        ids = list(rows_a)
+    ids = [str(i) for i in ids]
+    for tag, rows in (("a", rows_a), ("b", rows_b)):
+        missing = [i for i in ids if i not in rows]
+        if missing:
+            raise ValueError(f"cols4 file {tag} is missing {len(missing)} requested ids.")
+    seqs_a = [rows_a[i] for i in ids]
+    seqs_b = [rows_b[i] for i in ids]
+    for row_id, a, b in zip(ids, seqs_a, seqs_b):
+        if len(a) != len(b):
+            raise ValueError(f"unaligned token lengths for id {row_id}: {len(a)} vs {len(b)}.")
+    return _glm_pair_channels_from_seqs(seqs_a, seqs_b, binary_top1_only=True)
+
+
+# --------------------------------------------------------------------------
+# Family-CLM packed inference files
+# --------------------------------------------------------------------------
+
+def load_clm_data(source):
+    """Load a Family-CLM ``scores.npz`` (dict input is passed through)."""
+    if isinstance(source, dict):
+        return source
+    with np.load(Path(source), allow_pickle=False) as z:
+        data = {k: np.asarray(z[k]) for k in z.files}
+    for key in ("ll", "n_tok", "traj_offsets", "traj_lp", "traj_ent", "traj_top1"):
+        if key not in data:
+            raise ValueError(f"CLM scores file is missing '{key}'.")
+    return data
+
+
+def _clm_author_raw(data, author_idx):
+    """Per-row ``[L, 3]`` arrays ``(lp, ent, top1)`` for one candidate author."""
+    n_rows, n_authors = data["ll"].shape
+    flat_offsets = np.asarray(data["traj_offsets"]).astype(np.int64)
+    starts = flat_offsets[:-1].reshape(n_rows, n_authors)[:, author_idx]
+    ends = flat_offsets[1:].reshape(n_rows, n_authors)[:, author_idx]
+    lp = np.asarray(data["traj_lp"], dtype=np.float32)
+    ent = np.asarray(data["traj_ent"], dtype=np.float32)
+    top1 = np.asarray(data["traj_top1"], dtype=np.float32)
+    return [np.stack([lp[s:e], ent[s:e], top1[s:e]], axis=1)
+            for s, e in zip(starts, ends)]
+
+
+def _author_index(data, author):
+    authors = [str(a) for a in data["authors"]]
+    if author not in authors:
+        raise ValueError(f"Author {author!r} not in CLM authors {authors}.")
+    return authors.index(author)
+
+
+def pair_channels_from_clm(source, author_a, author_b):
+    """``v_ab`` pair channels from a Family-CLM scores file."""
+    data = load_clm_data(source)
+    seqs_a = _clm_author_raw(data, _author_index(data, str(author_a)))
+    seqs_b = _clm_author_raw(data, _author_index(data, str(author_b)))
+    return build_pair_channels(seqs_a, seqs_b, columns_a=CLM_COLUMNS)
+
+
+def multiclass_channels_from_clm(source, authors=None):
+    """Stacked per-author channels from a Family-CLM scores file."""
+    data = load_clm_data(source)
+    all_authors = [str(a) for a in data["authors"]]
+    chosen = [str(a) for a in authors] if authors is not None else all_authors
+    seqs = [_clm_author_raw(data, _author_index(data, a)) for a in chosen]
+    out_seqs, names = build_stacked_channels(seqs, [CLM_COLUMNS] * len(seqs))
+    return out_seqs, names, chosen
+
+
+# --------------------------------------------------------------------------
+# Sequence normalization / collation
+# --------------------------------------------------------------------------
+
+def normalize_sequences(sequences, lengths=None):
+    """Normalize list / packed / padded inputs to a list of ``[L, C]`` fp32."""
+    if isinstance(sequences, tuple) and len(sequences) == 2:
+        seqs = unpack_packed(sequences[0], sequences[1])
+    elif isinstance(sequences, np.ndarray):
+        if sequences.ndim != 3:
+            raise ValueError("Padded input must be [N, T, C]; pass lengths= for arrays.")
+        if lengths is None:
+            raise ValueError("Padded [N, T, C] input requires lengths=.")
+        lengths = np.asarray(lengths).astype(np.int64)
+        if lengths.shape != (sequences.shape[0],):
+            raise ValueError("lengths shape mismatch with padded input.")
+        seqs = [sequences[i, :lengths[i]] for i in range(len(sequences))]
+    else:
+        seqs = list(sequences)
+    if not seqs:
+        raise ValueError("Empty sequence list.")
+    width = None
+    out = []
+    for s in seqs:
+        s = np.asarray(s, dtype=np.float32)
+        if s.ndim != 2 or s.shape[0] < 1:
+            raise ValueError("Each sequence must be a nonempty [L, C] array.")
+        if width is None:
+            width = s.shape[1]
+        elif s.shape[1] != width:
+            raise ValueError("All sequences must share the same channel count.")
+        if not np.isfinite(s).all():
+            raise ValueError("Non-finite values in trajectory sequences.")
+        out.append(np.ascontiguousarray(s))
+    return out
+
+
+def _truncate(seq, max_len):
+    if max_len is None or len(seq) <= max_len:
+        return seq
+    head = (max_len + 1) // 2
+    tail = max_len - head
+    return np.concatenate([seq[:head], seq[len(seq) - tail:]], axis=0) if tail else seq[:head]
+
+
+def _collate(seqs, idx, max_len, device):
+    rows = [_truncate(seqs[i], max_len) for i in idx]
+    width = rows[0].shape[1]
+    total = max(len(r) for r in rows)
+    x = np.zeros((len(rows), total, width), dtype=np.float32)
+    lengths = np.empty(len(rows), dtype=np.int64)
+    for j, r in enumerate(rows):
+        x[j, :len(r)] = r
+        lengths[j] = len(r)
+    mask = np.arange(total)[None, :] < lengths[:, None]
+    return (torch.from_numpy(x).to(device), torch.from_numpy(lengths).to(device),
+            torch.from_numpy(mask).to(device))
+
+
+def resolve_device(name="auto"):
+    if name and name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    if torch.backends.mps.is_available():
+        return torch.backends.mps.device()
+    return torch.device("cpu")
+
+
+# --------------------------------------------------------------------------
+# Model
+# --------------------------------------------------------------------------
+
+@dataclass
+class ReaderConfig:
+    in_channels: int
+    n_classes: int = 2
+    hidden: int = 64
+    kernels: tuple = (3, 7, 15)
+    kernel_channels: tuple = (24, 24, 16)
+    num_blocks: int = 3
+    head_tail: int = 32
+    dropout: float = 0.2
+
+    def __post_init__(self):
+        if sum(self.kernel_channels) != self.hidden:
+            raise ValueError("kernel_channels must sum to hidden (64 total by design).")
+        if len(self.kernels) != len(self.kernel_channels):
+            raise ValueError("kernels and kernel_channels must align.")
+        if self.num_blocks < 1 or self.in_channels < 1 or self.n_classes < 1:
+            raise ValueError("Invalid reader configuration.")
+
+
+class MultiScaleConvBlock(nn.Module):
+    """Parallel Conv1d branches (kernels 3/7/15) + 1x1 residual, GELU out."""
+
+    def __init__(self, in_channels, hidden, kernels, kernel_channels):
+        super().__init__()
+        self.branches = nn.ModuleList([
+            nn.Conv1d(in_channels, out_ch, k, padding=k // 2)
+            for out_ch, k in zip(kernel_channels, kernels)])
+        self.residual = nn.Conv1d(in_channels, hidden, 1)
+
+    def forward(self, x):  # [B, C, T]
+        y = torch.cat([branch(x) for branch in self.branches], dim=1)
+        return F.gelu(y + self.residual(x))
+
+
+def _masked_mean(h, mask):  # h [B,C,T], mask [B,T] bool
+    m = mask.unsqueeze(1).to(h.dtype)
+    return (h * m).sum(dim=2) / m.sum(dim=2).clamp(min=1.0)
+
+
+class TrajectoryReader(nn.Module):
+    """LayerNorm -> multi-scale Conv1d blocks -> multi-pooling -> linear head."""
+
+    def __init__(self, config: ReaderConfig):
+        super().__init__()
+        self.config = config
+        self.input_norm = nn.LayerNorm(config.in_channels)
+        blocks, cin = [], config.in_channels
+        for _ in range(config.num_blocks):
+            blocks.append(MultiScaleConvBlock(cin, config.hidden,
+                                              config.kernels, config.kernel_channels))
+            cin = config.hidden
+        self.blocks = nn.ModuleList(blocks)
+        self.attention = nn.Linear(config.hidden, 1)
+        pooled = config.hidden * 5  # mean, max, attention, head, tail
+        self.feat_norm = nn.LayerNorm(pooled)
+        self.dropout = nn.Dropout(config.dropout)
+        self.head = nn.Linear(pooled, config.n_classes)
+
+    def forward(self, x, lengths=None, mask=None):
+        """``x``: [B, T, C] padded; ``lengths`` [B] or boolean ``mask`` [B, T]."""
+        if mask is None:
+            if lengths is None:
+                raise ValueError("forward needs lengths or mask.")
+            total = x.shape[1]
+            mask = torch.arange(total, device=x.device)[None, :] < lengths.to(x.device)[:, None]
+        h = self.input_norm(x) * mask.unsqueeze(-1).to(x.dtype)
+        h = h.transpose(1, 2)  # [B, C, T]
+        for block in self.blocks:
+            h = block(h) * mask.unsqueeze(1).to(h.dtype)
+        mean = _masked_mean(h, mask)
+        peak = h.masked_fill(~mask.unsqueeze(1), -1e9).amax(dim=2)
+        scores = self.attention(h.transpose(1, 2)).squeeze(-1)
+        weights = torch.softmax(scores.masked_fill(~mask, -1e9), dim=1)
+        attended = (h * weights.unsqueeze(1).to(h.dtype)).sum(dim=2)
+        pos = torch.arange(x.shape[1], device=x.device)[None, :]
+        lens = mask.sum(dim=1, keepdim=True)
+        head_mask = mask & (pos < min(self.config.head_tail, x.shape[1]))
+        tail_mask = mask & (pos >= (lens - self.config.head_tail).clamp(min=0))
+        head = _masked_mean(h, head_mask)
+        tail = _masked_mean(h, tail_mask)
+        feat = torch.cat([mean, peak, attended, head, tail], dim=1)
+        return self.head(self.dropout(self.feat_norm(feat)))
+
+    def forward_pair(self, x, lengths, swap_pairs, flip_channels=()):
+        """Antisymmetric score ``D_ab = (f(v_ab) - f(v_ba)) / 2`` (n_classes=1)."""
+        if self.config.n_classes != 1:
+            raise ValueError("forward_pair requires a 1-logit (pairwise) reader.")
+        swapped = swap_pair_channels(x, swap_pairs, flip_channels)
+        both = torch.cat([x, swapped], dim=0)
+        logits = self.forward(both, lengths=lengths.repeat(2)).squeeze(-1)
+        f_ab, f_ba = logits[:x.shape[0]], logits[x.shape[0]:]
+        return (f_ab - f_ba) / 2.0
+
+    def count_parameters(self):
+        return sum(p.numel() for p in self.parameters())
+
+
+def save_reader(model, path, meta=None):
+    """Save fp16 weights + config/meta (<1 MB for the default reader)."""
+    state = {k: (v.detach().cpu().to(torch.float16) if v.is_floating_point()
+                 else v.detach().cpu())
+             for k, v in model.state_dict().items()}
+    payload = {"state_dict": state, "config": asdict(model.config),
+               "meta": meta or {}}
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, path)
+    return path
+
+
+def load_reader(path, device="cpu"):
+    """Load a ``save_reader`` checkpoint; returns ``(model, meta)`` in eval mode."""
+    payload = torch.load(Path(path), map_location="cpu", weights_only=False)
+    config = payload["config"]
+    config["kernels"] = tuple(config["kernels"])
+    config["kernel_channels"] = tuple(config["kernel_channels"])
+    model = TrajectoryReader(ReaderConfig(**config))
+    state = {k: v.float() if v.is_floating_point() else v
+             for k, v in payload["state_dict"].items()}
+    model.load_state_dict(state)
+    model.to(resolve_device(device)).eval()
+    return model, payload.get("meta", {})
+
+
+@torch.no_grad()
+def predict_logprobs(model, sequences, *, mode="multiclass", swap_pairs=None,
+                     flip_channels=(), batch_size=128, max_len=512, device=None):
+    """OOF-style log-probabilities. Pairwise columns are ``[log p_a, log p_b]``."""
+    seqs = normalize_sequences(sequences)
+    device = resolve_device(device) if device is not None else next(model.parameters()).device
+    model.eval()
+    outs = []
+    for start in range(0, len(seqs), batch_size):
+        idx = range(start, min(start + batch_size, len(seqs)))
+        x, lengths, _ = _collate(seqs, list(idx), max_len, device)
+        if mode == "pairwise":
+            if swap_pairs is None:
+                raise ValueError("Pairwise prediction needs swap_pairs.")
+            d = model.forward_pair(x, lengths, swap_pairs, flip_channels)
+            outs.append(torch.stack([F.logsigmoid(d), F.logsigmoid(-d)], dim=1))
+        elif mode == "multiclass":
+            outs.append(F.log_softmax(model(x, lengths=lengths).float(), dim=1))
+        else:
+            raise ValueError(f"Unknown mode {mode!r}.")
+    return torch.cat(outs).cpu().numpy().astype(np.float64)
+
+
+# --------------------------------------------------------------------------
+# Training (strict GroupKFold OOF)
+# --------------------------------------------------------------------------
+
+def _inner_group_split(train_idx, groups, fraction, rng):
+    uniq = np.unique(groups[train_idx])
+    if len(uniq) < 2:
+        raise ValueError("Need at least two prompt groups to split for early stopping.")
+    shuffled = rng.permutation(uniq)
+    n_val = min(max(1, int(round(fraction * len(uniq)))), len(uniq) - 1)
+    val_groups = set(shuffled[:n_val].tolist())
+    is_val = np.array([groups[i] in val_groups for i in train_idx])
+    return train_idx[~is_val], train_idx[is_val]
+
+
+def _eval_loss(model, seqs, y, idx, mode, swap_pairs, flip_channels,
+               batch_size, max_len, device, sample_weight=None):
+    model.eval()
+    total, count = 0.0, 0
+    with torch.no_grad():
+        for start in range(0, len(idx), batch_size):
+            chunk = idx[start:start + batch_size]
+            x, lengths, _ = _collate(seqs, chunk.tolist(), max_len, device)
+            target = torch.from_numpy(y[chunk]).to(device)
+            if mode == "pairwise":
+                logits = model.forward_pair(x, lengths, swap_pairs, flip_channels)
+                # Labels are class indices (0=a, 1=b); D_ab > 0 favors a, so
+                # the BCE target for D is 1{y == 0}.
+                loss = F.binary_cross_entropy_with_logits(
+                    logits.float(), 1.0 - target.float(), reduction="none")
+            else:
+                logits = model(x, lengths=lengths)
+                loss = F.cross_entropy(logits.float(), target, reduction="none")
+            total += float(loss.sum()); count += len(chunk)
+    return total / max(count, 1)
+
+
+def _train_one(seqs, y, inner_train, inner_val, *, mode, n_classes, swap_pairs,
+               flip_channels, max_epochs, patience, lr, weight_decay, batch_size,
+               max_len, device, seed):
+    rng = np.random.default_rng(seed)
+    config = ReaderConfig(in_channels=seqs[0].shape[1],
+                          n_classes=1 if mode == "pairwise" else n_classes)
+    torch.manual_seed(seed)
+    model = TrajectoryReader(config).to(device)
+    if mode == "pairwise":
+        # BCE positive class is author a (y == 0), matching D_ab > 0 => a.
+        pos = float((y[inner_train] == 0).sum()); neg = float((y[inner_train] == 1).sum())
+        pos_weight = torch.tensor(min(10.0, max(0.1, neg / max(pos, 1.0))),
+                                  device=device, dtype=torch.float32)
+        loss_fn = lambda logits, t: F.binary_cross_entropy_with_logits(
+            logits.float(), 1.0 - t.float(), pos_weight=pos_weight)
+    else:
+        counts = np.bincount(y[inner_train], minlength=n_classes).astype(np.float64)
+        weights = torch.from_numpy((len(inner_train) / np.maximum(counts, 1)
+                                    / n_classes)).to(device=device, dtype=torch.float32)
+        loss_fn = lambda logits, t: F.cross_entropy(logits.float(), t, weight=weights)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    steps_per_epoch = max(1, math.ceil(len(inner_train) / batch_size))
+    total_steps = max_epochs * steps_per_epoch
+    warmup = max(1, int(0.05 * total_steps))
+
+    def lr_lambda(step):
+        if step < warmup:
+            return (step + 1) / warmup
+        prog = (step - warmup) / max(1, total_steps - warmup)
+        return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    best_loss, best_state, best_epoch, stale = math.inf, None, 0, 0
+    for epoch in range(1, max_epochs + 1):
+        model.train()
+        order = rng.permutation(inner_train)
+        for start in range(0, len(order), batch_size):
+            chunk = order[start:start + batch_size]
+            x, lengths, _ = _collate(seqs, chunk.tolist(), max_len, device)
+            target = torch.from_numpy(y[chunk]).to(device)
+            optimizer.zero_grad(set_to_none=True)
+            if mode == "pairwise":
+                logits = model.forward_pair(x, lengths, swap_pairs, flip_channels)
+            else:
+                logits = model(x, lengths=lengths)
+            loss = loss_fn(logits, target)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step(); scheduler.step()
+        val_loss = _eval_loss(model, seqs, y, inner_val, mode, swap_pairs,
+                              flip_channels, batch_size, max_len, device)
+        if val_loss < best_loss - 1e-6:
+            best_loss, best_epoch, stale = val_loss, epoch, 0
+            best_state = copy.deepcopy({k: v.detach().cpu().clone()
+                                        for k, v in model.state_dict().items()})
+        else:
+            stale += 1
+            if patience > 0 and stale >= patience:
+                break
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    model.to(device)
+    return model, best_epoch, best_loss, config
+
+
+def _metrics(y_true, logprobs, classes, mode):
+    from sklearn.metrics import balanced_accuracy_score, roc_auc_score
+    pred = logprobs.argmax(axis=1)
+    ba = float(balanced_accuracy_score(y_true, pred))
+    nll = float(-logprobs[np.arange(len(y_true)), y_true].mean())
+    auc = float("nan")
+    try:
+        if mode == "pairwise" or logprobs.shape[1] == 2:
+            # Binary score for class 1 (columns are [class0, class1]).
+            auc = float(roc_auc_score(y_true, logprobs[:, 1] - logprobs[:, 0]))
+        else:
+            auc = float(roc_auc_score(y_true, np.exp(logprobs),
+                                      multi_class="ovr", average="macro"))
+    except ValueError:
+        pass
+    recall = {}
+    for ci, name in enumerate(classes):
+        rows = y_true == ci
+        if rows.any():
+            recall[str(name)] = float((pred[rows] == ci).mean())
+    return {"balanced_accuracy": ba, "auc": auc, "nll": nll, "per_class_recall": recall}
+
+
+def train_and_eval_oof(sequences, labels, groups, *, mode="multiclass",
+                       classes=None, swap_pairs=None, flip_channels=(),
+                       max_epochs=60, patience=10, lr=2e-3, weight_decay=1e-2,
+                       batch_size=64, max_len=512, device="auto", seed=0,
+                       n_splits=5, inner_val_fraction=0.15, output_dir=None,
+                       save_final=True, verbose=True):
+    """Strict GroupKFold OOF training by ``groups`` (``prompt_id``).
+
+    Multiclass ``labels`` may be class names (``classes`` inferred sorted)
+    or ints. Pairwise labels are class indices 0 = first candidate (``a``),
+    1 = second candidate (``b``), with ``D_ab > 0`` favoring ``a``;
+    ``swap_pairs``/``flip_channels`` come from ``build_pair_channels``.
+    Returns a dict with ``oof_logprobs``, ``metrics``, ``fold_info`` and,
+    when ``output_dir`` is set, saved ``fold{k}.pt`` / ``final.pt`` (<1 MB
+    fp16 each), ``oof.npz`` and ``summary.json``.
+    """
+    from sklearn.model_selection import GroupKFold
+    seqs = normalize_sequences(sequences)
+    labels = np.asarray(labels)
+    groups = np.asarray(groups).astype(str)
+    if not (len(seqs) == len(labels) == len(groups)):
+        raise ValueError("sequences, labels and groups must have equal length.")
+    if mode == "pairwise":
+        if swap_pairs is None:
+            raise ValueError("Pairwise mode needs swap_pairs from build_pair_channels.")
+        y = labels.astype(np.int64)
+        if not set(np.unique(y)) <= {0, 1} or len(np.unique(y)) < 2:
+            raise ValueError("Pairwise labels must be binary 0/1 with both classes present.")
+        class_names = [str(c) for c in classes] if classes is not None else ["a", "b"]
+        n_classes = 2
+    elif mode == "multiclass":
+        if classes is None:
+            classes = sorted(set(labels.tolist()))
+        class_names = [str(c) for c in classes]
+        lookup = {c: i for i, c in enumerate(classes)}
+        if any(str(v) not in lookup and v not in lookup for v in labels.tolist()):
+            # Labels may be ints indexing into classes.
+            y = labels.astype(np.int64)
+            if y.min() < 0 or y.max() >= len(classes):
+                raise ValueError("Integer labels out of range for classes.")
+        else:
+            y = np.array([lookup[v] if v in lookup else lookup[str(v)] for v in labels.tolist()],
+                         dtype=np.int64)
+        n_classes = len(classes)
+    else:
+        raise ValueError(f"Unknown mode {mode!r}.")
+    dev = resolve_device(device)
+    n_groups = len(np.unique(groups))
+    splits = max(2, min(n_splits, n_groups))
+    group_kf = GroupKFold(splits)
+    oof = np.full((len(seqs), n_classes if mode == "multiclass" else 2), np.nan)
+    folds = np.full(len(seqs), -1, dtype=np.int64)
+    fold_info, model_paths = [], []
+    out_dir = Path(output_dir) if output_dir else None
+    if out_dir:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    best_epochs = []
+    all_idx = np.arange(len(seqs))
+    for fold, (tr, va) in enumerate(group_kf.split(all_idx, y, groups)):
+        folds[va] = fold
+        rng = np.random.default_rng(seed + fold)
+        inner_tr, inner_va = _inner_group_split(tr, groups, inner_val_fraction, rng)
+        model, best_epoch, best_loss, config = _train_one(
+            seqs, y, inner_tr, inner_va, mode=mode, n_classes=n_classes,
+            swap_pairs=swap_pairs, flip_channels=flip_channels,
+            max_epochs=max_epochs, patience=patience, lr=lr,
+            weight_decay=weight_decay, batch_size=batch_size, max_len=max_len,
+            device=dev, seed=seed + fold)
+        logp = predict_logprobs(model, [seqs[i] for i in va], mode=mode,
+                                swap_pairs=swap_pairs, flip_channels=flip_channels,
+                                batch_size=batch_size, max_len=max_len, device=dev)
+        oof[va] = logp
+        best_epochs.append(best_epoch)
+        info = {"fold": fold, "n_train": int(len(tr)), "n_val": int(len(va)),
+                "best_epoch": int(best_epoch), "inner_val_loss": float(best_loss),
+                "n_params": int(model.count_parameters())}
+        fold_info.append(info)
+        if verbose:
+            print(f"[fold {fold}] best_epoch={best_epoch} inner_val_loss={best_loss:.4f} "
+                  f"params={info['n_params']}", flush=True)
+        if out_dir:
+            meta = {"mode": mode, "classes": class_names, "fold": fold,
+                    "swap_pairs": [list(p) for p in swap_pairs] if swap_pairs else None,
+                    "flip_channels": list(flip_channels)}
+            path = save_reader(model, out_dir / f"fold{fold}.pt", meta)
+            model_paths.append(str(path))
+        del model
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+    if np.isnan(oof).any():
+        raise RuntimeError("Some rows were not covered by any OOF fold.")
+    metrics = _metrics(y, oof, class_names, mode)
+    if save_final and out_dir:
+        final_epochs = int(np.clip(np.median(best_epochs) if best_epochs else max_epochs,
+                                   3, max_epochs))
+        rng = np.random.default_rng(seed)
+        inner_tr, inner_va = _inner_group_split(all_idx, groups, inner_val_fraction, rng)
+        model, _, _, _ = _train_one(
+            seqs, y, inner_tr, inner_va, mode=mode, n_classes=n_classes,
+            swap_pairs=swap_pairs, flip_channels=flip_channels,
+            max_epochs=final_epochs, patience=0, lr=lr, weight_decay=weight_decay,
+            batch_size=batch_size, max_len=max_len, device=dev, seed=seed)
+        meta = {"mode": mode, "classes": class_names, "final": True,
+                "swap_pairs": [list(p) for p in swap_pairs] if swap_pairs else None,
+                "flip_channels": list(flip_channels)}
+        path = save_reader(model, out_dir / "final.pt", meta)
+        model_paths.append(str(path))
+        fold_info.append({"final_epochs": final_epochs,
+                          "n_params": int(model.count_parameters())})
+        del model
+    result = {"oof_logprobs": oof, "oof_folds": folds, "y": y,
+              "classes": class_names, "mode": mode, "metrics": metrics,
+              "fold_info": fold_info, "model_paths": model_paths,
+              "output_dir": str(out_dir) if out_dir else None}
+    if out_dir:
+        np.savez(out_dir / "oof.npz", oof_logprobs=oof, folds=folds, y=y,
+                 groups=groups, classes=np.array(class_names))
+        summary = {"metrics": metrics, "fold_info": fold_info,
+                   "mode": mode, "classes": class_names, "model_paths": model_paths}
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    if verbose:
+        print(json.dumps(metrics, indent=2), flush=True)
+    return result
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def _main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--clm-npz", type=Path, help="Family-CLM scores.npz")
+    source.add_argument("--glm-cache", type=Path, help="GLM likelihood cache dir")
+    parser.add_argument("--mode", choices=("pairwise", "multiclass"), default="multiclass")
+    parser.add_argument("--author-a")
+    parser.add_argument("--author-b")
+    parser.add_argument("--binary-top1-only", action="store_true",
+                        help="GLM cache: rank -> top1=(rank==0), drop rank/logrank (canonical 12ch)")
+    parser.add_argument("--train-csv", default="data/train.csv")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--patience", type=int, default=10)
+    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--max-len", type=int, default=512)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args(argv)
+
+    import pandas as pd
+    frame = pd.read_csv(args.train_csv, dtype={"id": str, "prompt_id": str, "model": str})
+    frame = frame.set_index("id")
+    if args.clm_npz is not None:
+        data = load_clm_data(args.clm_npz)
+        ids = [str(i) for i in data["ids"]]
+        missing = [i for i in ids if i not in frame.index]
+        if missing:
+            raise ValueError(f"{len(missing)} CLM ids are absent from {args.train_csv}.")
+        labels_all = frame.loc[ids, "model"].astype(str).to_numpy()
+        groups_all = frame.loc[ids, "prompt_id"].astype(str).to_numpy()
+        if args.mode == "pairwise":
+            if not args.author_a or not args.author_b:
+                parser.error("--author-a/--author-b are required for pairwise CLM mode.")
+            seqs, _, swap_pairs, flip_channels = pair_channels_from_clm(
+                data, args.author_a, args.author_b)
+            keep = np.isin(labels_all, [args.author_a, args.author_b])
+            seqs = [s for s, k in zip(seqs, keep) if k]
+            y = (labels_all[keep] == args.author_b).astype(np.int64)  # 0=a, 1=b
+            result = train_and_eval_oof(
+                seqs, y, groups_all[keep], mode="pairwise", classes=[args.author_a, args.author_b],
+                swap_pairs=swap_pairs, flip_channels=flip_channels,
+                max_epochs=args.epochs, patience=args.patience, lr=args.lr,
+                batch_size=args.batch_size, max_len=args.max_len,
+                device=args.device, seed=args.seed, output_dir=args.output)
+        else:
+            seqs, _, authors = multiclass_channels_from_clm(data)
+            keep = np.isin(labels_all, authors)
+            seqs = [s for s, k in zip(seqs, keep) if k]
+            result = train_and_eval_oof(
+                seqs, labels_all[keep], groups_all[keep], mode="multiclass",
+                classes=authors, max_epochs=args.epochs, patience=args.patience,
+                lr=args.lr, batch_size=args.batch_size, max_len=args.max_len,
+                device=args.device, seed=args.seed, output_dir=args.output)
+    else:
+        if args.mode != "pairwise":
+            parser.error("GLM-cache input currently supports --mode pairwise "
+                         "(build stacked channels with build_stacked_channels for multiclass).")
+        ids = frame.index.astype(str).tolist()
+        seqs, _, swap_pairs, flip_channels = load_glm_pair_channels(
+            args.glm_cache, ids=ids, binary_top1_only=args.binary_top1_only)
+        labels_all = frame["model"].astype(str).to_numpy()
+        groups_all = frame["prompt_id"].astype(str).to_numpy()
+        pair = ("glm-5.3", "glm-5.3-flash")
+        keep = np.isin(labels_all, pair)
+        seqs = [s for s, k in zip(seqs, keep) if k]
+        y = (labels_all[keep] == pair[1]).astype(np.int64)  # 0=glm-5.3, 1=flash
+        result = train_and_eval_oof(
+            seqs, y, groups_all[keep], mode="pairwise", classes=list(pair),
+            swap_pairs=swap_pairs, flip_channels=flip_channels,
+            max_epochs=args.epochs, patience=args.patience, lr=args.lr,
+            batch_size=args.batch_size, max_len=args.max_len,
+            device=args.device, seed=args.seed, output_dir=args.output)
+    print(json.dumps(result["metrics"], indent=2))
+
+
+if __name__ == "__main__":
+    _main()
