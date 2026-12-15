@@ -155,12 +155,28 @@ def build_reader(base: str, *, device: torch.device | str = "cuda:0",
                  compute_dtype: torch.dtype = torch.bfloat16,
                  load_dtype: torch.dtype | None = None, labels: Sequence[str] = LABELS,
                  max_len: int = 384, pool_layers: int = 0) -> tuple[EncoderReader, Any]:
-    """Build tokenizer + reader. Training passes load_dtype=fp32 (master weights)."""
-    from transformers import AutoModel, AutoTokenizer
+    """Build tokenizer + reader. Training passes load_dtype=fp32 (master weights).
+
+    If ``base`` is a local directory containing ``config.json`` without pretrained
+    weight files (e.g., an offline Kaggle ``hf_base/`` bundle), the backbone is
+    instantiated from config so the trained checkpoint tensors can be loaded into it.
+    """
+    from transformers import AutoConfig, AutoModel, AutoTokenizer
     dev = torch.device(device); load_dt = load_dtype if load_dtype is not None else compute_dtype
-    tokenizer = AutoTokenizer.from_pretrained(base); ensure_pad_token(tokenizer)
-    try: backbone = AutoModel.from_pretrained(base, dtype=load_dt, attn_implementation="sdpa")
-    except Exception: backbone = AutoModel.from_pretrained(base, dtype=load_dt)
+    base_path = Path(str(base))
+    local_only = base_path.is_dir()
+    tokenizer = AutoTokenizer.from_pretrained(base, local_files_only=local_only); ensure_pad_token(tokenizer)
+    has_weights = local_only and (
+        any(base_path.glob("*.safetensors")) or any(base_path.glob("*.bin"))
+    )
+    if local_only and (base_path / "config.json").is_file() and not has_weights:
+        cfg = AutoConfig.from_pretrained(base, local_files_only=True)
+        try: backbone = AutoModel.from_config(cfg, dtype=load_dt, attn_implementation="sdpa")
+        except Exception: backbone = AutoModel.from_config(cfg)
+        backbone = backbone.to(dtype=load_dt)
+    else:
+        try: backbone = AutoModel.from_pretrained(base, dtype=load_dt, attn_implementation="sdpa", local_files_only=local_only)
+        except Exception: backbone = AutoModel.from_pretrained(base, dtype=load_dt, local_files_only=local_only)
     hidden = int(getattr(backbone.config, "hidden_size", 0) or backbone.get_input_embeddings().embedding_dim)
     num_layers = int(getattr(backbone.config, "num_hidden_layers", 0) or 0); n_pool = int(pool_layers) if pool_layers else min(4, num_layers or 4)
     config = EncoderConfig(base=base, labels=tuple(labels), hidden_size=hidden, num_layers=num_layers, pool_layers=n_pool, max_len=int(max_len))
