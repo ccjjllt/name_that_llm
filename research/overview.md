@@ -4,15 +4,17 @@
 
 ## 公开榜与本队成绩
 
-11 月 26 日公开代码的最高关联分为 **0.725**，Rohan v12 与 Dennis 并列。Rohan 在 PB115、40% GLM 行覆盖上限和联合排版的底座恢复 Sibling Odds，族内调整权重 0.55、分差门槛 0.8。11 月 25 日最后留存的榜首为 **0.813**。 [公开代码排序](https://www.kaggle.com/competitions/name-that-llm/code?sortBy=scoreDescending) · [榜单](https://www.kaggle.com/competitions/name-that-llm/leaderboard) · [Rohan v12](https://www.kaggle.com/code/mathleteutd/name-that-llm-pb115-coverage-sibling-odds?scriptVersionId=373953199)
+12 月 15 日公开代码最高分为 **0.741**（`kozykappa` v55，`scriptVersionId=382764728`），在 0.738 精确同题匹配与 GLM／Kimi／GPT／ATLAS 底座上对同族近距 ATLAS 复核引入 Matched Family Calibration（Gemini 同题正则 LDA、Claude 投票权重降至 0.20）。12 月 15 日公开榜首为 **0.842**。 [公开代码排序](https://www.kaggle.com/competitions/name-that-llm/code?sortBy=scoreDescending) · [榜单](https://www.kaggle.com/competitions/name-that-llm/leaderboard) · [kozykappa v55](https://www.kaggle.com/code/kozykappa/ntl-lb-0-741-dual-family-prompt-matching?scriptVersionId=382764728)
 
 | 本队提交 | 本地存档的官方结果 |
 | --- | --- |
-| zayd Sibling Odds v1，58816493 | **0.721**，本队已评分最高。 [回执](../runs/current_frontier_20261124/official_comparison.json) |
+| zayd Sibling Odds v1，58816493 | **0.721**。 [回执](../runs/current_frontier_20261124/official_comparison.json) |
 | RanJeet v1（58768811）与 Gemini 破折号修复（58813845） | 均为 **0.720**。 [回执](../runs/current_frontier_20261124/official_comparison.json) |
 | Dennis Guarded Fable v1（58754662）与 ATLAS（58768879） | 均为 **0.718**。 [回执](../runs/atlas_0719_20261123/official_comparison.json) |
-| LumiBee Kiro v66，58865511 | 11 月 25 日 17:55 最后核对为待评分。 [回执](../runs/kiro_0722_20261125/official_comparison.json) |
-| Rohan v12，58919923 | 11 月 26 日最新本地回执为待评分。直接提交公开固定版本。 [回执](../runs/rohan_0725_20261126/submission.json) |
+| LumiBee Kiro v66，58865511 | **0.721**，已完成。 [回执](../runs/kiro_0722_20261125/official_comparison.json) |
+| Rohan v12，58919923 | **0.725**，当前本队已评分最高，直接提交公开固定版本。 [回执](../runs/rohan_0725_20261126/submission.json) |
+| flexonafft v49，59640028 | **0.702**，已完成（实际解析至 `scriptVersionId=371027580`，未复现 0.730）。 [回执](../runs/flexonafft_0730_20261210/submission.json) |
+| kozykappa v55，59898788 | 12 月 15 日直接提交公开固定版本（公开代码上限 **0.741**，在 0.738 底座上增加 Gemini／Claude 同族近邻校准），待重评分。 [回执](../runs/kozykappa_0741_20261215/submission.json) |
 
 ## 同底座证据
 
