@@ -4,7 +4,7 @@
 
 ## 公开榜与本队成绩
 
-12 月 15 日公开代码最高分为 **0.741**（`kozykappa` v55，`scriptVersionId=382764728`），在 0.738 精确同题匹配与 GLM／Kimi／GPT／ATLAS 底座上对同族近距 ATLAS 复核引入 Matched Family Calibration（Gemini 同题正则 LDA、Claude 投票权重降至 0.20）。12 月 15 日公开榜首为 **0.842**。 [公开代码排序](https://www.kaggle.com/competitions/name-that-llm/code?sortBy=scoreDescending) · [榜单](https://www.kaggle.com/competitions/name-that-llm/leaderboard) · [kozykappa v55](https://www.kaggle.com/code/kozykappa/ntl-lb-0-741-dual-family-prompt-matching?scriptVersionId=382764728)
+12 月 15 日公开代码最高报告分为 **0.743**（`lightningv08` v65：Qwen3.8-27B + Kimi INT3 + Paired ATLAS）与 **0.741**（`kozykappa` v55，`scriptVersionId=382764728`：在 0.738 精确同题匹配与 GLM／Kimi／GPT／ATLAS 底座上增加 Matched Family Calibration）。12 月 15 日公开榜首为 **0.842**，前十门槛 **0.813**。 [公开代码排序](https://www.kaggle.com/competitions/name-that-llm/code?sortBy=scoreDescending) · [榜单](https://www.kaggle.com/competitions/name-that-llm/leaderboard) · [kozykappa v55](https://www.kaggle.com/code/kozykappa/ntl-lb-0-741-dual-family-prompt-matching?scriptVersionId=382764728)
 
 | 本队提交 | 本地存档的官方结果 |
 | --- | --- |
@@ -12,9 +12,22 @@
 | RanJeet v1（58768811）与 Gemini 破折号修复（58813845） | 均为 **0.720**。 [回执](../runs/current_frontier_20261124/official_comparison.json) |
 | Dennis Guarded Fable v1（58754662）与 ATLAS（58768879） | 均为 **0.718**。 [回执](../runs/atlas_0719_20261123/official_comparison.json) |
 | LumiBee Kiro v66，58865511 | **0.721**，已完成。 [回执](../runs/kiro_0722_20261125/official_comparison.json) |
-| Rohan v12，58919923 | **0.725**，当前本队已评分最高，直接提交公开固定版本。 [回执](../runs/rohan_0725_20261126/submission.json) |
+| Rohan v12，58919923 | **0.725**，已完成。 [回执](../runs/rohan_0725_20261126/submission.json) |
 | flexonafft v49，59640028 | **0.702**，已完成（实际解析至 `scriptVersionId=371027580`，未复现 0.730）。 [回执](../runs/flexonafft_0730_20261210/submission.json) |
-| kozykappa v55，59898788 | 12 月 15 日直接提交公开固定版本（公开代码上限 **0.741**，在 0.738 底座上增加 Gemini／Claude 同族近邻校准），待重评分。 [回执](../runs/kozykappa_0741_20261215/submission.json) |
+| kozykappa v55，59898788 | **0.738**，当前本队已评分最高；同代码固定版本较社区报告 0.741 波动 `-0.003`，反映硬阈值与规则后处理对公榜 40% 切分的敏感性。 [回执](../runs/kozykappa_0741_20261215/submission.json) |
+
+## 12 月防过拟合架构与 OOF 实测
+
+由于公开榜仅占测试集约 40%，私榜 60% 存在类别先验偏移风险，本阶段起全面禁用标点硬禁令、均匀 Sinkhorn、硬 Hungarian 分配与手工魔数倍率，统一采用按 `prompt_id` 分组 5 折交叉拟合与低自由度正则融合：
+
+- **零泄漏 12 月总语料 v2**：融合 Open Pool v21 及多项 12 月专项语料，经精确/归一化去重、与官方训练集 TF-IDF 余弦 `< 0.35` 过滤、剔除高泄漏源与路由风险样本，最终保留 **477,965** 条纯净回答，并构建精确 18 类均衡子集（144,000 条，8,000/类）、多模型同题面板（≥4 模型，407,566 条）及 Claude/GPT/Gemini 三大家族子集（含 11,604 条核验 `gemini-3.7-flash`、30,030 条 `claude-fable-5`、22,368 条 `kimi-k3`、8,981 条 `qwen3.8-max`）。
+- **GLM 逐 Token 轨迹 1D-CNN 分层 `(G, B, W)` 融合（按题 20,000 次配对自助法审计）**：
+  - 6 个公开阅读器单温度单纯形基线（`T=0.919`）：5 折 OOF **BA = 0.6857，NLL = 0.8457**；
+  - 叠加 PB115 INT4（仅改 2 列 GLM 偏移）：**BA = 0.7306，NLL = 0.7525**（净改判 `+128/-7`）；
+  - 叠加 3 类 GLM 轨迹 1D-CNN 的 1 参数 `G` 通道（`beta=[0.280, 0, 0]`）：**BA = 0.7350**（`dBA = +0.0044 ± 0.0020`，95% CI `[+0.0007, +0.0085]`，`P>0 = 0.987`，NLL `0.7406`，短文 `+0.86 pp`）；
+  - 叠加 18 类轨迹 CNN 的 2 参数 `G+B` 通道（`beta=[0.362, 0.372, 0]`）：**NLL 进一步降至 0.7339**（`-0.0187`），`BA = 0.7343`（`P>0 = 0.947`）；放开族内 `W` 通道后正则自动将 `beta_W` 收缩为 `0.000`（证实 2,399 条非 GLM 样本上族间 `B` 增益 `+0.2689 nats/row` 显著为正，而族内 `W` 过自信应置零）。
+  - 为确保训练/推理 100% 通道一致，已单独训练二值 `top1` 对齐的 `cols4` 12 通道版本（`cnn3` OOF AUC `0.8865`, NLL `0.2831`; `cnn18` AUC `0.7187`）。
+- **部分同题组注入式 DP 理论修正**：严格证明在无放回多作者同题组下，作者倾向 $\theta$ 与行级先验 $\pi_c$ 不相等（$\pi_c = \sum_m B_m a_{mc} / \sum_m m B_m$），BA 最优解码必须按行级先验逆加权 $\arg\max_c (q_{ic}/\pi_c)$；默认先以 `rho_d=0` 保守部署，待 40/60 先验偏移仿真验证后再决定是否开启。
 
 ## 同底座证据
 
