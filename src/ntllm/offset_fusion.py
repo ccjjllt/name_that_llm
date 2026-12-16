@@ -37,6 +37,12 @@ __all__ = [
     "fit_orthogonal_stage2_residual",
     "apply_orthogonal_stage2_residual",
     "crossfit_orthogonal_stage2_residual",
+    "fit_multi_orthogonal_stage2_residual",
+    "apply_multi_orthogonal_stage2_residual",
+    "crossfit_multi_orthogonal_stage2_residual",
+    "fit_joint_family_experts",
+    "apply_joint_family_experts",
+    "crossfit_joint_family_experts",
 ]
 
 
@@ -1518,3 +1524,679 @@ def crossfit_orthogonal_stage2_residual(A_oof, X_oos_list, D0_oof, y, groups, *,
     out["fold_betas"] = fold_betas
     out["fold_gammas"] = fold_gammas
     return out
+
+
+# ----------------------------------------------------------------------
+# Multi-model Joint Fisher-Orthogonal Stage-2 Residual (K deltas)
+# ----------------------------------------------------------------------
+def _multi_stack(seq, n, C, name):
+    """Stack a sequence of (n, C) arrays, defensively row-centring each."""
+    if seq is None:
+        arrs = []
+    elif isinstance(seq, dict):
+        arrs = list(seq.values())
+    elif isinstance(seq, np.ndarray):
+        if seq.ndim == 2:
+            arrs = [seq]
+        elif seq.ndim == 3:
+            arrs = list(seq)
+        else:
+            raise ValueError(f"{name} must be a sequence of (n, C) arrays")
+    else:
+        arrs = list(seq)
+    if not arrs:
+        return np.empty((0, n, C), dtype=np.float64)
+    mats = []
+    for i, x in enumerate(arrs):
+        xm = _as_scores(x, n, C, f"{name}[{i}]")
+        if not np.isfinite(xm).all():
+            raise ValueError(f"{name}[{i}] must be finite")
+        mats.append(xm - xm.mean(axis=1, keepdims=True))
+    return np.stack(mats)
+
+
+def _multi_parse_base(base_lp):
+    A = np.asarray(base_lp, dtype=np.float64)
+    if A.ndim != 2:
+        raise ValueError("base_lp must be a 2-D (n, C) array")
+    if np.isnan(A).any() or np.isposinf(A).any() \
+            or not np.isfinite(A).any(axis=1).all():
+        raise ValueError("base_lp must not contain NaN/+inf and each row "
+                         "needs a finite entry")
+    return A
+
+
+def _multi_scaled_D(Ustack, scales, active):
+    """(K, N, C) centred deltas -> (N, C, K) RMS-scaled (inactive zeroed)."""
+    K, n, C = Ustack.shape
+    scales = np.asarray(scales, dtype=np.float64).ravel()
+    active = np.asarray(active, dtype=bool).ravel()
+    usable = active & (scales > 1e-12) if K else np.zeros(0, dtype=bool)
+    D = np.zeros((K, n, C), dtype=np.float64)
+    if K and usable.any():
+        D[usable] = Ustack[usable] / scales[usable][:, None, None]
+    return np.ascontiguousarray(D.transpose(1, 2, 0))
+
+
+def _multi_R(Xstack, Ustack, scales, active, gamma):
+    D = _multi_scaled_D(Ustack, scales, active)
+    M, n, C = Xstack.shape
+    K = Ustack.shape[0]
+    if M and K:
+        gamma = np.asarray(gamma, dtype=np.float64)
+        if gamma.shape != (M, K):
+            raise ValueError("gamma must have shape (n_models, n_deltas)")
+        Xtr = Xstack.transpose(1, 2, 0)
+        return D - Xtr @ gamma
+    return D
+
+
+def _multi_core(A, Xstack, Ustack, codes, w, G, tau):
+    n, C = A.shape
+    M, K = Xstack.shape[0], Ustack.shape[0]
+    G = max(1, int(G))
+    tau = float(tau)
+    scales = np.zeros(K, dtype=np.float64)
+    if K:
+        norms = np.einsum("knc,knc->kn", Ustack, Ustack)
+        scales = np.sqrt(np.maximum(norms @ w, 0.0) / (C * float(w.sum())))
+    active = scales > 1e-12
+    n_active = int(active.sum())
+    D = _multi_scaled_D(Ustack, scales, active)
+    p = np.exp(log_softmax(A, axis=1))
+    if M and K:
+        Xtr = np.ascontiguousarray(Xstack.transpose(1, 2, 0))
+        PX = np.einsum("nc,ncm->nm", p, Xtr)
+        PD = np.einsum("nc,nck->nk", p, D)
+        VX = p[:, :, None] * (Xtr - PX[:, None, :])
+        VD = p[:, :, None] * (D - PD[:, None, :])
+        B = np.einsum("n,ncm,ncq->mq", w, Xtr, VX)
+        J = np.einsum("n,ncm,nck->mk", w, Xtr, VD)
+        B = 0.5 * (B + B.T)
+        eigvals, eigvecs = np.linalg.eigh(B)
+        thresh = 1e-12 * max(float(eigvals.max()) if eigvals.size else 0.0, 1.0)
+        inv = np.zeros_like(eigvals)
+        keep = eigvals >= thresh
+        inv[keep] = 1.0 / eigvals[keep]
+        B_pinv = (eigvecs * inv[None, :]) @ eigvecs.T
+        B_pinv = 0.5 * (B_pinv + B_pinv.T)
+        gamma = np.asarray(B_pinv @ J, dtype=np.float64)
+        R = D - Xtr @ gamma
+        # Fisher-orthogonality residual (checked, never fatal when degenerate).
+        PR = np.einsum("nc,nck->nk", p, R)
+        VR = p[:, :, None] * (R - PR[:, None, :])
+        orth_err = float(np.max(np.abs(
+            np.einsum("n,ncm,nck->mk", w, Xtr, VR)))) if K else 0.0
+    else:
+        gamma = np.empty((M, K), dtype=np.float64)
+        R = D.copy()
+        orth_err = 0.0
+    rows = np.arange(n)
+    wn = w / w.sum()
+
+    def obj_grad(beta):
+        if K:
+            Z = A + np.einsum("nck,k->nc", R, beta)
+        else:
+            Z = A
+        lp = log_softmax(Z, axis=1)
+        loss = float(-np.sum(wn * lp[rows, codes])
+                     + tau * float(np.sum(beta))
+                     + (n_active / (2.0 * G)) * float(np.sum(beta ** 2)))
+        if not K:
+            return loss, np.empty(0, dtype=np.float64)
+        q = np.exp(lp)
+        q[rows, codes] -= 1.0
+        grad = np.einsum("nck,nc->k", R, q * wn[:, None]) \
+            + tau + (n_active / G) * beta
+        return loss, np.asarray(grad, dtype=np.float64)
+
+    beta = np.zeros(K, dtype=np.float64)
+    if K and n_active:
+        bounds = [(0.0, None) if a else (0.0, 0.0) for a in active]
+        cons = [{"type": "ineq",
+                 "fun": lambda b: 1.0 - float(np.sum(b)),
+                 "jac": lambda b: -np.ones_like(b)}]
+        res = minimize(obj_grad, beta, jac=True, method="SLSQP",
+                       bounds=bounds, constraints=cons,
+                       options={"maxiter": 500, "ftol": 1e-12})
+        beta = np.clip(np.asarray(res.x, dtype=np.float64).ravel(), 0.0, None)
+        beta[~active] = 0.0
+        if beta.sum() > 1.0:
+            beta = beta / beta.sum()
+    loss, _ = obj_grad(beta)
+    if K:
+        lp_after = log_softmax(A + np.einsum("nck,k->nc", R, beta), axis=1)
+    else:
+        lp_after = log_softmax(A, axis=1)
+    return {"beta": beta, "gamma": gamma, "scales": scales,
+            "active": active, "n_prompts": int(G), "n_active": n_active,
+            "loss": float(loss), "oof_lp": lp_after, "R": R,
+            "orth_err": float(orth_err)}
+
+
+def _multi_public_fit(core):
+    return {"beta": core["beta"], "gamma": core["gamma"],
+            "scales": core["scales"], "active": core["active"],
+            "n_prompts": int(core["n_prompts"]),
+            "n_active": int(core["n_active"]), "loss": float(core["loss"]),
+            "oof_lp": core["oof_lp"]}
+
+
+def _multi_mean_nll(lp, codes, w):
+    wn = w / w.sum()
+    return float(-np.sum(wn * lp[np.arange(codes.size), codes]))
+
+
+def fit_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, y,
+                                         prompts=None, tau=0.0, n_splits=5,
+                                         groups=None):
+    """Joint Fisher-orthogonal Stage-2 residual for K deltas.
+
+    ``base_lp`` is ``[N, C]`` frozen OOS log-probs ``A``; ``oos_list`` is a
+    sequence of ``M`` ``[N,C]`` OOS reader matrices (row-centred here
+    defensively); ``deltas_raw`` is a sequence of ``K`` ``[N,C]`` raw
+    ``S2 - S1`` deltas (each row-centred to ``U_k = H_C(S2_k - S1_k)``).
+    Class-balanced weights ``w_i = N / (C_present * n_{y_i})`` and
+    ``G = len(unique(prompts))``.  Per-delta weighted RMS
+    ``s_k = sqrt(sum_i w_i ||U_ik||^2 / (C sum_i w_i))``; deltas with
+    ``s_k <= 1e-12`` are inactive (zeroed).  With ``p = softmax(A)``,
+    ``V_i = diag(p_i) - p_i p_i^T``, ``B = sum_i w_i X_i^T V_i X_i`` and
+    ``J = sum_i w_i X_i^T V_i D_i`` (computed via
+    ``V_i Z_i = p_i * (Z_i - p_i^T Z_i)``), gamma is the exact eigh
+    pseudoinverse solution (eigenvalues ``< 1e-12 * max(max_eig, 1)``
+    dropped) of ``B gamma = J`` and ``R = D - X gamma`` is Fisher
+    orthogonal.  ``beta >= 0`` (inactive ``beta_k = 0``), ``sum beta <= 1``
+    minimises ``L_bal(A + sum_k beta_k R_k) + tau sum beta
+    + (K_active / (2G)) ||beta||^2`` by SLSQP with exact gradient.
+    Returns ``{"beta", "gamma", "scales", "active", "n_prompts",
+    "n_active", "loss", "oof_lp"}`` with ``oof_lp`` the in-sample applied
+    log-probs.  ``n_splits`` is accepted for symmetry (use
+    :func:`crossfit_multi_orthogonal_stage2_residual` for OOF).
+    """
+    if prompts is None:
+        prompts = groups
+    A = _multi_parse_base(base_lp)
+    n, C = A.shape
+    Xstack = _multi_stack(oos_list, n, C, "oos_list")
+    Ustack = _multi_stack(deltas_raw, n, C, "deltas_raw")
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match base_lp")
+    tau_f = float(tau)
+    if not np.isfinite(tau_f):
+        raise ValueError("tau must be finite")
+    G = _orth_n_prompts(prompts, n)
+    core = _multi_core(A, Xstack, Ustack, codes,
+                       _balanced_weights(codes, C, True), G, tau_f)
+    return _multi_public_fit(core)
+
+
+def apply_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, fit):
+    """Apply a multi-model orthogonal fit to new rows (log-probs)."""
+    if not isinstance(fit, dict) or not {"beta", "gamma", "scales", "active"} <= set(fit):
+        raise ValueError("fit must be the dict returned by "
+                         "fit_multi_orthogonal_stage2_residual")
+    A = _multi_parse_base(base_lp)
+    n, C = A.shape
+    Xstack = _multi_stack(oos_list, n, C, "oos_list")
+    Ustack = _multi_stack(deltas_raw, n, C, "deltas_raw")
+    beta = np.asarray(fit["beta"], dtype=np.float64).ravel()
+    gamma = np.asarray(fit["gamma"], dtype=np.float64)
+    scales = np.asarray(fit["scales"], dtype=np.float64).ravel()
+    active = np.asarray(fit["active"], dtype=bool).ravel()
+    if beta.size != Ustack.shape[0] or scales.size != Ustack.shape[0] \
+            or active.size != Ustack.shape[0]:
+        raise ValueError("fit beta/scales/active lengths must match deltas_raw")
+    if gamma.shape != (Xstack.shape[0], Ustack.shape[0]):
+        raise ValueError("fit gamma must have shape (n_models, n_deltas)")
+    if not Ustack.shape[0]:
+        return log_softmax(A, axis=1)
+    R = _multi_R(Xstack, Ustack, scales, active, gamma)
+    return log_softmax(A + np.einsum("nck,k->nc", R, beta), axis=1)
+
+
+def crossfit_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, y,
+                                              prompts=None, tau=0.0,
+                                              n_splits=5, groups=None):
+    """Strict prompt-grouped cross-fitting of the multi-model residual.
+
+    Scales, gamma and beta are refitted inside each fold-train and applied
+    to the held-out fold.  Returns ``{"oof_lp", "fit", "fold_betas",
+    "oof_nll", "base_nll"}`` where ``fit`` is the full-train fit, NLLs are
+    class-balanced weighted-mean NLLs (same weights as the fit), and
+    ``fold_betas`` holds one ``beta`` array per fold.
+    """
+    if prompts is None:
+        prompts = groups
+    A = _multi_parse_base(base_lp)
+    n, C = A.shape
+    Xstack = _multi_stack(oos_list, n, C, "oos_list")
+    Ustack = _multi_stack(deltas_raw, n, C, "deltas_raw")
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match base_lp")
+    tau_f = float(tau)
+    if not np.isfinite(tau_f):
+        raise ValueError("tau must be finite")
+    w = _balanced_weights(codes, C, True)
+    G = _orth_n_prompts(prompts, n)
+    full = _multi_core(A, Xstack, Ustack, codes, w, G, tau_f)
+    base_nll = _multi_mean_nll(log_softmax(A, axis=1), codes, w)
+    folds = _group_folds(prompts, n, int(n_splits)) if prompts is not None else []
+    if not folds:
+        oof_lp = full["oof_lp"]
+        return {"oof_lp": oof_lp, "fit": _multi_public_fit(full),
+                "fold_betas": [],
+                "oof_nll": _multi_mean_nll(oof_lp, codes, w),
+                "base_nll": float(base_nll)}
+    prompts_arr = np.asarray(prompts).ravel()
+    oof_lp = np.empty_like(full["oof_lp"])
+    fold_betas = []
+    for train_idx, test_idx in folds:
+        train_idx = np.asarray(train_idx)
+        test_idx = np.asarray(test_idx)
+        w_tr = _balanced_weights(codes[train_idx], C, True)
+        G_tr = _orth_n_prompts(prompts_arr[train_idx], train_idx.size)
+        core_tr = _multi_core(A[train_idx], Xstack[:, train_idx, :],
+                              Ustack[:, train_idx, :], codes[train_idx],
+                              w_tr, G_tr, tau_f)
+        if Ustack.shape[0]:
+            R_te = _multi_R(Xstack[:, test_idx, :], Ustack[:, test_idx, :],
+                            core_tr["scales"], core_tr["active"],
+                            core_tr["gamma"])
+            oof_lp[test_idx] = log_softmax(
+                A[test_idx] + np.einsum("nck,k->nc", R_te, core_tr["beta"]),
+                axis=1)
+        else:
+            oof_lp[test_idx] = log_softmax(A[test_idx], axis=1)
+        fold_betas.append(np.array(core_tr["beta"], dtype=np.float64))
+    return {"oof_lp": oof_lp, "fit": _multi_public_fit(full),
+            "fold_betas": fold_betas,
+            "oof_nll": _multi_mean_nll(oof_lp, codes, w),
+            "base_nll": float(base_nll)}
+
+
+# ----------------------------------------------------------------------
+# Joint 3-DOF Family-Mass-Preserving Expert Fusion
+# ----------------------------------------------------------------------
+def _joint_channel_lists(channels, n, C):
+    if isinstance(channels, dict):
+        names = list(channels.keys())
+        raw = [channels[k] for k in names]
+    else:
+        raw = list(channels)
+        names = [str(i) for i in range(len(raw))]
+    lists = []
+    for name, v in zip(names, raw):
+        if isinstance(v, np.ndarray):
+            subs = [v] if v.ndim == 2 else list(v) if v.ndim == 3 else None
+            if subs is None:
+                raise ValueError(f"channels[{name!r}] must be [N, C] arrays")
+        elif isinstance(v, (list, tuple)):
+            subs = list(v)
+        else:
+            arr = np.asarray(v, dtype=np.float64)
+            if arr.ndim == 2:
+                subs = [arr]
+            elif arr.ndim == 3:
+                subs = list(arr)
+            else:
+                raise ValueError(f"channels[{name!r}] must be [N, C] arrays")
+        block = []
+        for e, s in enumerate(subs):
+            a = np.asarray(s, dtype=np.float64)
+            if a.shape != (n, C):
+                raise ValueError(f"channels[{name!r}][{e}] must have shape "
+                                 f"({n}, {C}), got {a.shape}")
+            block.append(a)
+        lists.append(block)
+    return names, lists
+
+
+def _joint_slice_channels(lists, idx):
+    return [[a[idx] for a in subs] for subs in lists]
+
+
+def _joint_topk_mask(base_scores, families, topk):
+    n, C = base_scores.shape
+    k = int(topk)
+    if k < 1 or k > C:
+        raise ValueError(f"topk must lie in [1, {C}]")
+    top = np.argsort(-base_scores, axis=1, kind="stable")[:, :k]
+    mask = np.zeros((n, len(families)), dtype=bool)
+    for f, (_, cols) in enumerate(families):
+        mask[:, f] = np.isin(top, np.asarray(cols)).any(axis=1)
+    return mask
+
+
+def _joint_lookup_scale(scales_in, ch_name, e, fam_key):
+    if not isinstance(scales_in, dict):
+        return 0.0, 0.0
+    for ch_key in (ch_name, str(ch_name)):
+        if ch_key not in scales_in:
+            continue
+        ch_block = scales_in[ch_key]
+        if not isinstance(ch_block, dict):
+            continue
+        for e_key in (e, str(e)):
+            if e_key not in ch_block:
+                continue
+            fam_block = ch_block[e_key]
+            if not isinstance(fam_block, dict):
+                continue
+            for f_key in (fam_key, str(fam_key)):
+                if f_key in fam_block:
+                    pair = fam_block[f_key]
+                    try:
+                        return float(pair[0]), float(pair[1])
+                    except Exception:
+                        return 0.0, 0.0
+    return 0.0, 0.0
+
+
+def _joint_deltas(base_logp, lists, names, families, mask, w,
+                  scales_in=None, denom_counts=None):
+    """Channel deltas (H, N, C) and (s0|eF, seF) scales per sub-expert.
+
+    ``s_{eF}`` / ``s_{0|e,F}`` are weighted RMS values on valid rows
+    (``denominator |F| * sum_valid w``); degenerate/empty cases give 0.
+    A sub-expert contributes ``(s0/se) u_e - u_0`` on valid rows when
+    ``se > 1e-12`` and 0 otherwise, averaged over its channel's fixed
+    sub-expert count (missing sub-experts contribute 0).
+    """
+    n, C = base_logp.shape
+    H = len(names)
+    Dstack = np.zeros((H, n, C), dtype=np.float64)
+    scales = {}
+    counts = []
+    for hi, ch_name in enumerate(names):
+        subs = lists[hi] if hi < len(lists) else []
+        counts.append(int(len(subs)))
+        denom = len(subs)
+        if denom_counts is not None and hi < len(denom_counts):
+            denom = int(denom_counts[hi])
+        if denom <= 0:
+            denom = max(1, len(subs))
+        ch_scales = {}
+        scales[ch_name] = ch_scales
+        for e, S in enumerate(subs):
+            e_scales = {}
+            ch_scales[e] = e_scales
+            for f, (fam_key, cols) in enumerate(families):
+                cols_arr = np.asarray(cols, dtype=np.int64)
+                Sf = S[:, cols_arr]
+                valid = mask[:, f] & np.isfinite(Sf).all(axis=1)
+                baseF = base_logp[:, cols_arr]
+                u0 = baseF - baseF.mean(axis=1, keepdims=True)
+                u0 = np.where(np.isfinite(u0), u0, 0.0)
+                S_clean = np.where(np.isfinite(Sf), Sf, 0.0)
+                ue = S_clean - S_clean.mean(axis=1, keepdims=True)
+                if scales_in is None:
+                    if valid.any() and float(w[valid].sum()) > 0.0:
+                        wv = w[valid]
+                        dw = float(wv.sum()) * float(cols_arr.size)
+                        se = float(np.sqrt(
+                            float(np.sum(wv * np.sum(ue[valid] ** 2, axis=1))) / dw))
+                        s0 = float(np.sqrt(
+                            float(np.sum(wv * np.sum(u0[valid] ** 2, axis=1))) / dw))
+                    else:
+                        s0 = se = 0.0
+                else:
+                    s0, se = _joint_lookup_scale(scales_in, ch_name, e, fam_key)
+                e_scales[fam_key] = (float(s0), float(se))
+                if valid.any() and se > 1e-12:
+                    idx = np.flatnonzero(valid)
+                    d_valid = (s0 / se) * ue[idx] - u0[idx]
+                    Dstack[hi][np.ix_(idx, cols_arr)] += d_valid / float(denom)
+    return Dstack, scales, counts
+
+
+def _joint_apply_from_deltas(base_logp, Dstack, b, families, mask):
+    out = np.array(base_logp, dtype=np.float64, copy=True)
+    if Dstack.shape[0] == 0 or np.asarray(b).size == 0:
+        return out
+    b = np.asarray(b, dtype=np.float64).ravel()
+    if not np.any(b):
+        return out
+    delta_all = np.einsum("h,hnc->nc", b, Dstack)
+    for f, (_, cols) in enumerate(families):
+        if len(cols) <= 1:
+            continue
+        active = mask[:, f]
+        if not active.any():
+            continue
+        cols_arr = np.asarray(cols, dtype=np.int64)
+        baseF = base_logp[np.ix_(active, cols_arr)]
+        log_num = baseF + delta_all[np.ix_(active, cols_arr)]
+        log_mass = logsumexp(baseF, axis=1)
+        out[np.ix_(active, cols_arr)] = (
+            log_mass[:, None] + log_num - logsumexp(log_num, axis=1)[:, None])
+    return out
+
+
+def _joint_predict(base_logp, lists, names, families, topk, scales,
+                   counts, b):
+    mask = _joint_topk_mask(base_logp, families, topk)
+    w_dummy = np.ones(base_logp.shape[0], dtype=np.float64)
+    Dstack, _, _ = _joint_deltas(base_logp, lists, names, families, mask,
+                                 w_dummy, scales_in=scales,
+                                 denom_counts=counts)
+    return _joint_apply_from_deltas(base_logp, Dstack, b, families, mask)
+
+
+def _joint_fit_core(base_logp, lists, names, codes, w, families, topk, l2):
+    n, C = base_logp.shape
+    l2 = float(l2)
+    if not np.isfinite(l2) or l2 < 0.0:
+        raise ValueError("l2 must be finite and >= 0")
+    mask = _joint_topk_mask(base_logp, families, topk)
+    Dstack, scales, counts = _joint_deltas(base_logp, lists, names, families,
+                                           mask, w)
+    H = len(names)
+    rows = np.arange(n)
+    pos_maps = []
+    for _, cols in families:
+        pm = np.full(C, -1, dtype=np.int64)
+        pm[np.asarray(cols)] = np.arange(len(cols))
+        pos_maps.append(pm)
+
+    def obj_grad(b):
+        b = np.asarray(b, dtype=np.float64).ravel()
+        lp = _joint_apply_from_deltas(base_logp, Dstack, b, families, mask)
+        loss = float(-(w @ lp[rows, codes]) + l2 * float(np.sum(b ** 2)))
+        grad = 2.0 * l2 * b.copy()
+        if H:
+            delta_all = np.einsum("h,hnc->nc", b, Dstack)
+            for f, (_, cols) in enumerate(families):
+                if len(cols) <= 1:
+                    continue
+                cols_arr = np.asarray(cols, dtype=np.int64)
+                idx = np.flatnonzero(mask[:, f] & (pos_maps[f][codes] >= 0))
+                if idx.size == 0:
+                    continue
+                baseF = base_logp[np.ix_(idx, cols_arr)]
+                log_num = baseF + delta_all[np.ix_(idx, cols_arr)]
+                r = np.exp(log_softmax(log_num, axis=1))
+                Dsub = Dstack[:, idx, :][:, :, cols_arr]
+                exp_d = np.einsum("nl,hnl->nh", r, Dsub)
+                pos_y = pos_maps[f][codes[idx]]
+                d_y = Dsub[:, np.arange(idx.size), pos_y].T
+                grad = grad + w[idx] @ (exp_d - d_y)
+        return loss, np.asarray(grad, dtype=np.float64)
+
+    b = np.zeros(H, dtype=np.float64)
+    if H:
+        cons = [{"type": "ineq",
+                 "fun": lambda x: 1.0 - float(np.sum(x)),
+                 "jac": lambda x: -np.ones_like(x)}]
+        res = minimize(obj_grad, b, jac=True, method="SLSQP",
+                       bounds=[(0.0, None)] * H, constraints=cons,
+                       options={"maxiter": 500, "ftol": 1e-12})
+        b = np.clip(np.asarray(res.x, dtype=np.float64).ravel(), 0.0, None)
+        if b.sum() > 1.0:
+            b = b / b.sum()
+    lp_after = _joint_apply_from_deltas(base_logp, Dstack, b, families, mask)
+    loss = float(-(w @ lp_after[rows, codes]) + l2 * float(np.sum(b ** 2)))
+    return {"b": b, "loss": loss, "oof_lp": lp_after, "scales": scales,
+            "expert_counts": counts}
+
+
+def _joint_fit_dict(core, names, families, topk, l2):
+    fam_dict = {key: [int(c) for c in cols] for key, cols in families}
+    scales = core["scales"]
+    base_rms, expert_rms = {}, {}
+    for ch_name, ch_block in scales.items():
+        base_rms[ch_name], expert_rms[ch_name] = {}, {}
+        for e, fam_block in ch_block.items():
+            base_rms[ch_name][e] = {fk: float(v[0]) for fk, v in fam_block.items()}
+            expert_rms[ch_name][e] = {fk: float(v[1]) for fk, v in fam_block.items()}
+    b = core["b"]
+    return {"b": b, "beta": b, "betas": b,
+            "channel_names": list(names), "channels": list(names),
+            "family_cols": fam_dict, "families": fam_dict,
+            "topk": int(topk), "l2": float(l2),
+            "scales": scales, "scale_pairs": scales,
+            "expert_scales": scales,
+            "base_scales": base_rms, "base_rms": base_rms,
+            "expert_rms": expert_rms,
+            "expert_counts": list(core["expert_counts"]),
+            "channel_expert_counts": list(core["expert_counts"]),
+            "n_channels": int(len(names)), "loss": float(core["loss"]),
+            "oof_lp": core["oof_lp"]}
+
+
+def _joint_parse_base(base_lp):
+    raw = np.asarray(base_lp, dtype=np.float64)
+    if raw.ndim != 2:
+        raise ValueError("base_lp must be a 2-D (n, C) array")
+    n, C = raw.shape
+    return _log_probs_from_scores(_as_scores(raw, n, C, "base_lp"), "base_lp")
+
+
+def fit_joint_family_experts(base_lp, channels, y, prompts, family_cols,
+                             topk=2, l2=5.0, class_balanced=True):
+    """Joint family-mass-preserving expert fusion with shared ``b >= 0``.
+
+    ``channels`` maps a channel name to a fixed list of ``[N, C]`` sub-expert
+    arrays (``np.nan`` = unscored).  Routing ``M_iF`` is the top-``topk``
+    mask from ``base_lp`` (computed once).  A sub-expert is valid on
+    ``(i, F)`` iff routed and all ``F`` columns are finite; inside ``F`` it
+    is centred (``u_e``), the base is centred (``u_0``), weighted RMS values
+    ``s_{eF}`` and ``s_{0|e,F}`` are computed on valid rows (saved in the
+    fit dict), and the relative-to-base delta
+    ``d_e = (s_{0|e,F}/s_{eF}) u_e - u_0`` (0 when degenerate/invalid) is
+    averaged over the channel's fixed sub-expert count.  With
+    ``delta_F = sum_ch b_ch d_{ch,F}``, ``b >= 0``, ``sum b <= 1``,
+    ``log q_c = log P_i(F) + log_softmax_F(base_F + delta_F)_c`` for routed
+    families (exact family-mass preservation), unchanged elsewhere.
+    Minimises ``-sum_i w_i log q_{i,y_i} + l2 ||b||^2`` (``w`` class-balanced
+    summing to ``n``; ``l2`` on the summed scale) by SLSQP with exact
+    gradient.  Returns a fit dict with ``b``/``beta``, ``channel_names``,
+    ``family_cols``, ``topk``, ``l2``, ``scales`` =
+    ``{channel: {subexpert: {family: (s0|eF, seF)}}}``,
+    ``expert_counts`` and in-sample ``oof_lp``.  ``prompts`` is unused by
+    this single fit (see :func:`crossfit_joint_family_experts`).
+    """
+    base_logp = _joint_parse_base(base_lp)
+    n, C = base_logp.shape
+    names, lists = _joint_channel_lists(channels, n, C)
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match base_lp")
+    families, _ = _parse_families(family_cols, C)
+    w = _balanced_weights(codes, C, bool(class_balanced))
+    core = _joint_fit_core(base_logp, lists, names, codes, w, families,
+                           topk, l2)
+    return _joint_fit_dict(core, names, families, topk, l2)
+
+
+def apply_joint_family_experts(base_lp, channels, fit):
+    """Apply a joint family-expert fit (saved scales/b) to new rows."""
+    if not isinstance(fit, dict):
+        raise ValueError("fit must be the dict returned by fit_joint_family_experts")
+    b = fit.get("b", fit.get("beta", fit.get("betas")))
+    if b is None:
+        raise ValueError("fit must contain b/beta")
+    b = np.asarray(b, dtype=np.float64).ravel()
+    names_fit = fit.get("channel_names") or fit.get("channels") or []
+    fam_fit = fit.get("family_cols", fit.get("families"))
+    if fam_fit is None:
+        raise ValueError("fit must contain family_cols")
+    topk = fit.get("topk", 2)
+    scales = fit.get("scales", fit.get("expert_scales",
+                                       fit.get("scale_pairs")))
+    counts = fit.get("expert_counts", fit.get("channel_expert_counts"))
+    base_logp = _joint_parse_base(base_lp)
+    n, C = base_logp.shape
+    names_passed, lists_passed = _joint_channel_lists(channels, n, C)
+    if names_fit:
+        lists_use = []
+        for pos, name in enumerate(names_fit):
+            hit = None
+            for cand in (name, str(name)):
+                if cand in names_passed:
+                    hit = lists_passed[names_passed.index(cand)]
+                    break
+            if hit is None:
+                hit = lists_passed[pos] if pos < len(lists_passed) else []
+            lists_use.append(hit)
+        names_use = list(names_fit)
+    else:
+        names_use, lists_use = names_passed, lists_passed
+    families, _ = _parse_families(fam_fit, C)
+    return _joint_predict(base_logp, lists_use, names_use, families, topk,
+                          scales, counts, b)
+
+
+def crossfit_joint_family_experts(base_lp, channels, y, prompts, family_cols,
+                                  topk=2, l2=5.0, n_splits=5,
+                                  class_balanced=True):
+    """Prompt-grouped cross-fitting of the joint family-expert fusion.
+
+    Scales and ``b`` are refitted on each fold-train and applied to the
+    held-out fold (routing is per-row from the frozen base).  Returns a
+    dict with cross-fitted ``oof_lp``, the full-train ``fit``,
+    ``fold_betas`` (one ``b`` array per fold; aliases ``fold_b``/``fold_bs``),
+    ``b``/``beta`` (full fit) and weighted-mean ``oof_nll``/``base_nll``.
+    """
+    base_logp = _joint_parse_base(base_lp)
+    n, C = base_logp.shape
+    names, lists = _joint_channel_lists(channels, n, C)
+    codes = _encode_y(y, C)
+    if codes.size != n:
+        raise ValueError("y length must match base_lp")
+    families, _ = _parse_families(family_cols, C)
+    w_full = _balanced_weights(codes, C, bool(class_balanced))
+    full = _joint_fit_core(base_logp, lists, names, codes, w_full, families,
+                           topk, l2)
+    full_fit = _joint_fit_dict(full, names, families, topk, l2)
+    base_nll = _multi_mean_nll(base_logp, codes, w_full)
+    folds = _group_folds(prompts, n, int(n_splits)) if prompts is not None else []
+    if not folds:
+        oof_lp = full["oof_lp"]
+        return {"oof_lp": oof_lp, "fit": full_fit, "fold_betas": [],
+                "fold_b": [], "fold_bs": [], "b": full["b"],
+                "beta": full["b"],
+                "oof_nll": _multi_mean_nll(oof_lp, codes, w_full),
+                "base_nll": float(base_nll)}
+    oof_lp = np.empty_like(full["oof_lp"])
+    fold_bs = []
+    for train_idx, test_idx in folds:
+        train_idx = np.asarray(train_idx)
+        test_idx = np.asarray(test_idx)
+        w_tr = _balanced_weights(codes[train_idx], C, bool(class_balanced))
+        core_tr = _joint_fit_core(base_logp[train_idx],
+                                  _joint_slice_channels(lists, train_idx),
+                                  names, codes[train_idx], w_tr, families,
+                                  topk, l2)
+        oof_lp[test_idx] = _joint_predict(
+            base_logp[test_idx], _joint_slice_channels(lists, test_idx),
+            names, families, topk, core_tr["scales"],
+            core_tr["expert_counts"], core_tr["b"])
+        fold_bs.append(np.array(core_tr["b"], dtype=np.float64))
+    return {"oof_lp": oof_lp, "fit": full_fit, "fold_betas": fold_bs,
+            "fold_b": fold_bs, "fold_bs": fold_bs, "b": full["b"],
+            "beta": full["b"],
+            "oof_nll": _multi_mean_nll(oof_lp, codes, w_full),
+            "base_nll": float(base_nll)}

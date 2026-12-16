@@ -12,11 +12,14 @@ Stage-A simplex via single_lp only; the group residual is a separate
 prompt-grouped gated scalar in Stage 3b). The zero-train-exposure
 Dec-2026 lexical readers (ntl-stylo-v3-dec2026, ntl-tfidf-idf-v4-dec2026)
 run cleanly on CPU at the head of Stage 2 and enter the Stage-A simplex
-via their aligned sibling oof_s1_oos.npz; Siddhant's q38r4 Stage-1 +
-Stage-2 pair, when both score files are attached, enters separately as a
-prompt-grouped cross-fitted Fisher-orthogonal residual (Stage 3c). A Stage-5b family-CLM +
-trajectory-CNN stage then applies 1-DOF family-mass-preserving scalars
-per attached ntl-clm-*-dec2026 family. Stage 4 uses only real public assets:
+via their aligned sibling oof_s1_oos.npz; every attached Stage-2-minus-
+Stage-1 pair (q38r4, plus NextGen full-minus-stage15 under
+NTLLM_PREFER_OOS=1) enters separately as a prompt-grouped cross-fitted
+multi-model Fisher-orthogonal residual (Stage 3c). Stage 6 ATLAS and the
+Stage-5b family-CLM + trajectory-CNN channels are then fused jointly in
+one 3-DOF family-mass-preserving call when train OOF is available
+(ATLAS-only checkpoint first; sequential 1-DOF scalars as fallback).
+Stage 4 uses only real public assets:
 glm_stage.py/pbfeat.py with GLM-5.3 INT4, the ntl-segrun binary over the
 Flash IQ3 segments, our cols4 cnn3/cnn18 trajectory readers, and the
 optional Kimi INT3 stage with its layer-69 probe. Stage 6 is gated by
@@ -154,7 +157,10 @@ def ntllm_imports() -> dict:
         fit_family_mass_preserving_offset, fit_group_residual_gate,
         fit_hierarchical_cnn_gbw, fit_offset_stage, fit_simplex_global_temp,
         apply_orthogonal_stage2_residual, crossfit_orthogonal_stage2_residual,
-        fit_orthogonal_stage2_residual)
+        fit_orthogonal_stage2_residual,
+        crossfit_multi_orthogonal_stage2_residual,
+        apply_multi_orthogonal_stage2_residual,
+        crossfit_joint_family_experts, apply_joint_family_experts)
     from ntllm.trajectory_reader import (  # noqa: E402
         build_pair_channels, load_glm_cols4_tsv_pair, load_reader,
         multiclass_channels_from_clm, predict_logprobs)
@@ -837,61 +843,131 @@ def _npz_test_lp(path: Path | None, target_ids: list[str]) -> np.ndarray | None:
 
 
 def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
-                           train_ids, test_ids):
-    """q38r4 Stage-2-minus-Stage-1 orthogonal residual on the frozen simplex.
+                           train_ids, test_ids, extra_pairs=None):
+    """Multi-model Fisher-orthogonal Stage-2 residual on the frozen simplex.
 
-    Active only when both oof__q38r4__stage1_on_train.npz and
-    oof__q38r4__oof.npz are attached and a matching test delta exists
-    (explicit test scores in those files, else q38r4/q38r_stage1 test
-    entries). Prompt-grouped cross-fitted; applied only on a strict
-    balanced-NLL gain with beta > 0. Any absence/failure is a loud no-op.
+    Collects every available Stage-2-minus-Stage-1 pair: the q38r4 pair
+    (when its test delta exists, exactly as before) plus any Dec-2026
+    NextGen ``full_best - stage15_best`` pairs supplied via ``extra_pairs``
+    by ``stage2_readers`` (only built under ``NTLLM_PREFER_OOS=1`` when
+    both checkpoints/OOF files exist; each pair is single_lp if available
+    else lp).  Uses the multi-model cross-fitted fitter whenever
+    available, falling back to the single-delta fitter on the first pair
+    for older packages.  Applied only on a strict cross-fitted
+    balanced-NLL gain with ``np.any(beta > 0)``.  Absence is a loud no-op.
     """
-    s1_path = find_file("oof__q38r4__stage1_on_train.npz")
-    s2_path = find_file("oof__q38r4__oof.npz")
-    if s1_path is None or s2_path is None:
-        log("stage3c", status="skipped-q38r4-not-attached",
-            stage1=bool(s1_path), stage2=bool(s2_path)); return oof_lp, test_lp
     if oof_lp is None or test_lp is None:
         log("stage3c", status="skipped-no-base"); return oof_lp, test_lp
-    if not all(k in F for k in ("crossfit_orthogonal_stage2_residual",
-                                "apply_orthogonal_stage2_residual")):
+    use_multi = all(k in F for k in ("crossfit_multi_orthogonal_stage2_residual",
+                                     "apply_multi_orthogonal_stage2_residual"))
+    use_single = all(k in F for k in ("crossfit_orthogonal_stage2_residual",
+                                      "apply_orthogonal_stage2_residual"))
+    if not use_multi and not use_single:
         log("stage3c", status="skipped-no-orthogonal-fitters"); return oof_lp, test_lp
     try:
-        s1 = align_scores(s1_path, train_ids)
-        s2 = align_scores(s2_path, train_ids)
-        if s1 is None or s2 is None:
-            log("stage3c", status="skipped-unaligned-oof"); return oof_lp, test_lp
-        d0_oof, scale = _rms_centered_delta(s2, s1)
+        # (label, centred-unscaled OOF delta, centred-unscaled test delta)
+        pairs: list[tuple[str, np.ndarray, np.ndarray]] = []
+        s1_path = find_file("oof__q38r4__stage1_on_train.npz")
+        s2_path = find_file("oof__q38r4__oof.npz")
+        if s1_path is None or s2_path is None:
+            log("stage3c", status="q38r4-not-attached",
+                stage1=bool(s1_path), stage2=bool(s2_path))
+        else:
+            s1 = align_scores(s1_path, train_ids)
+            s2 = align_scores(s2_path, train_ids)
+            if s1 is None or s2 is None:
+                log("stage3c", status="q38r4-unaligned-oof")
+            else:
+                s1_test = _npz_test_lp(s1_path, test_ids)
+                s2_test = _npz_test_lp(s2_path, test_ids)
+                if s1_test is None:
+                    s1_test = test_d.get("q38r4_stage1") or test_d.get("q38r_stage1")
+                if s2_test is None:
+                    s2_test = test_d.get("q38r4") or test_d.get("q38r")
+                if s1_test is None or s2_test is None:
+                    log("stage3c", status="q38r4-no-test-delta",
+                        s1_test=s1_test is not None, s2_test=s2_test is not None)
+                else:
+                    d_oof, _ = _rms_centered_delta(s2, s1, scale=1.0)
+                    d_test, _ = _rms_centered_delta(s2_test, s1_test, scale=1.0)
+                    pairs.append(("q38r4", d_oof, d_test))
+        if extra_pairs and os.environ.get("NTLLM_PREFER_OOS", "0") == "1":
+            for item in extra_pairs:
+                try:
+                    if isinstance(item, dict):
+                        label = str(item.get("name", "nextgen"))
+                        p_s1, p_s2 = item["s1_oof"], item["s2_oof"]
+                        p_s1t, p_s2t = item["s1_test"], item["s2_test"]
+                    else:
+                        label = str(item[4]) if len(item) > 4 else "nextgen"
+                        p_s1, p_s2, p_s1t, p_s2t = item[0], item[1], item[2], item[3]
+                    p_s1, p_s2 = np.asarray(p_s1, dtype=np.float64), np.asarray(p_s2, dtype=np.float64)
+                    p_s1t, p_s2t = np.asarray(p_s1t, dtype=np.float64), np.asarray(p_s2t, dtype=np.float64)
+                    if p_s1.shape != np.asarray(oof_lp).shape or p_s2.shape != p_s1.shape \
+                            or p_s1t.shape != np.asarray(test_lp).shape \
+                            or p_s2t.shape != p_s1t.shape \
+                            or not np.isfinite(p_s1).all() or not np.isfinite(p_s2).all() \
+                            or not np.isfinite(p_s1t).all() or not np.isfinite(p_s2t).all():
+                        log("stage3c", reader=label, status="extra-pair-skipped-bad-shape")
+                        continue
+                    d_oof, _ = _rms_centered_delta(p_s2, p_s1, scale=1.0)
+                    d_test, _ = _rms_centered_delta(p_s2t, p_s1t, scale=1.0)
+                    pairs.append((label, d_oof, d_test))
+                except Exception as exc:
+                    log("stage3c", status="extra-pair-failed", err=repr(exc)[:140])
+        if not pairs:
+            log("stage3c", status="skipped-no-pairs"); return oof_lp, test_lp
         names = [k for k in oof_d if k in test_d]
         x_oof = [centered(oof_d[k]) for k in names]
         x_test = [centered(test_d[k]) for k in names]
+        base_oof = np.asarray(oof_lp, dtype=np.float64)
+        base_test = np.asarray(test_lp, dtype=np.float64)
+        before = _balanced_nll(base_oof, y)
+        if use_multi:
+            fit = F["crossfit_multi_orthogonal_stage2_residual"](
+                base_oof, x_oof, [d for _, d, _ in pairs], y, prompts)
+            full = fit.get("fit", fit) if isinstance(fit, dict) else {}
+            beta = np.asarray(full.get("beta", []), dtype=np.float64).ravel() \
+                if isinstance(full, dict) else np.empty(0)
+            oof_after = np.asarray(fit.get("oof_lp", oof_lp), dtype=np.float64) \
+                if isinstance(fit, dict) else base_oof
+            after = _balanced_nll(oof_after, y)
+            if not np.any(beta > 0) or not np.isfinite(after) or after >= before - 1e-12:
+                log("stage3c", status="skipped-no-cv-gain",
+                    beta=[round(float(b), 4) for b in beta],
+                    pairs=[p[0] for p in pairs],
+                    nll_before=round(float(before), 6), nll_after=round(float(after), 6))
+                return oof_lp, test_lp
+            cand = to_logprobs(F["apply_multi_orthogonal_stage2_residual"](
+                base_test, x_test, [d for _, _, d in pairs], full))
+            write_submission(test_ids, cand, "stage3c-multi-orth")
+            log("stage3c", status="ok-multi",
+                beta=[round(float(b), 4) for b in beta], pairs=[p[0] for p in pairs],
+                nll_before=round(float(before), 6), nll_after=round(float(after), 6),
+                readers=len(names))
+            return oof_after, cand
+        # Legacy single-delta fallback (first pair only), RMS-normalised.
+        label, d_oof_raw, d_test_raw = pairs[0]
+        scale = float(np.sqrt(np.mean(d_oof_raw * d_oof_raw))) if d_oof_raw.size else 0.0
+        if not np.isfinite(scale) or scale <= 0:
+            log("stage3c", status="skipped-degenerate-delta", pair=label)
+            return oof_lp, test_lp
+        d0_oof = d_oof_raw / scale
         fit = F["crossfit_orthogonal_stage2_residual"](
-            np.asarray(oof_lp, dtype=np.float64), x_oof, d0_oof, y, prompts)
+            base_oof, x_oof, d0_oof, y, prompts)
         full = fit.get("fit", fit) if isinstance(fit, dict) else {}
         beta = float(full.get("beta", 0.0)) if isinstance(full, dict) else 0.0
         oof_after = np.asarray(fit.get("oof_lp", oof_lp), dtype=np.float64) \
-            if isinstance(fit, dict) else np.asarray(oof_lp, dtype=np.float64)
-        before = _balanced_nll(np.asarray(oof_lp, dtype=np.float64), y)
+            if isinstance(fit, dict) else base_oof
         after = _balanced_nll(oof_after, y)
         if beta <= 0 or not np.isfinite(after) or after >= before - 1e-12:
-            log("stage3c", status="skipped-no-cv-gain", beta=round(beta, 4),
+            log("stage3c", status="skipped-no-cv-gain", pair=label, beta=round(beta, 4),
                 nll_before=round(float(before), 6), nll_after=round(float(after), 6))
             return oof_lp, test_lp
-        s1_test = _npz_test_lp(s1_path, test_ids)
-        s2_test = _npz_test_lp(s2_path, test_ids)
-        if s1_test is None:
-            s1_test = test_d.get("q38r4_stage1") or test_d.get("q38r_stage1")
-        if s2_test is None:
-            s2_test = test_d.get("q38r4") or test_d.get("q38r")
-        if s1_test is None or s2_test is None:
-            log("stage3c", status="skipped-no-test-delta", beta=round(beta, 4),
-                s1_test=s1_test is not None, s2_test=s2_test is not None)
-            return oof_lp, test_lp
-        d0_test, _ = _rms_centered_delta(s2_test, s1_test, scale=scale)
         cand = to_logprobs(F["apply_orthogonal_stage2_residual"](
-            np.asarray(test_lp, dtype=np.float64), x_test, d0_test, full))
+            base_test, x_test, d_test_raw / scale, full))
         write_submission(test_ids, cand, "stage3c-q38r4-orth")
-        log("stage3c", status="ok", beta=round(beta, 4),
+        log("stage3c", status="ok", pair=label, beta=round(beta, 4),
             nll_before=round(float(before), 6), nll_after=round(float(after), 6),
             readers=len(names))
         return oof_after, cand
@@ -900,8 +976,14 @@ def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
         return oof_lp, test_lp
 
 
-def stage2_readers(test_csv, train_ids, test_ids):
-    """Exact infer_lora{,5}/t6a readers + optional ModernBERT/Gemma-4."""
+def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
+    """Exact infer_lora{,5}/t6a readers + optional ModernBERT/Gemma-4.
+
+    ``resid_sink`` (optional list) collects NextGen ``full - stage15``
+    single-or-lp OOF/test pairs for the Stage-3c multi-model residual;
+    populated only under ``NTLLM_PREFER_OOS=1`` when both checkpoints and
+    both OOF files exist (both checkpoints scored in one base load).
+    """
     SCRATCH.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     # Zero-train-exposure lexical readers first: pure CPU (~seconds), so
@@ -915,6 +997,8 @@ def stage2_readers(test_csv, train_ids, test_ids):
     oof_d, test_d, dual_d = {}, {}, {}
     oof_d.update(_lex_oof); test_d.update(_lex_test)
     for name, wfile, tokens, script, otok in READERS:
+        if otok == "q25_v5e2" and os.environ.get("NTLLM_INCLUDE_Q25", "0") != "1":
+            log("stage2", reader=name, status="skipped-q25-disabled"); continue
         if not has_time(120):
             log("stage2", status="budget-skip", reader=name); break
         oof = reader_oof(otok, train_ids)
@@ -984,17 +1068,20 @@ def stage2_readers(test_csv, train_ids, test_ids):
     prefer_oos = os.environ.get("NTLLM_PREFER_OOS", "0") == "1"
 
     def _nextgen_pair(root: Path):
+        """(ckpt, oof_path, extra_full_ckpt|None); extra set only for the
+        prefer-OOS dual case (stage15 to simplex + full scored jointly)."""
         root = Path(root)
         def _done(d: Path) -> bool:
             return (d / "adapter_and_head.safetensors").is_file()
         has_full = _done(root / "full_best") and (root / "oof_logits.npz").is_file()
         has_s15 = _done(root / "stage15_best") and (root / "oof_s15_oos.npz").is_file()
         if prefer_oos and has_s15:
-            return root / "stage15_best", root / "oof_s15_oos.npz"
+            extra = root / "full_best" if has_full else None
+            return root / "stage15_best", root / "oof_s15_oos.npz", extra
         if has_full:
-            return root / "full_best", root / "oof_logits.npz"
+            return root / "full_best", root / "oof_logits.npz", None
         if has_s15:
-            return root / "stage15_best", root / "oof_s15_oos.npz"
+            return root / "stage15_best", root / "oof_s15_oos.npz", None
         return None
 
     nextgen: dict[str, tuple[Path, Path]] = {}
@@ -1015,7 +1102,7 @@ def stage2_readers(test_csv, train_ids, test_ids):
         key = re.sub(r"[^0-9A-Za-z]+", "_", root.name).strip("_") or "nextgen"
         if key in nextgen:
             continue
-        pair = _nextgen_pair(root) or (p.parent, root / "oof_logits.npz")
+        pair = _nextgen_pair(root) or (p.parent, root / "oof_logits.npz", None)
         nextgen[key] = pair
 
     def _resolve_nextgen_base(backbone_name: str) -> Path | None:
@@ -1045,7 +1132,7 @@ def stage2_readers(test_csv, train_ids, test_ids):
     for key in sorted(nextgen):
         if not has_time(120):
             log("stage2", status="budget-skip", reader=key); break
-        ckpt_dir, oof_path = nextgen[key]
+        ckpt_dir, oof_path, full_dir = nextgen[key]
         oof, oof_single = _align_dual_scores(oof_path, train_ids)
         if oof is None:
             log("stage2", reader=key, status="no-full-oof"); continue
@@ -1056,21 +1143,29 @@ def stage2_readers(test_csv, train_ids, test_ids):
             log("stage2", reader=key, status="missing-base", backbone=cfg_ng.get("backbone")); continue
         name = f"nextgen_{key}"
         outd = SCRATCH / f"{name}_out"
-        if not list(outd.glob("*.npz")):
+        # Prefer-OOS dual case: score full_best in the SAME base load.
+        expect_outs = [outd / f"{ckpt_dir.name}.npz"]
+        if full_dir is not None:
+            expect_outs.append(outd / f"{full_dir.name}.npz")
+        if not all(p.exists() for p in expect_outs):
             bn_low = str(cfg_ng.get("backbone", key)).lower()
             is_small_fp16 = (str(cfg_ng.get("quant", "")).lower() == "none"
                              and any(t in bn_low for t in ("1.7b", "3b", "4b")))
             ng_quant = "none" if is_small_fp16 else "nf4"
+            ckpts = [str(ckpt_dir)] + ([str(full_dir)] if full_dir is not None else [])
             cmd = [sys.executable, "-m", "ntllm.infer_nextgen_reader", "--input", str(test_csv),
-                   "--checkpoints", str(ckpt_dir), "--base", str(base_dir),
+                   "--checkpoints", *ckpts, "--base", str(base_dir),
                    "--quant", ng_quant, "--dtype", "fp16",
                    "--out-dir", str(outd), "--local-files-only",
                    "--deadline-s", str(max(60.0, remaining_s() - RESERVE_S))]
             if cfg_ng.get("mode") in ("set_group", "causal_group") and (SCRATCH / "test_groups.csv").exists():
                 cmd += ["--groups-csv", str(SCRATCH / "test_groups.csv")]
-            run_cmd(cmd, [outd / f"{ckpt_dir.name}.npz"], cap_s=5400)
-        got = sorted(outd.glob("*.npz"))
-        lp, test_single = _align_dual_scores(got[0], test_ids) if got else (None, None)
+            run_cmd(cmd, expect_outs, cap_s=5400)
+        primary_out = outd / f"{ckpt_dir.name}.npz"
+        if not primary_out.exists():
+            got = sorted(outd.glob("*.npz"))
+            primary_out = got[0] if got else primary_out
+        lp, test_single = _align_dual_scores(primary_out, test_ids)
         if lp is not None:
             if oof_single is not None and test_single is not None:
                 # Simplex sees ONLY single_lp (zero group double-counting);
@@ -1079,7 +1174,30 @@ def stage2_readers(test_csv, train_ids, test_ids):
                 dual_d[name] = (oof_single, oof, test_single, lp)
             else:
                 oof_d[name], test_d[name] = oof, lp
-    run6a_lp = run_t6a(test_csv, test_ids) if has_time(120) else None
+        if full_dir is not None and resid_sink is not None and lp is not None:
+            try:
+                full_lp, full_single = _align_dual_scores(
+                    outd / f"{full_dir.name}.npz", test_ids)
+                full_oof, full_oof_single = _align_dual_scores(
+                    Path(full_dir).parent / "oof_logits.npz", train_ids)
+                s1_oof = oof_single if oof_single is not None else oof
+                s1_test = test_single if test_single is not None else lp
+                s2_oof = full_oof_single if full_oof_single is not None else full_oof
+                s2_test = full_single if full_single is not None else full_lp
+                if all(x is not None for x in (s1_oof, s2_oof, s1_test, s2_test)):
+                    resid_sink.append({"name": f"nextgen_{key}",
+                                       "s1_oof": s1_oof, "s2_oof": s2_oof,
+                                       "s1_test": s1_test, "s2_test": s2_test})
+                    log("stage2", reader=name, status="resid-pair-collected")
+                else:
+                    log("stage2", reader=name, status="resid-pair-skipped-missing")
+            except Exception as exc:
+                log("stage2", reader=name, status="resid-pair-failed",
+                    err=repr(exc)[:140])
+    include_t6a = os.environ.get("NTLLM_INCLUDE_T6A", "0") == "1"
+    run6a_lp = run_t6a(test_csv, test_ids) if (include_t6a and has_time(120)) else None
+    if not include_t6a:
+        log("stage2", reader="t6a", status="skipped-t6a-disabled")
     log("stage2", readers=sorted(test_d), dual=sorted(dual_d), t6a=run6a_lp is not None)
     return oof_d, test_d, run6a_lp, dual_d
 
@@ -1541,9 +1659,14 @@ def _center_family_delta(delta: np.ndarray, counts: np.ndarray) -> np.ndarray:
     return out
 
 def _atlas_train_delta(train_ids) -> np.ndarray | None:
-    """Centered (N,18) train delta from attached train_atl*_oof.npz experts."""
-    deltas = []
-    for fname in ("train_atl8_oof.npz", "train_atl14_oof.npz"):
+    """Centered (N,18) train delta matching test routing (atl8: GPT+Claude; atl14: all 3)."""
+    sum_delta = np.zeros((len(train_ids), C), dtype=np.float64)
+    counts = np.zeros((len(train_ids), C), dtype=np.float64)
+    specs = (
+        ("train_atl8_oof.npz", (("Claude", "claude"), ("GPT", "gpt"))),
+        ("train_atl14_oof.npz", (("Claude", "claude"), ("Gemini", "gemini"), ("GPT", "gpt"))),
+    )
+    for fname, fam_pairs in specs:
         path = find_file(fname)
         if path is None:
             continue
@@ -1553,8 +1676,7 @@ def _atlas_train_delta(train_ids) -> np.ndarray | None:
                 pos = {v: i for i, v in enumerate(ids)} if ids else None
                 if pos is not None and any(t not in pos for t in train_ids):
                     continue
-                delta = np.zeros((len(train_ids), C))
-                for fam, key in (("Claude", "claude"), ("Gemini", "gemini"), ("GPT", "gpt")):
+                for fam, key in fam_pairs:
                     if key not in z.files:
                         continue
                     arr = np.asarray(z[key], dtype=np.float64)
@@ -1565,13 +1687,80 @@ def _atlas_train_delta(train_ids) -> np.ndarray | None:
                         arr = arr[[pos[t] for t in train_ids]]
                     elif arr.shape[0] != len(train_ids):
                         continue
-                    delta[:, cols] = arr - arr.mean(axis=1, keepdims=True)
-                deltas.append(delta)
+                    sum_delta[:, cols] += arr - arr.mean(axis=1, keepdims=True)
+                    counts[:, cols] += 1.0
         except Exception as exc:
             log("stage6", file=fname, err=repr(exc)[:120])
-    if not deltas:
+    if not (counts > 0).any():
         return None
-    return np.mean(deltas, axis=0) if len(deltas) > 1 else deltas[0]
+    return np.where(counts > 0, sum_delta / np.maximum(counts, 1.0), 0.0)
+
+def _atlas_train_channels(train_ids) -> dict[str, np.ndarray]:
+    """Per-sub-expert [N,18] train arrays (NaN = unscored) for joint fusion.
+
+    ``a8_gc``: Claude+GPT blocks from train_atl8_oof.npz (Gemini stays
+    NaN); ``a14``: all three families from train_atl14_oof.npz.  Raw
+    blocks (the joint fitter centres/scales per family internally).
+    """
+    channels: dict[str, np.ndarray] = {}
+    specs = (
+        ("a8_gc", "train_atl8_oof.npz", (("Claude", "claude"), ("GPT", "gpt"))),
+        ("a14", "train_atl14_oof.npz",
+         (("Claude", "claude"), ("Gemini", "gemini"), ("GPT", "gpt"))),
+    )
+    for ch_name, fname, fam_pairs in specs:
+        path = find_file(fname)
+        if path is None:
+            continue
+        arr18 = np.full((len(train_ids), C), np.nan, dtype=np.float64)
+        ok = False
+        try:
+            with _load_npz(path) as z:
+                ids = [str(x) for x in z["ids"].tolist()] if "ids" in z.files else None
+                pos = {v: i for i, v in enumerate(ids)} if ids else None
+                if pos is not None and any(t not in pos for t in train_ids):
+                    continue
+                for fam, key in fam_pairs:
+                    if key not in z.files:
+                        continue
+                    arr = np.asarray(z[key], dtype=np.float64)
+                    cols = FAM_ATLAS[fam]
+                    if arr.ndim != 2 or arr.shape[1] != len(cols):
+                        continue
+                    if pos is not None:
+                        arr = arr[[pos[t] for t in train_ids]]
+                    elif arr.shape[0] != len(train_ids):
+                        continue
+                    arr18[:, cols] = arr
+                    ok = True
+        except Exception as exc:
+            log("stage6", file=fname, err=repr(exc)[:120])
+        if ok:
+            channels[ch_name] = arr18
+    return channels
+
+
+def _atlas_test_channel(jobs, n_rows: int) -> np.ndarray:
+    """[N,18] NaN-filled raw ATLAS test blocks from (rows, out_path, cols) jobs."""
+    arr18 = np.full((n_rows, C), np.nan, dtype=np.float64)
+    for rows, out_path, cols in jobs:
+        if not Path(out_path).exists() or len(rows) == 0:
+            continue
+        try:
+            arr = np.load(out_path).astype(np.float64)
+        except Exception as exc:
+            log("stage6", job=Path(out_path).name, err=repr(exc)[:100]); continue
+        if arr.shape == (len(rows), C):
+            block = arr[:, cols]
+        elif arr.shape == (len(rows), len(cols)):
+            block = arr
+        elif arr.shape == (len(cols), len(rows)):
+            block = arr.T
+        else:
+            log("stage6", job=Path(out_path).name, bad_shape=arr.shape); continue
+        arr18[np.ix_(np.asarray(rows), cols)] = block
+    return arr18
+
 
 def _atl_std(x: np.ndarray, mean, scale) -> np.ndarray:
     m = np.asarray(mean, dtype=np.float64) if mean is not None else 0.0
@@ -1620,8 +1809,15 @@ def _atl_apply_gem(base_lp, delta14, counts14, cfg2):
         out[np.ix_(r, cols)] += _atl_std(x, f.get("mean"), f.get("scale")) @ np.asarray(f["W"], dtype=np.float64)
     return to_logprobs(out)
 
-def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp):
-    """ATLAS experts routed by exact topk=2; OOF family-mass fit or JSON fallback."""
+def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
+                 channels_sink=None):
+    """ATLAS experts routed by exact topk=2; OOF family-mass fit or JSON fallback.
+
+    ``channels_sink`` (optional dict) receives the separated ATLAS
+    sub-expert channels ``{"train": [a8_gc?, a14?], "test": [...]}`` for
+    the later joint family fusion in Stage 5b; the ATLAS-only fit and
+    its checkpoint here are unchanged (budget-safe intermediate).
+    """
     if not has_time(240) or test_lp is None:
         log("stage6", status="skipped"); return oof_lp, test_lp
     script = find_file("atlas_member2.py")
@@ -1686,6 +1882,21 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp):
                                   (rows_g, og2, FAM_ATLAS["GPT"]), (rows_c, oc2, FAM_ATLAS["Claude"])])
     if not ((counts8 > 0).any() or (counts14 > 0).any()):
         log("stage6", status="skipped-no-outputs"); return oof_lp, test_lp
+    if channels_sink is not None:
+        train_atl = _atlas_train_channels(train_ids)
+        test_atl = {
+            "a8_gc": _atlas_test_channel(
+                [(rows_g, og, FAM_ATLAS["GPT"]), (rows_c, oc, FAM_ATLAS["Claude"])],
+                len(test_ids)),
+            "a14": _atlas_test_channel(
+                [(rows_m, om, FAM_ATLAS["Gemini"]),
+                 (rows_g, og2, FAM_ATLAS["GPT"]), (rows_c, oc2, FAM_ATLAS["Claude"])],
+                len(test_ids)),
+        }
+        _order = [k for k in ("a8_gc", "a14") if k in train_atl]
+        channels_sink["train"] = [train_atl[k] for k in _order]
+        channels_sink["test"] = [test_atl[k] for k in _order]
+        log("stage6", status="channels-collected", sub_experts=_order)
     # Averaged centered test delta (8B+14B where available), like train averaging.
     both = (counts8 > 0) & (counts14 > 0)
     delta_test = np.where(both, 0.5 * (delta8 + delta14), np.where(counts8 > 0, delta8, delta14))
@@ -1711,6 +1922,11 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp):
         log("stage6", status="ok-oof", gated=int(gate.sum()),
             rows_g=len(rows_g), rows_c=len(rows_c), rows_m=len(rows_m))
         return oof_out, out
+    # JSON fallback ONLY when no train_atl*_oof.npz is attached at all.
+    if find_file("train_atl8_oof.npz") is not None \
+            or find_file("train_atl14_oof.npz") is not None:
+        log("stage6", status="skipped-unaligned-atlas-oof-no-json-fallback")
+        return oof_lp, test_lp
     # Fallback: Siddhant fusion JSONs with exact _atl_apply2 / _atl_apply_gem.
     cfg1 = json_cfg("atl_fusion_s1_s1set4_t4.json")
     cfg2 = json_cfg("atl_fusion_avg14g_s1set4_t4.json") or json_cfg("atl_fusion_avg14g_r_t4.json")
@@ -1809,6 +2025,34 @@ def _align_clm_ll(npz_path: Path | None, target_ids: list[str], fam_cols):
     if any(t not in pos for t in target_ids):
         return None, None
     return ll[[pos[t] for t in target_ids]], ids
+
+def _align_clm_scaled(npz_path: Path | None, target_ids: list[str], fam_cols):
+    """(sqrt(n_tok)*ll [N,K] in fam_cols order, eval_ids) from a CLM .npz."""
+    if npz_path is None or not Path(npz_path).is_file():
+        return None, None
+    with _load_npz(npz_path) as z:
+        if "ll" not in z.files or "n_tok" not in z.files:
+            return None, None
+        ll = np.asarray(z["ll"], dtype=np.float64)
+        n_tok = np.asarray(z["n_tok"], dtype=np.float64).ravel()
+        ids = [str(x) for x in z["ids"].tolist()] if "ids" in z.files else None
+        authors = [str(x) for x in z["authors"].tolist()] \
+            if "authors" in z.files else None
+    fam_labels = [LABELS[c] for c in fam_cols]
+    if ll.ndim != 2 or not np.isfinite(ll).all():
+        return None, None
+    if authors is None or set(authors) != set(fam_labels):
+        return None, None
+    ll = ll[:, [authors.index(s) for s in fam_labels]]
+    if ids is None or ll.shape[0] != len(ids) or n_tok.size != ll.shape[0]:
+        if ll.shape[0] != len(target_ids) or n_tok.size != len(target_ids):
+            return None, None
+        return np.sqrt(np.maximum(n_tok, 0.0))[:, None] * ll, list(target_ids)
+    pos = {v: i for i, v in enumerate(ids)}
+    if any(t not in pos for t in target_ids):
+        return None, None
+    rows = [pos[t] for t in target_ids]
+    return np.sqrt(np.maximum(n_tok[rows], 0.0))[:, None] * ll[rows], ids
 
 def _align_traj_oof(traj_dir: Path | None, eval_ids, target_ids: list[str], fam_cols):
     """Traj-CNN OOF family block [N,K] (cols 1..K of oof.npz) on target_ids."""
@@ -2037,21 +2281,79 @@ def _traj_cnn_test_block(F, traj_dir: Path | None, chunk_dicts, fam_cols):
         return None
     return mean_lp[:, 1:]
 
-def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp):
+def _apply_joint_family_fusion(F, base_oof, base_test, train_channels,
+                               test_channels, y, prompts, test_ids):
+    """ONE joint 3-DOF family-mass fusion from the clean pre-fusion base.
+
+    ``train_channels``/``test_channels`` map channel name ("atlas",
+    "clm", "traj_cnn") to lists of [N,18] sub-expert arrays (NaN =
+    missing/unscored).  Cross-fitted with topk=2, l2=5.0; applied and
+    checkpointed only on a strict cross-fitted balanced-NLL gain with
+    ``np.any(b > 0)``.  Returns (oof_after, test_after) or None.
+    """
+    if base_oof is None or base_test is None or not train_channels:
+        return None
+    if not all(k in F for k in ("crossfit_joint_family_experts",
+                                "apply_joint_family_experts")):
+        log("stage5b-joint", status="skipped-no-joint-fitters"); return None
+    try:
+        base_oof = np.asarray(base_oof, dtype=np.float64)
+        base_test = np.asarray(base_test, dtype=np.float64)
+        fit = F["crossfit_joint_family_experts"](
+            base_oof, train_channels, y, prompts,
+            family_cols=FAM_ATLAS, topk=2, l2=5.0)
+        full = fit.get("fit", fit) if isinstance(fit, dict) else {}
+        b = np.asarray(fit.get("b", full.get("b", [])) if isinstance(fit, dict) else [],
+                       dtype=np.float64).ravel()
+        oof_after = np.asarray(fit.get("oof_lp", base_oof), dtype=np.float64) \
+            if isinstance(fit, dict) else base_oof
+        before = _balanced_nll(base_oof, y)
+        after = _balanced_nll(oof_after, y)
+        if not np.any(b > 0) or not np.isfinite(after) or after >= before - 1e-12:
+            log("stage5b-joint", status="skipped-no-cv-gain",
+                channels=list(train_channels),
+                b=[round(float(v), 4) for v in b],
+                nll_before=round(float(before), 6), nll_after=round(float(after), 6))
+            return None
+        cand = to_logprobs(F["apply_joint_family_experts"](
+            base_test, test_channels, full))
+        write_submission(test_ids, cand, "stage5b-joint-family")
+        log("stage5b-joint", status="ok", channels=list(train_channels),
+            b=[round(float(v), 4) for v in b],
+            nll_before=round(float(before), 6), nll_after=round(float(after), 6))
+        return oof_after, cand
+    except Exception as exc:
+        log("stage5b-joint", status="failed", err=repr(exc)[:160])
+        return None
+
+def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
+                     atlas_channels=None, base_oof=None, base_test=None):
     """Family CLM + trajectory 1D-CNN stage (after ATLAS, before DP decode).
 
-    Per attached ntl-clm-{gemini,claude,gpt}-dec2026 package: strict
-    prompt-grouped 1-DOF family-mass-preserving scalars (w>=0) for the CLM
-    mean log-likelihoods on exact topk=2 OOF rows, then a second 1-DOF
-    scalar for the ensemble-mean trajectory-CNN family log-probs, applied
-    only if nested (prompt-grouped CV) NLL improves. Test CLM scoring uses
-    the attached local Qwen3-8B-Base (NF4) on topk=2 routed rows only.
+    Scores every attached ntl-clm-*-dec2026 package on exact topk=2 test
+    rows and collects the intra-family expert channels (ATLAS from
+    ``atlas_channels``, CLM ``sqrt(n_tok)*ll``, traj-CNN log-probs; NaN =
+    missing/unscored).  When any channel with train OOF is available, all
+    channels are fused JOINTLY in one 3-DOF family-mass-preserving call
+    from the clean pre-ATLAS base (``base_oof``/``base_test``; defaults to
+    the incoming arrays) and checkpointed; sequential per-package 1-DOF
+    checkpoints (the previous behaviour) remain the fallback.
     """
     if oof_lp is None or test_lp is None:
         log("stage5b", status="skipped-no-base"); return oof_lp, test_lp
     pkgs = _discover_clm_packages()
     if not pkgs:
-        log("stage5b", status="skipped-no-packages"); return oof_lp, test_lp
+        log("stage5b", status="skipped-no-packages")
+        if atlas_channels and atlas_channels.get("train") \
+                and base_oof is not None and base_test is not None:
+            joint = _apply_joint_family_fusion(
+                F, base_oof, base_test,
+                {"atlas": list(atlas_channels["train"])},
+                {"atlas": list(atlas_channels.get("test") or [])},
+                y, prompts, test_ids)
+            if joint is not None:
+                return joint
+        return oof_lp, test_lp
     try:
         frame = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
         text_by_id = dict(zip(frame["id"].astype(str), frame["text"].astype(str)))
@@ -2061,6 +2363,23 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
         return oof_lp, test_lp
     cur_oof = np.asarray(oof_lp, dtype=np.float64).copy()
     cur_test = np.asarray(test_lp, dtype=np.float64).copy()
+    joint_base_oof = base_oof if base_oof is not None else oof_lp
+    joint_base_test = base_test if base_test is not None else test_lp
+    collect_joint = bool(atlas_channels and atlas_channels.get("train")) or any(
+        p.get("eval_npz") is not None or p.get("traj_dir") is not None for p in pkgs)
+    train_clm18 = np.full((len(train_ids), C), np.nan)
+    test_clm18 = np.full((len(test_ids), C), np.nan)
+    train_traj18 = np.full((len(train_ids), C), np.nan)
+    test_traj18 = np.full((len(test_ids), C), np.nan)
+
+    def _fill_block(dst, rows, cols, block):
+        rows_arr = np.arange(dst.shape[0]) if rows is None else np.asarray(rows)
+        cur = dst[np.ix_(rows_arr, list(cols))].copy()
+        blk = np.asarray(block, dtype=np.float64)
+        fill = np.isnan(cur) & np.isfinite(blk)
+        cur[fill] = blk[fill]
+        dst[np.ix_(rows_arr, list(cols))] = cur
+
     for pkg in pkgs:
         fam = pkg["family"]; fam_cols = CLM_FAM_COLS[fam]
         tag = pkg.get("tag", fam)
@@ -2070,15 +2389,31 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
             if ll_oof is None:
                 log("stage5b", family=tag, status="skipped-no-aligned-ll")
                 continue
+            if collect_joint:
+                try:
+                    scaled_oof, _eids = _align_clm_scaled(
+                        pkg["eval_npz"], train_ids, fam_cols)
+                    if scaled_oof is not None:
+                        _fill_block(train_clm18, None, fam_cols, scaled_oof)
+                    traj_oof_blk = _align_traj_oof(
+                        pkg["traj_dir"], eval_ids, train_ids, fam_cols)
+                    if traj_oof_blk is not None:
+                        _fill_block(train_traj18, None, fam_cols, traj_oof_blk)
+                except Exception as exc:
+                    log("stage5b", family=tag, status="joint-train-collect-failed",
+                        err=repr(exc)[:140])
             delta_oof = ll_oof - ll_oof.mean(axis=1, keepdims=True)
             mask_oof = np.zeros(len(train_ids), dtype=bool)
             mask_oof[_topk_rows(cur_oof, fam_cols, k=2)] = True
             w_clm, oof_after, improved = _fit_clm_scalar(
                 cur_oof, delta_oof, fam_cols, mask_oof, y, prompts)
-            if not improved:
+            if not improved and not collect_joint:
                 log("stage5b", family=tag, status="skipped-clm-no-cv-gain",
                     w=round(float(w_clm), 4), routed=int(mask_oof.sum()))
                 continue
+            if not improved:
+                log("stage5b", family=tag, status="clm-no-cv-gain-collecting-for-joint",
+                    w=round(float(w_clm), 4), routed=int(mask_oof.sum()))
             routed_test = _topk_rows(cur_test, fam_cols, k=2)
             if len(routed_test) == 0 or base_dir is None or not has_time(600):
                 log("stage5b", family=tag, status="skipped-test-scoring",
@@ -2093,35 +2428,76 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                 log("stage5b", family=tag, status="skipped-no-test-scores")
                 continue
             scored = np.asarray(scored, dtype=np.int64)
+            traj_block = _align_traj_oof(pkg["traj_dir"], eval_ids, train_ids, fam_cols)
+            cnn_test = _traj_cnn_test_block(F, pkg["traj_dir"], chunk_dicts, fam_cols) \
+                if traj_block is not None else None
+            cnn_ok = cnn_test is not None \
+                and np.asarray(cnn_test).shape == (len(scored), len(fam_cols))
+            if collect_joint:
+                try:
+                    ntok_test = np.concatenate([
+                        np.asarray(d["n_tok"], dtype=np.float64).ravel()
+                        for d in chunk_dicts]) if chunk_dicts else np.empty(0)
+                    if ntok_test.size == len(scored):
+                        scaled_test = np.sqrt(np.maximum(ntok_test, 0.0))[:, None] * ll_test
+                        _fill_block(test_clm18, scored, fam_cols, scaled_test)
+                    if cnn_ok:
+                        _fill_block(test_traj18, scored, fam_cols, cnn_test)
+                except Exception as exc:
+                    log("stage5b", family=tag, status="joint-test-collect-failed",
+                        err=repr(exc)[:140])
+            # Sequential 1-DOF path (fallback; checkpointed per package).
             delta_test = np.zeros((len(test_ids), len(fam_cols)), dtype=np.float64)
             delta_test[scored] = ll_test - ll_test.mean(axis=1, keepdims=True)
-            cand_test = _fam_block_apply(cur_test, scored, delta_test[scored],
-                                         fam_cols, w_clm)
-            cur_oof = oof_after
+            if improved:
+                cand_test = _fam_block_apply(cur_test, scored, delta_test[scored],
+                                             fam_cols, w_clm)
+                cur_oof = oof_after
+            else:
+                cand_test = cur_test
             # Second 1-DOF scalar: ensemble-mean traj-CNN family log-probs.
-            traj_block = _align_traj_oof(pkg["traj_dir"], eval_ids, train_ids, fam_cols)
-            if traj_block is not None:
-                cnn_test = _traj_cnn_test_block(F, pkg["traj_dir"], chunk_dicts, fam_cols)
-                if cnn_test is not None and cnn_test.shape == (len(scored), len(fam_cols)):
-                    delta_cnn_oof = traj_block - traj_block.mean(axis=1, keepdims=True)
-                    w_cnn, oof_after2, improved2 = _fit_clm_scalar(
-                        cur_oof, delta_cnn_oof, fam_cols, mask_oof, y, prompts)
-                    if improved2:
-                        delta_cnn_test = cnn_test - cnn_test.mean(axis=1, keepdims=True)
-                        cand_test = _fam_block_apply(cand_test, scored, delta_cnn_test,
-                                                     fam_cols, w_cnn)
-                        cur_oof = oof_after2
-                        log("stage5b", family=tag, traj_cnn="applied",
-                            w_cnn=round(float(w_cnn), 4))
-                    else:
-                        log("stage5b", family=tag, traj_cnn="skipped-no-cv-gain",
-                            w_cnn=round(float(w_cnn), 4))
+            if traj_block is not None and cnn_ok and improved:
+                delta_cnn_oof = traj_block - traj_block.mean(axis=1, keepdims=True)
+                w_cnn, oof_after2, improved2 = _fit_clm_scalar(
+                    cur_oof, delta_cnn_oof, fam_cols, mask_oof, y, prompts)
+                if improved2:
+                    delta_cnn_test = cnn_test - cnn_test.mean(axis=1, keepdims=True)
+                    cand_test = _fam_block_apply(cand_test, scored, delta_cnn_test,
+                                                 fam_cols, w_cnn)
+                    cur_oof = oof_after2
+                    log("stage5b", family=tag, traj_cnn="applied",
+                        w_cnn=round(float(w_cnn), 4))
+                else:
+                    log("stage5b", family=tag, traj_cnn="skipped-no-cv-gain",
+                        w_cnn=round(float(w_cnn), 4))
             cur_test = cand_test
             write_submission(test_ids, cur_test, f"stage5b-clm-{tag}")
             log("stage5b", family=tag, status="ok", w=round(float(w_clm), 4),
                 quant=clm_quant, routed_oof=int(mask_oof.sum()), scored_test=int(len(scored)))
         except Exception as exc:
             log("stage5b", family=tag, status="failed", err=repr(exc)[:180])
+    if collect_joint:
+        train_channels: dict[str, list] = {}
+        test_channels: dict[str, list] = {}
+        if atlas_channels and atlas_channels.get("train"):
+            train_channels["atlas"] = list(atlas_channels["train"])
+            _at_test = list(atlas_channels.get("test") or [])
+            while len(_at_test) < len(train_channels["atlas"]):
+                _at_test.append(np.full((len(test_ids), C), np.nan))
+            test_channels["atlas"] = _at_test[:len(train_channels["atlas"])]
+        if np.isfinite(train_clm18).any():
+            train_channels["clm"] = [train_clm18]
+            test_channels["clm"] = [test_clm18]
+        if np.isfinite(train_traj18).any():
+            train_channels["traj_cnn"] = [train_traj18]
+            test_channels["traj_cnn"] = [test_traj18]
+        if train_channels:
+            joint = _apply_joint_family_fusion(
+                F, joint_base_oof, joint_base_test, train_channels, test_channels,
+                y, prompts, test_ids)
+            if joint is not None:
+                return joint
+            log("stage5b-joint", status="fallback-to-sequential")
     return cur_oof, cur_test
 
 def _dp_joint_ba_probs(F, unary_groups, rho, kappa):
@@ -2198,10 +2574,10 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
     (``NTLLM_SOFT_DP_CV_GATE == "1"``, attesting an external strict
     OOF/simulation validation) or by supplying OOF arrays, in which
     case the strict prompt-grouped OOF gate below must pass.
-    ``DP_RHO_D`` is the blend weight (default 0.1 when the stage is
+    ``DP_RHO_D`` is the blend weight (default 1.0 when the stage is
     opted in); the soft collision ``rho``/``kappa`` come from
-    ``NTLLM_SOFT_DP_RHO`` (default 0.01) and
-    ``NTLLM_SOFT_DP_KAPPA`` (default 100).  All test groups are
+    ``NTLLM_SOFT_DP_RHO`` (default 0.05) and
+    ``NTLLM_SOFT_DP_KAPPA`` (default 400.0).  All test groups are
     decoded in ONE joint EM call (never per group).
     """
     use_soft = os.environ.get("NTLLM_USE_SOFT_DP", "0") == "1"
@@ -2214,10 +2590,10 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
         return test_lp
     try:
         rho_d_raw = os.environ.get("DP_RHO_D")
-        rho_d = float(rho_d_raw) if rho_d_raw not in (None, "") else 0.1
+        rho_d = float(rho_d_raw) if rho_d_raw not in (None, "") else 1.0
         rho = float(os.environ.get("NTLLM_SOFT_DP_RHO")
-                    or os.environ.get("DP_RHO") or "0.01")
-        kappa = float(os.environ.get("NTLLM_SOFT_DP_KAPPA") or "100.0")
+                    or os.environ.get("DP_RHO") or "0.05")
+        kappa = float(os.environ.get("NTLLM_SOFT_DP_KAPPA") or "400.0")
     except Exception as exc:
         log("stage7", status="skipped-invalid-env", err=repr(exc)[:120])
         return test_lp
@@ -2341,15 +2717,28 @@ def main(argv=None) -> None:
         log("imports", status="failed-keep-emergency", err=repr(exc)[:160])
         return
     groups_df = stage1_groups(test_path, test_ids) if has_time(120) else None
-    oof_d, test_d, run6a_lp, dual_d = stage2_readers(test_path, train_ids, test_ids)
+    resid_pairs: list[dict] = []
+    oof_d, test_d, run6a_lp, dual_d = stage2_readers(
+        test_path, train_ids, test_ids, resid_sink=resid_pairs)
     oof_lp, test_lp = stage3_simplex(F, oof_d, test_d, run6a_lp, y, prompts, test_ids)
     try:
         oof_lp, test_lp = stage3c_q38r4_residual(
-            F, oof_d, test_d, oof_lp, test_lp, y, prompts, train_ids, test_ids)
+            F, oof_d, test_d, oof_lp, test_lp, y, prompts, train_ids, test_ids,
+            extra_pairs=resid_pairs)
         oof_lp, test_lp = stage3b_group_gate(F, dual_d, y, prompts, test_ids, oof_lp, test_lp)
         oof_lp, test_lp = stage_glm_and_kimi(F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
-        oof_lp, test_lp = stage6_atlas(F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
-        oof_lp, test_lp = stage5b_clm_traj(F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
+        # Clean pre-ATLAS base for the joint Stage-6/5b fusion; Stage 6
+        # checkpoints its ATLAS-only submission first (budget-safe).
+        joint_base_oof = None if oof_lp is None else np.asarray(oof_lp, dtype=np.float64).copy()
+        joint_base_test = None if test_lp is None else np.asarray(test_lp, dtype=np.float64).copy()
+        atlas_channels: dict = {}
+        oof_lp, test_lp = stage6_atlas(
+            F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp,
+            channels_sink=atlas_channels)
+        oof_lp, test_lp = stage5b_clm_traj(
+            F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp,
+            atlas_channels=atlas_channels,
+            base_oof=joint_base_oof, base_test=joint_base_test)
         if test_lp is not None:
             test_lp = stage7_dp(F, groups_df, test_ids, test_lp,
                                 oof_lp=oof_lp, y=y, prompts=prompts)

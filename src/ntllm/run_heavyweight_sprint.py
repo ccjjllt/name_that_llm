@@ -106,7 +106,9 @@ class GpuProfile:
     def token_budget(self, kind: str) -> int:
         if kind == "27b":
             return 8192 if self.large else 2048
-        return 16384 if self.large else 4096
+        if self.large:
+            return 16384
+        return 2048 if self.total_gib < 18.0 else 4096
 
     @property
     def clm_batch_size(self) -> int:
@@ -151,6 +153,10 @@ class SprintContext:
     sync_minutes: float
     resume: bool
     fresh: bool
+    clm_epochs: int = 0
+    clm_max_rows: int = 0
+    clm_max_len: int = 0
+    clm_attr_negatives: int = -1
 
     @property
     def sync_seconds(self) -> float:
@@ -653,10 +659,17 @@ def _nextgen_cmd(ctx: SprintContext, spec: NextGenSpec, *, mode: str,
                  train_csv: Path, out_dir: Path, extra: list[str]) -> list[str]:
     quant_kind = "27b" if spec.kind == "27b" else "12b14b"
     base = os.environ.get(f"NTLLM_{spec.stage.upper()}_BASE") or spec.base
+    dtype_ng = "bf16"
+    try:
+        import torch
+        if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
+            dtype_ng = "fp16"
+    except Exception:
+        pass
     return [sys.executable, "-m", "ntllm.train_nextgen_reader",
             "--base", base, "--mode", mode,
             "--quant", ctx.profile.quant_for(quant_kind),
-            "--dtype", "bf16",
+            "--dtype", dtype_ng,
             "--batch-token-budget", str(ctx.profile.token_budget(quant_kind)),
             "--train-csv", str(train_csv), "--out", str(out_dir), *extra]
 
@@ -693,7 +706,8 @@ def run_nextgen_stage(ctx: SprintContext, spec: NextGenSpec) -> None:
             log(f"[s1] skipping (best exists: {s1_best})")
         else:
             d1 = require_data_file(D1_BALANCED_CANDIDATES, ctx.work_dir)
-            s1_csv = prepare_balanced_rows(d1, spec.s1_rows, ctx.work_dir)
+            s1_rows = int(os.environ.get("NTLLM_S1_ROWS") or spec.s1_rows)
+            s1_csv = prepare_balanced_rows(d1, s1_rows, ctx.work_dir)
             cmd = _nextgen_cmd(ctx, spec, mode="single", train_csv=s1_csv,
                                out_dir=s1_out,
                                extra=["--epochs", "1", "--save-every-minutes", "12"])
@@ -997,17 +1011,34 @@ def run_clm_stage(ctx: SprintContext, stage: str) -> None:
             log(f"[clm:{family}] skipping training (adapter + eval_scores exist)")
         else:
             parquet = require_data_file(parquet_name, ctx.work_dir)
+            clm_max_rows = int(getattr(ctx, "clm_max_rows", 0) or ctx.profile.clm_max_rows)
+            dtype_clm = "bfloat16"
+            try:
+                import torch
+                if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
+                    dtype_clm = "float16"
+            except Exception:
+                pass
             cmd = [sys.executable, "-m", "ntllm.train_family_clm",
                    "--train", str(parquet), "--family", family,
                    "--backbone", "Qwen/Qwen3-8B-Base",
                    "--output", str(clm_out),
                    "--fold", "final", "--skip-final-score",
                    "--eval-csv", str(train_csv),
-                   "--max-rows", str(ctx.profile.clm_max_rows),
+                   "--max-rows", str(clm_max_rows),
                    "--batch-size", str(ctx.profile.clm_batch_size),
                    "--quant", ctx.profile.quant_for("clm8b"),
-                   "--dtype", "bfloat16", "--save-every-steps", "200",
+                   "--dtype", dtype_clm, "--save-every-steps", "200",
                    "--grad-checkpoint"]
+            if family == "gemini":
+                cmd += ["--hard-pair", "gemini-3.7-flash,gemini-3.8-flash"]
+            if int(getattr(ctx, "clm_epochs", 0) or 0) > 0:
+                cmd += ["--epochs", str(int(ctx.clm_epochs))]
+            if int(getattr(ctx, "clm_max_len", 0) or 0) > 0:
+                cmd += ["--max-len", str(int(ctx.clm_max_len))]
+            clm_attr_negatives = int(getattr(ctx, "clm_attr_negatives", -1))
+            if clm_attr_negatives != -1:
+                cmd += ["--attr-negatives", str(clm_attr_negatives)]
             init_backup = pkg_dir / "latest_backup"
             if ctx.resume and backup_tag(pkg_dir) == "clm" and \
                (init_backup / "clm_adapter.safetensors").is_file():
@@ -1022,7 +1053,7 @@ def run_clm_stage(ctx: SprintContext, stage: str) -> None:
             copy_file_clean(final_dir / "eval_scores.csv", pkg_dir / "eval_scores.csv")
             syncer.push_now(f"clm-{family} adapter + eval_scores "
                             f"(quant={ctx.profile.quant_for('clm8b')}, "
-                            f"max_rows={ctx.profile.clm_max_rows})")
+                            f"max_rows={clm_max_rows})")
 
         if (traj_out / "oof.npz").is_file():
             log(f"[traj:{family}] skipping CNN (oof.npz exists)")
@@ -1073,9 +1104,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fresh", action="store_true",
                         help="ignore existing Kaggle dataset state and redo sub-stages "
                              "whose outputs are not already on local disk")
+    parser.add_argument("--clm-epochs", type=int, default=0,
+                        help="CLM epochs override (0 = train_family_clm default)")
+    parser.add_argument("--clm-max-rows", type=int, default=0,
+                        help="CLM max-rows override (0 = GPU profile clm_max_rows)")
+    parser.add_argument("--clm-max-len", type=int, default=0,
+                        help="CLM max-len override (0 = train_family_clm default)")
+    parser.add_argument("--clm-attr-negatives", type=int, default=-1,
+                        help="CLM attr-negatives override (-1 = all candidates)")
     args = parser.parse_args(argv)
     if args.sync_minutes < 0:
         parser.error("--sync-minutes must be >= 0")
+    if args.clm_epochs < 0 or args.clm_max_rows < 0 or args.clm_max_len < 0:
+        parser.error("--clm-epochs/--clm-max-rows/--clm-max-len must be >= 0")
+    if args.clm_attr_negatives < -1:
+        parser.error("--clm-attr-negatives must be >= -1")
     return args
 
 
@@ -1087,12 +1130,17 @@ def main(argv: list[str] | None = None) -> None:
     profile = detect_gpu_profile()
     ctx = SprintContext(work_dir=work_dir, owner=args.kaggle_owner, profile=profile,
                         sync_minutes=args.sync_minutes, resume=args.resume,
-                        fresh=args.fresh)
+                        fresh=args.fresh, clm_epochs=args.clm_epochs,
+                        clm_max_rows=args.clm_max_rows, clm_max_len=args.clm_max_len,
+                        clm_attr_negatives=args.clm_attr_negatives)
     write_json(work_dir / "sprint_config.json",
                {"stage": args.stage, "work_dir": str(work_dir),
                 "kaggle_owner": args.kaggle_owner,
                 "sync_minutes": args.sync_minutes, "resume": args.resume,
                 "fresh": args.fresh, "profile": profile.summary(),
+                "clm_epochs": args.clm_epochs, "clm_max_rows": args.clm_max_rows,
+                "clm_max_len": args.clm_max_len,
+                "clm_attr_negatives": args.clm_attr_negatives,
                 "started_at": time.strftime("%Y-%m-%d %H:%M:%S")})
     log(f"stage={args.stage} work_dir={work_dir} owner={args.kaggle_owner} "
         f"sync={args.sync_minutes:g}min resume={args.resume} fresh={args.fresh}")
