@@ -240,11 +240,20 @@ def load_backbone(backbone_name: str, *, quant: str = "none",
         kwargs["dtype"] = compute_dtype
     except Exception:  # pragma: no cover - very old transformers
         kwargs["torch_dtype"] = compute_dtype
-    if quant == "nf4":
+    is_prequant = False
+    try:
+        from transformers import AutoConfig
+        _cfg = AutoConfig.from_pretrained(backbone_name, local_files_only=bool(local_files_only))
+        is_prequant = getattr(_cfg, "quantization_config", None) is not None
+    except Exception:
+        is_prequant = False
+    if quant == "nf4" and not is_prequant:
         from transformers import BitsAndBytesConfig
         kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True, bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=compute_dtype, bnb_4bit_use_double_quant=True)
+        kwargs.pop("dtype", None)
+    elif quant == "nf4" and is_prequant:
         kwargs.pop("dtype", None)
     elif quant != "none":
         raise ValueError(f"unknown quant {quant!r}; expected 'none' or 'nf4'")
@@ -254,14 +263,18 @@ def load_backbone(backbone_name: str, *, quant: str = "none",
     except (TypeError, ValueError):
         from transformers import AutoModelForCausalLM
         outer = AutoModelForCausalLM.from_pretrained(backbone_name, **kwargs)
-    # Drop the LM head entirely: classification never uses the vocabulary
-    # projection and on 16GB T4 cards those weights are pure waste.
-    for attr in ("lm_head", "embed_out"):
-        if attr in getattr(outer, "_modules", {}):
-            try:
-                setattr(outer, attr, nn.Identity())
-            except Exception:
-                pass
+    # Drop the LM head and multimodal vision/audio towers: text attribution
+    # never uses them, freeing 2-4 GB VRAM on Gemma-4 / Qwen3.8 VL wrappers.
+    for attr in ("lm_head", "embed_out", "vision_tower", "audio_tower",
+                 "multi_modal_projector", "visual", "vision_model", "embed_vision"):
+        for container in (outer, getattr(outer, "model", None)):
+            if container is not None and attr in getattr(container, "_modules", {}):
+                try:
+                    setattr(container, attr, nn.Identity())
+                except Exception:
+                    pass
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     inner = find_text_model(outer)
     inner.config.use_cache = False  # type: ignore[attr-defined]
     if keep_layers and keep_layers > 0 and hasattr(inner, "layers"):
@@ -1310,10 +1323,11 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
     if args.mode == "single":
         steps_per_epoch = max(1, len(chunk_sorted_by_length(
             train_idx, data.token_lens, args.batch_token_budget, args.max_rows_per_batch)))
+        total_opt_steps = max(1, math.ceil(steps_per_epoch * args.epochs / max(1, args.grad_accum)))
     else:
         steps_per_epoch = int(args.steps_per_epoch) or max(
             1, len(train_idx) // max(1, args.groups_per_batch * 4))
-    total_opt_steps = max(1, math.ceil(steps_per_epoch * args.epochs / max(1, args.grad_accum)))
+        total_opt_steps = max(1, steps_per_epoch * args.epochs)
     warmup = max(1, int(total_opt_steps * args.warmup_ratio))
 
     def lr_lambda(step: int) -> float:
@@ -1323,6 +1337,7 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
         return 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    scaler = torch.amp.GradScaler("cuda", enabled=(args.dtype == "fp16" and device.type == "cuda"))
     ema = EMA(reader, decay=args.ema_decay)
     state: dict[str, Any] = {"global_step": 0, "epoch": 0, "batch_in_epoch": 0,
                              "best_ba": -1.0, "resume_skip_batches": 0}
@@ -1458,16 +1473,19 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
                 loss = ce + SWAP_WEIGHT * swap
                 losses = {"ce": float(ce.detach()), "swap": float(swap.detach())}
                 step_rows, step_tokens = len(flat_rows), int(mask.sum())
-            (loss / max(1, args.grad_accum)).backward()
+            scaler.scale(loss / max(1, args.grad_accum)).backward()
             total_rows_seen += step_rows
             total_tokens_seen += step_tokens
             accum_count += 1
             if accum_count < args.grad_accum and batch_no < n_batches - 1:
                 continue
             accum_count = 0
+            if scaler.is_enabled():
+                scaler.unscale_(optimizer)
             nn.utils.clip_grad_norm_(
                 [p for p in reader.parameters() if p.requires_grad], 1.0)
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
             ema.update(reader)
@@ -1578,6 +1596,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-rows", type=int, default=0, help="debug cap on rows (0 = all)")
     p.add_argument("--init-from", default=None,
                    help="checkpoint dir to warm-start LoRA+heads (e.g. Stage-1 -> Stage-2)")
+    p.add_argument("--eval-only", action="store_true",
+                   help="score --init-from checkpoint out-of-sample on --train-csv -> oof_s15_oos.npz")
     p.add_argument("--resume", default=None, help="checkpoint dir with latest/resume.pt")
     return p.parse_args(argv)
 
@@ -1616,6 +1636,54 @@ def main(argv: Sequence[str] | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     init_tensors = load_checkpoint_tensors(args.init_from) if args.init_from else None
+
+    if args.eval_only:
+        if not init_tensors:
+            raise ValueError("--eval-only requires --init-from <checkpoint_dir>")
+        reader, tokenizer = build_reader(
+            backbone_name=args.base, mode=args.mode, quant=args.quant, compute_dtype=dtype,
+            device=device, local_files_only=args.local_files_only, attn_implementation=args.attn,
+            gradient_checkpointing=False, keep_layers=args.keep_layers, use_lora=True,
+            lora_r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.0,
+            lora_targets=targets, embed_dim=args.embed_dim, set_dim=args.set_dim,
+            dropout=args.dropout, pool_fractions=fractions, labels=labels,
+            max_len=args.max_len, max_packed_len=args.max_packed_len)
+        loaded, missing = load_reader_tensors(reader, init_tensors)
+        _log_line(eval_only=True, loaded=loaded, missing=len(missing), mode=args.mode)
+        pad_id = ensure_pad_token(tokenizer)
+        eos_id, sep_id = separator_ids(tokenizer)
+        data = PassageData.from_frame(frame, tokenizer, labels, args.max_len)
+        folds = make_folds(data.prompt_ids, n_splits=args.folds)
+        all_idx = np.arange(len(data), dtype=np.int64)
+        logits, embeds, single_logits = predict_rows(
+            reader, data, all_idx, pad_id=pad_id, eos_id=eos_id, sep_id=sep_id,
+            token_budget=args.batch_token_budget, max_rows=args.max_rows_per_batch,
+            max_packed_len=args.max_packed_len, return_single=True)
+        lp = logits - torch.logsumexp(torch.as_tensor(logits), dim=1).numpy()[:, None]
+        extra_npz: dict[str, Any] = {}
+        pooled_single_ba = None
+        if single_logits is not None:
+            slp = single_logits - torch.logsumexp(torch.as_tensor(single_logits), dim=1).numpy()[:, None]
+            extra_npz["single_lp"] = slp.astype(np.float32)
+            extra_npz["single_logits"] = single_logits.astype(np.float32)
+            pooled_single_ba = balanced_accuracy(data.label_codes, single_logits.argmax(axis=1), len(labels))
+        pooled_ba = balanced_accuracy(data.label_codes, logits.argmax(axis=1), len(labels))
+        per_class = {
+            labels[c]: round(float((logits.argmax(axis=1)[data.label_codes == c] == c).mean()), 4)
+            for c in range(len(labels)) if (data.label_codes == c).any()
+        }
+        np.savez(out_dir / "oof_s15_oos.npz", ids=data.ids, lp=lp.astype(np.float32),
+                 logits=logits.astype(np.float32), embeds=embeds.astype(np.float32),
+                 labels=data.label_codes, folds=folds, label_names=np.array(list(labels)),
+                 **extra_npz)
+        summary = {"eval_only": True, "init_from": str(args.init_from), "mode": args.mode,
+                   "pooled_ba": pooled_ba, "pooled_single_ba": pooled_single_ba,
+                   "rows": int(len(data)), "per_class_recall": per_class}
+        (out_dir / "metrics_s15_oos.json").write_text(json.dumps(summary, indent=2) + "\n")
+        _log_line(eval_only_done=True, pooled_ba=round(pooled_ba, 4),
+                  pooled_single_ba=None if pooled_single_ba is None else round(pooled_single_ba, 4),
+                  rows=int(len(data)))
+        return
 
     def build() -> tuple[NextGenReader, Any]:
         return build_reader(

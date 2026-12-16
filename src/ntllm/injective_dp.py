@@ -38,6 +38,9 @@ __all__ = [
     "ba_decode_from_dp",
     "fit_em_nonuniform_prior",
     "em_injective_ba_decode",
+    "soft_exact_marginals",
+    "soft_prior_normalizer_and_row_prior",
+    "soft_em_injective_ba_decode",
 ]
 
 ElementarySymmetric = namedtuple("ElementarySymmetric", ["e", "leave_one_out"])
@@ -49,6 +52,7 @@ _AuthorForward = namedtuple(
 )
 
 _TRANSITION_CACHE = {}
+_ROW_TRANSITION_CACHE = {}
 
 
 # ----------------------------------------------------------------------
@@ -729,4 +733,412 @@ def em_injective_ba_decode(groups_unary, kappa=400.0, max_iter=15, theta0=None,
         "ba_scores": ba_scores,
         "ba_pred": ba_pred,
         "pred": ba_pred,
+    }
+
+
+# ----------------------------------------------------------------------
+# Soft-collision DP: extra repeats of an author are penalised by rho
+# ----------------------------------------------------------------------
+def _validate_soft_rho(rho):
+    try:
+        rho_f = float(rho)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rho must be a scalar in [0, 1]") from exc
+    if not np.isfinite(rho_f) or rho_f < 0.0 or rho_f > 1.0:
+        raise ValueError("rho must lie in [0, 1]")
+    return rho_f
+
+
+def _row_transitions(k):
+    """Cached (src, dst) row-subset masks for each row i (bit i unset/set)."""
+    hit = _ROW_TRANSITION_CACHE.get(k)
+    if hit is not None:
+        return hit
+    masks = np.arange(1 << k, dtype=np.int64)
+    trans = []
+    for i in range(k):
+        src = masks[((masks >> i) & 1) == 0]
+        trans.append((src, src | (1 << i)))
+    _ROW_TRANSITION_CACHE[k] = trans
+    return trans
+
+
+def _validate_soft_b(b, C):
+    b_arr = np.asarray(b, dtype=np.float64)
+    if b_arr.shape != (C,):
+        raise ValueError(f"b must have shape ({C},)")
+    if np.isnan(b_arr).any() or np.isposinf(b_arr).any():
+        raise ValueError("b entries must not be NaN or +inf (-inf is allowed)")
+    return b_arr
+
+
+def _row_softmax(scores):
+    scores = np.asarray(scores, dtype=np.float64)
+    if scores.ndim != 2:
+        raise ValueError("scores must be a 2-D array")
+    C = scores.shape[1]
+    mx = scores.max(axis=1, keepdims=True) if C else np.empty((scores.shape[0], 1))
+    finite_mx = np.isfinite(mx)
+    with np.errstate(under="ignore", invalid="ignore"):
+        e = np.where(finite_mx, np.exp(scores - np.where(finite_mx, mx, 0.0)), 0.0)
+    s = e.sum(axis=1, keepdims=True)
+    return np.where(s > 0, e / np.where(s > 0, s, 1.0), 1.0 / C if C else e)
+
+
+def soft_exact_marginals(u, b, rho):
+    """Exact soft-collision marginals for one block (FP64, author sweep).
+
+    An assignment ``y`` of the ``k`` rows to authors has weight
+
+        prod_i exp(b[y_i] + u[i, y_i])
+        * prod_c rho ** max(count_c(y) - 1, 0),
+
+    so ``rho = 1`` is independent assignment and ``rho = 0`` is the hard
+    injective model (zero weight if any author repeats).  The DP sweeps
+    authors ``c = 0..C-1`` over row-subset masks ``D`` (size ``2^k``);
+    within author ``c`` the auxiliary ``H`` is built row by row via
+    ``H[dst] += v[i, c] * (D[src] + rho * H[src])`` with
+    ``v[i, c] = exp(b[c] + u[i, c] - row_shift[i])`` and each layer is
+    rescaled by ``tau_c = max(D + H)`` (tracked in log space).  The
+    returned ``q[i, c] = d log Z / d u[i, c]`` is the exact reverse-mode
+    gradient: per-author layers ``D_prev`` are saved and ``H`` is
+    recomputed in the backward sweep, keeping memory ``O(C * 2^k)``.
+
+    Returns ``(log_Z, q)``.  If the model is infeasible (``rho = 0`` and
+    ``k > C``) returns ``(-inf, independent softmax(b + u))``.
+    """
+    u_arr = _validate_unary(u)
+    k, C = u_arr.shape
+    rho_f = _validate_soft_rho(rho)
+    b_arr = _validate_soft_b(b, C)
+    if k == 0:
+        return 0.0, np.empty((0, C), dtype=np.float64)
+    if C == 0:
+        raise ValueError("at least one author column is required when k > 0")
+    if k > 24:
+        raise ValueError("soft-collision DP state 2^k is limited to k <= 24 rows")
+
+    scores = u_arr + b_arr[None, :]
+    row_shift = scores.max(axis=1)
+    if not np.isfinite(row_shift).all():
+        raise ValueError("each row of b + u must have at least one finite entry")
+    with np.errstate(under="ignore"):
+        v = np.exp(scores - row_shift[:, None])
+
+    trans = _row_transitions(k)
+    size = 1 << k
+    full = size - 1
+    D = np.zeros(size, dtype=np.float64)
+    D[0] = 1.0
+    layers = [D]
+    taus = []
+    cumlog = 0.0
+    for c in range(C):
+        Dprev = D
+        H = np.zeros(size, dtype=np.float64)
+        vc = v[:, c]
+        for i in range(k):
+            vi = vc[i]
+            if vi == 0.0:
+                continue
+            src, dst = trans[i]
+            H[dst] += vi * (Dprev[src] + rho_f * H[src])
+        tilde = Dprev + H
+        tau = float(tilde.max()) if size else 0.0
+        if not np.isfinite(tau) or tau <= 0.0:
+            raise FloatingPointError("soft DP forward pass underflowed to zero")
+        D = tilde / tau
+        layers.append(D)
+        taus.append(tau)
+        cumlog += math.log(tau)
+
+    if D[full] <= 0.0 or not np.isfinite(D[full]):
+        return -np.inf, _row_softmax(scores)
+    log_Z = float(row_shift.sum() + cumlog + math.log(float(D[full])))
+
+    # Exact reverse mode.  Treating every tau_c as a fixed constant is
+    # exact: with constants tau_c* the scaled recursion computes the
+    # unscaled value divided by prod tau_c*, and the +log tau_c* terms
+    # in log Z cancel that divisor.  lam is rescaled per layer for
+    # stability; q_scale tracks the product of those rescalings so every
+    # author layer is recorded on one common scale (rescaling lam alone
+    # would otherwise scale each author column differently).
+    q = np.zeros((k, C), dtype=np.float64)
+    lam = np.zeros(size, dtype=np.float64)
+    lam[full] = 1.0
+    q_scale = 1.0
+    for c in range(C - 1, -1, -1):
+        Dprev = layers[c]
+        tau = taus[c]
+        vc = v[:, c]
+        # Recompute the H snapshots H^(0..k) for this author.
+        Hs = [np.zeros(size, dtype=np.float64)]
+        Hcur = Hs[0]
+        for i in range(k):
+            Hnext = Hcur.copy()
+            vi = vc[i]
+            if vi != 0.0:
+                src, dst = trans[i]
+                Hnext[dst] += vi * (Dprev[src] + rho_f * Hcur[src])
+            Hs.append(Hnext)
+            Hcur = Hnext
+        adj_tilde = lam / tau
+        adj_D = adj_tilde.copy()
+        adj_H = adj_tilde.copy()
+        for i in range(k - 1, -1, -1):
+            vi = vc[i]
+            if vi == 0.0:
+                continue
+            src, dst = trans[i]
+            g_dst = adj_H[dst]
+            Hold = Hs[i]
+            q[i, c] = q_scale * vi * float(
+                np.dot(g_dst, Dprev[src] + rho_f * Hold[src]))
+            adj_D[src] += vi * g_dst
+            if rho_f != 0.0:
+                adj_H[src] += (rho_f * vi) * g_dst
+        lam = adj_D
+        mx = float(np.max(np.abs(lam))) if size else 0.0
+        if np.isfinite(mx) and mx > 0.0:
+            lam = lam / mx
+            q_scale *= mx
+
+    q = np.maximum(q, 0.0)
+    fallback = _row_softmax(scores)
+    for i in range(k):
+        s = float(q[i].sum())
+        q[i] = q[i] / s if np.isfinite(s) and s > 0.0 else fallback[i]
+    return log_Z, q
+
+
+def _soft_log_terms(b_c, rho_f, kmax):
+    """log f_c[j] = (j-1) log rho + j b_c - log(j!) for j >= 1 (f_c[0] = 1)."""
+    terms = np.full(kmax + 1, -np.inf, dtype=np.float64)
+    terms[0] = 0.0
+    if kmax >= 1:
+        if rho_f == 0.0:
+            terms[1] = b_c
+        else:
+            js = np.arange(1, kmax + 1, dtype=np.float64)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                terms[1:] = ((js - 1.0) * math.log(rho_f) + js * float(b_c)
+                             - gammaln(js + 1.0))
+    return terms
+
+
+def _log_poly_mul(a, b, kmax):
+    """Log-space polynomial product truncated to degree kmax."""
+    out = np.full(kmax + 1, -np.inf, dtype=np.float64)
+    for t in range(kmax + 1):
+        vals = a[:t + 1] + b[t::-1]
+        if np.isfinite(vals).any():
+            out[t] = float(logsumexp(vals))
+    return out
+
+
+def soft_prior_normalizer_and_row_prior(k_counts, b, rho):
+    """Exact soft prior normaliser ``sum_g A_{k_g}`` and row prior ``pi``.
+
+    With ``f_c(z) = 1 + sum_{j>=1} rho^(j-1) exp(j b_c) z^j / j!``,
+
+        A_k = log(k! [z^k] prod_c f_c(z)),
+        a_kc = d A_k / d b_c
+             = expected count of author c in a size-k soft block,
+
+    computed in ``O(C k^2)`` log-space convolutions (prefix/suffix
+    products give each leave-one-author-out polynomial).  Returns
+    ``(sum_g A_{k_g}, pi)`` with ``pi_c = (1/N) sum_g a_{k_g,c}`` and
+    ``N`` the total number of rows.  ``rho = 0`` reduces to the hard
+    injective elementary-symmetric normaliser; an infeasible size
+    (e.g. ``rho = 0`` and ``k > C``) raises ``ValueError``.
+    """
+    rho_f = _validate_soft_rho(rho)
+    b_arr = np.asarray(b, dtype=np.float64)
+    if b_arr.ndim != 1 or b_arr.size == 0:
+        raise ValueError("b must be a non-empty 1-D array")
+    if np.isnan(b_arr).any() or np.isposinf(b_arr).any():
+        raise ValueError("b entries must not be NaN or +inf (-inf is allowed)")
+    C = b_arr.size
+    if not isinstance(k_counts, dict):
+        raise ValueError("k_counts must be a dict {group_size: n_groups}")
+    counts = {}
+    for k_raw, n_raw in k_counts.items():
+        k_f, n_f = float(k_raw), float(n_raw)
+        if not (np.isfinite(k_f) and np.isfinite(n_f)) or k_f < 0 or n_f < 0 \
+                or k_f != int(k_f) or n_f != int(n_f):
+            raise ValueError("k_counts keys/values must be non-negative integers")
+        if int(n_f):
+            counts[int(k_f)] = counts.get(int(k_f), 0) + int(n_f)
+    kmax = max(counts, default=0)
+    total_rows = sum(k * n for k, n in counts.items())
+    if kmax == 0 or total_rows == 0:
+        return 0.0, np.full(C, 1.0 / C)
+
+    terms = [_soft_log_terms(b_arr[c], rho_f, kmax) for c in range(C)]
+    delta = np.full(kmax + 1, -np.inf, dtype=np.float64)
+    delta[0] = 0.0
+    prefix = [delta]
+    for c in range(C):
+        prefix.append(_log_poly_mul(prefix[c], terms[c], kmax))
+    suffix = [None] * (C + 1)
+    suffix[C] = delta
+    for c in range(C - 1, -1, -1):
+        suffix[c] = _log_poly_mul(terms[c], suffix[c + 1], kmax)
+
+    full = prefix[C]
+    A_by_k = {}
+    total_A = 0.0
+    for k in sorted(counts):
+        if k == 0:
+            A_by_k[k] = 0.0
+            continue
+        if not np.isfinite(full[k]):
+            raise ValueError(
+                f"soft prior is infeasible for group size {k} with rho={rho_f}")
+        A_by_k[k] = float(full[k] + gammaln(k + 1.0))
+        total_A += counts[k] * A_by_k[k]
+
+    pi_num = np.zeros(C, dtype=np.float64)
+    active_k = [k for k in sorted(counts) if k > 0]
+    for c in range(C):
+        loo = _log_poly_mul(prefix[c], suffix[c + 1], kmax)
+        tc = terms[c]
+        for k in active_k:
+            logits = tc[:k + 1] + loo[k::-1]
+            if not np.isfinite(logits).any():
+                continue
+            probs = np.exp(logits - float(logsumexp(logits)))
+            a_kc = float(np.arange(k + 1, dtype=np.float64) @ probs)
+            pi_num[c] += counts[k] * a_kc
+    pi = pi_num / float(total_rows)
+    s = float(pi.sum())
+    pi = pi / s if s > 0 else np.full(C, 1.0 / C)
+    return float(total_A), pi
+
+
+def soft_em_injective_ba_decode(unary_groups, *, kappa=100.0, rho=0.01,
+                                max_iter=25, tol=1e-6):
+    """Joint global soft-collision EM + balanced-accuracy decode.
+
+    One prior ``b`` is fitted across *all* groups at once.  Each E-step
+    uses :func:`soft_exact_marginals` (analytic ``softmax(b + u)`` for
+    singletons); each M-step maximises the concave
+
+        Q(b) = nbar @ b - sum_g A_{k_g}(b, rho)
+               + kappa * mean(log_softmax(b))
+
+    by L-BFGS with exact gradient
+    ``nbar - N*pi(b, rho) + kappa * (1/C - softmax(b))``, where
+    ``nbar = sum_i q_i`` and ``pi`` comes from
+    :func:`soft_prior_normalizer_and_row_prior`.  ``kappa = inf`` fixes
+    the uniform prior.  The final E-step uses ``ba_score[i, c] =
+    log(q[i, c] + 1e-30) - log(pi[c] + 1e-30)``, row-normalised to
+    log-probs.
+
+    Returns a dict with ``b``, ``theta`` (= softmax(b)), ``pi``,
+    ``marginals`` (per-group ``q``), ``ba_logprobs``, ``rho``,
+    ``kappa``, plus ``ba_probs``/``ba_pred`` aliases.
+    """
+    rho_f = _validate_soft_rho(rho)
+    try:
+        kappa_f = float(kappa)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("kappa must be a non-negative scalar or inf") from exc
+    if np.isnan(kappa_f) or kappa_f < 0.0:
+        raise ValueError("kappa must be >= 0 or inf")
+    if isinstance(unary_groups, np.ndarray) and unary_groups.ndim == 2:
+        groups = [_validate_unary(unary_groups)]
+    else:
+        groups = [_validate_unary(g) for g in unary_groups]
+    if not groups:
+        raise ValueError("unary_groups must contain at least one group")
+    C = groups[0].shape[1]
+    if any(g.shape[1] != C for g in groups):
+        raise ValueError("all groups must share the same number of authors C")
+    sizes = [g.shape[0] for g in groups]
+    N = int(sum(sizes))
+    k_counts = {}
+    for k in sizes:
+        if k:
+            k_counts[k] = k_counts.get(k, 0) + 1
+
+    def e_step(bv):
+        marginals = []
+        nbar = np.zeros(C, dtype=np.float64)
+        for g in groups:
+            k = g.shape[0]
+            if k == 0:
+                marginals.append(np.empty((0, C), dtype=np.float64))
+            elif k == 1:
+                q = _row_softmax(g + bv[None, :])
+                marginals.append(q)
+                nbar += q.sum(axis=0)
+            else:
+                _, q = soft_exact_marginals(g, bv, rho_f)
+                marginals.append(q)
+                nbar += q.sum(axis=0)
+        return marginals, nbar
+
+    if N == 0 or math.isinf(kappa_f):
+        b = np.zeros(C, dtype=np.float64)
+    else:
+        from scipy.optimize import minimize
+
+        b = np.zeros(C, dtype=np.float64)
+        for _ in range(int(max_iter)):
+            _, nbar = e_step(b)
+
+            def neg_Q(bv, nbar=nbar):
+                total_A, pi_row = soft_prior_normalizer_and_row_prior(
+                    k_counts, bv, rho_f)
+                logsm = bv - float(logsumexp(bv))
+                theta_b = np.exp(logsm)
+                Q = float(nbar @ bv) - float(total_A) \
+                    + kappa_f * float(np.mean(logsm))
+                grad = nbar - float(N) * pi_row \
+                    + kappa_f * (1.0 / C - theta_b)
+                return -Q, -grad
+
+            res = minimize(neg_Q, b, jac=True, method="L-BFGS-B",
+                           bounds=[(-30.0, 30.0)] * C,
+                           options={"maxiter": 100})
+            b_new = np.asarray(res.x, dtype=np.float64)
+            b_new -= b_new.mean()
+            delta = float(np.max(np.abs(b_new - b))) if C else 0.0
+            b = b_new
+            if delta < float(tol):
+                break
+
+    marginals, _nbar = e_step(b)
+    if k_counts:
+        _total_A, pi = soft_prior_normalizer_and_row_prior(k_counts, b, rho_f)
+    else:
+        pi = np.full(C, 1.0 / C)
+    theta = np.exp(b - float(logsumexp(b))) if C else np.empty(0)
+    theta = theta / theta.sum() if theta.sum() > 0 else np.full(C, 1.0 / C)
+
+    ba_lps, ba_probs, ba_pred = [], [], []
+    log_pi = np.log(pi + 1e-30)
+    for q in marginals:
+        if q.shape[0] == 0:
+            ba_lps.append(np.empty((0, C), dtype=np.float64))
+            ba_probs.append(np.empty((0, C), dtype=np.float64))
+            ba_pred.append(np.empty((0,), dtype=np.int64))
+            continue
+        ba_scores = np.log(q + 1e-30) - log_pi[None, :]
+        ba_lp = ba_scores - logsumexp(ba_scores, axis=1, keepdims=True)
+        ba_lps.append(ba_lp)
+        ba_probs.append(np.exp(ba_lp))
+        ba_pred.append(ba_lp.argmax(axis=1))
+    return {
+        "b": b,
+        "theta": theta,
+        "pi": pi,
+        "marginals": marginals,
+        "ba_logprobs": ba_lps,
+        "ba_probs": ba_probs,
+        "ba_pred": ba_pred,
+        "pred": ba_pred,
+        "rho": rho_f,
+        "kappa": kappa_f,
     }

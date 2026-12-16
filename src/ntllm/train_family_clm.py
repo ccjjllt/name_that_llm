@@ -1079,7 +1079,7 @@ def build_family_clm(backbone_name, candidates, *, device="auto", dtype_name="bf
 
 
 def load_family_clm(adapter_dir, device="auto", dtype_name="bfloat16",
-                    backbone_name=None, quant="none"):
+                    backbone_name=None, quant="none", local_files_only=False):
     """Rebuild a ``FamilyCLM`` from ``save_adapter`` output; weights load strictly."""
     from safetensors.torch import load_file
     adapter_dir = Path(adapter_dir)
@@ -1092,7 +1092,7 @@ def load_family_clm(adapter_dir, device="auto", dtype_name="bfloat16",
         name, config.candidates, device=device, dtype_name=dtype_name,
         candidate_families=config.candidate_families,
         use_family_adapter=config.use_family_adapter,
-        gradient_checkpointing=config.gradient_checkpointing, quant=quant,
+        gradient_checkpointing=False, local_files_only=local_files_only, quant=quant,
         r_shared=config.r_shared, r_author=config.r_author, r_family=config.r_family,
         lora_alpha_shared=config.lora_alpha_shared,
         lora_alpha_author=config.lora_alpha_author,

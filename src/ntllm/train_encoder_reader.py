@@ -172,11 +172,11 @@ def build_reader(base: str, *, device: torch.device | str = "cuda:0",
     if local_only and (base_path / "config.json").is_file() and not has_weights:
         cfg = AutoConfig.from_pretrained(base, local_files_only=True)
         try: backbone = AutoModel.from_config(cfg, dtype=load_dt, attn_implementation="sdpa")
-        except Exception: backbone = AutoModel.from_config(cfg)
+        except Exception: backbone = AutoModel.from_config(cfg, attn_implementation="eager")
         backbone = backbone.to(dtype=load_dt)
     else:
         try: backbone = AutoModel.from_pretrained(base, dtype=load_dt, attn_implementation="sdpa", local_files_only=local_only)
-        except Exception: backbone = AutoModel.from_pretrained(base, dtype=load_dt, local_files_only=local_only)
+        except Exception: backbone = AutoModel.from_pretrained(base, dtype=load_dt, attn_implementation="eager", local_files_only=local_only)
     hidden = int(getattr(backbone.config, "hidden_size", 0) or backbone.get_input_embeddings().embedding_dim)
     num_layers = int(getattr(backbone.config, "num_hidden_layers", 0) or 0); n_pool = int(pool_layers) if pool_layers else min(4, num_layers or 4)
     config = EncoderConfig(base=base, labels=tuple(labels), hidden_size=hidden, num_layers=num_layers, pool_layers=n_pool, max_len=int(max_len))

@@ -391,12 +391,27 @@ def pair_channels_from_clm(source, author_a, author_b):
 
 
 def multiclass_channels_from_clm(source, authors=None):
-    """Stacked per-author channels from a Family-CLM scores file."""
+    """Stacked per-author channels + local author contrast + cumulative prefix Bayes factor."""
     data = load_clm_data(source)
     all_authors = [str(a) for a in data["authors"]]
     chosen = [str(a) for a in authors] if authors is not None else all_authors
     seqs = [_clm_author_raw(data, _author_index(data, a)) for a in chosen]
     out_seqs, names = build_stacked_channels(seqs, [CLM_COLUMNS] * len(seqs))
+    k = len(chosen)
+    if k >= 2:
+        idx = [names.index(f"m{j}:lp") for j in range(k)]
+        for i, x in enumerate(out_seqs):
+            if len(x) == 0:
+                out_seqs[i] = np.zeros((0, x.shape[1] + 2 * k), dtype=np.float32)
+                continue
+            a = x[:, idx].astype(np.float32)
+            # Local author contrast: ell_{tm} - logsumexp_j ell_{tj}
+            d = a - np.logaddexp.reduce(a, axis=1, keepdims=True)
+            # Cumulative prefix Bayes factor scaled by 1/sqrt(t)
+            h = np.cumsum(a - a.mean(axis=1, keepdims=True), axis=0)
+            t = np.arange(1, len(a) + 1, dtype=np.float32)[:, None]
+            out_seqs[i] = np.column_stack((x, d, h / np.sqrt(t))).astype(np.float32)
+        names = list(names) + [f"m{j}:{v}" for v in ("d", "h") for j in range(k)]
     return out_seqs, names, chosen
 
 

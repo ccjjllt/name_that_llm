@@ -11,7 +11,7 @@ mapped by sorted unique order).
 from __future__ import annotations
 
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import brentq, minimize
 from scipy.special import expit, log_softmax, logsumexp
 
 __all__ = [
@@ -34,6 +34,9 @@ __all__ = [
     "combine_three_branches",
     "fit_group_residual_gate",
     "apply_group_residual_gate",
+    "fit_orthogonal_stage2_residual",
+    "apply_orthogonal_stage2_residual",
+    "crossfit_orthogonal_stage2_residual",
 ]
 
 
@@ -1243,3 +1246,275 @@ def combine_three_branches(s0, s_group, s_dp, rho_g, rho_d):
     s = (1.0 - rg - rd) * p0 + rg * pg + rd * pd
     rows = s.sum(axis=1, keepdims=True)
     return s / np.where(rows > 0, rows, 1.0)
+
+
+# ----------------------------------------------------------------------
+# Fisher-orthogonal frozen-OOS Stage-2 residual (1-DOF beta)
+# ----------------------------------------------------------------------
+def _orth_X_stack(X_oos_list, n, C):
+    if X_oos_list is None:
+        return np.empty((0, n, C), dtype=np.float64)
+    if isinstance(X_oos_list, np.ndarray):
+        if X_oos_list.ndim == 2:
+            arrs = [X_oos_list]
+        elif X_oos_list.ndim == 3:
+            arrs = list(X_oos_list)
+        else:
+            raise ValueError("X_oos_list must be a list of (n, C) arrays")
+    else:
+        arrs = list(X_oos_list)
+    if not arrs:
+        return np.empty((0, n, C), dtype=np.float64)
+    mats = []
+    for m, x in enumerate(arrs):
+        xm = _as_scores(x, n, C, f"X_oos_list[{m}]")
+        if not np.isfinite(xm).all():
+            raise ValueError(f"X_oos_list[{m}] must be finite")
+        mats.append(np.asarray(xm, dtype=np.float64))
+    return np.stack(mats)
+
+
+def _orth_n_prompts(groups, n):
+    if groups is None:
+        return max(1, int(n))
+    if isinstance(groups, (int, np.integer)):
+        return max(1, int(groups))
+    arr = np.asarray(groups).ravel()
+    if arr.size != n:
+        raise ValueError("groups length must match the number of rows")
+    return max(1, int(np.unique(arr).size))
+
+
+def _parse_orthogonal_inputs(A_oof, X_oos_list, D0_oof, y=None, weights=None):
+    A = np.asarray(A_oof, dtype=np.float64)
+    if A.ndim != 2:
+        raise ValueError("A_oof must be a 2-D (n, C) array")
+    n, C = A.shape
+    if np.isnan(A).any() or np.isposinf(A).any() or not np.isfinite(A).any(axis=1).all():
+        raise ValueError("A_oof must not contain NaN/+inf and each row needs a finite entry")
+    D0 = _as_scores(D0_oof, n, C, "D0_oof")
+    if not np.isfinite(D0).all():
+        raise ValueError("D0_oof must be finite")
+    Xstack = _orth_X_stack(X_oos_list, n, C)
+    codes = None if y is None else _encode_y(y, C)
+    if codes is not None and codes.size != n:
+        raise ValueError("y length must match A_oof")
+    if weights is None:
+        w = _balanced_weights(codes, C, True) if codes is not None \
+            else np.ones(n, dtype=np.float64)
+        weights_supplied = False
+    else:
+        w = np.asarray(weights, dtype=np.float64).ravel()
+        if w.shape != (n,) or not np.isfinite(w).all() or (w < 0).any() or w.sum() <= 0:
+            raise ValueError("weights must be a finite non-negative (n,) vector with positive sum")
+        weights_supplied = True
+    return A, Xstack, np.asarray(D0, dtype=np.float64), codes, w, weights_supplied
+
+
+def _orth_gamma_and_perp(p, Xstack, D0, w):
+    """Fisher projection gamma and D_perp = D0 - sum_m gamma_m X_m."""
+    M = Xstack.shape[0]
+    if M == 0:
+        return np.empty(0, dtype=np.float64), D0.copy()
+    # Row Fisher inner product: cov_p(x_m, x_n) and cov_p(x_m, D0).
+    PX = np.einsum("nc,mnc->mn", p, Xstack)
+    wp = p * w[:, None]
+    G = np.einsum("mic,nic->mn", Xstack * wp[None, :, :], Xstack) \
+        - (PX * w[None, :]) @ PX.T
+    PD = np.einsum("nc,nc->n", p, D0)
+    r = np.einsum("mic,ic->m", Xstack * wp[None, :, :], D0) \
+        - (PX * w[None, :]) @ PD
+    G = 0.5 * (G + G.T) + 1e-6 * np.eye(M, dtype=np.float64)
+    try:
+        gamma = np.linalg.solve(G, r)
+    except np.linalg.LinAlgError:
+        gamma = np.linalg.lstsq(G, r, rcond=None)[0]
+    gamma = np.asarray(gamma, dtype=np.float64).ravel()
+    D_perp = D0 - np.einsum("m,mnc->nc", gamma, Xstack)
+    return gamma, D_perp
+
+
+def _orth_mean_nll(scores, codes, w):
+    lp = log_softmax(np.asarray(scores, dtype=np.float64), axis=1)
+    wn = w / w.sum()
+    return float(-np.sum(wn * lp[np.arange(codes.size), codes]))
+
+
+def _orth_beta(A, D_perp, codes, w, tau, lam_b):
+    """Exact bounded convex 1-DOF fit; returns (beta, R'(0))."""
+    rows = np.arange(codes.size)
+    wn = w / w.sum()
+    D_y = D_perp[rows, codes]
+
+    def deriv(beta):
+        p = np.exp(log_softmax(A + beta * D_perp, axis=1))
+        dL = float(np.sum(wn * (np.einsum("nc,nc->n", p, D_perp) - D_y)))
+        return dL + float(tau) + float(lam_b) * float(beta)
+
+    deriv0 = deriv(0.0)
+    if np.isinf(lam_b):
+        return 0.0, float(deriv0)
+    if deriv0 >= 0.0:
+        return 0.0, float(deriv0)
+    if deriv(1.0) <= 0.0:
+        return 1.0, float(deriv0)
+    beta = float(brentq(deriv, 0.0, 1.0, xtol=1e-14, rtol=1e-13))
+    return float(np.clip(beta, 0.0, 1.0)), float(deriv0)
+
+
+def _validate_orth_tau_lam(tau, lam_b):
+    tau_f = float(tau)
+    if not np.isfinite(tau_f):
+        raise ValueError("tau must be finite")
+    lam_f = float(lam_b)
+    if np.isnan(lam_f) or lam_f < 0.0:
+        raise ValueError("lam_b must be >= 0 or inf")
+    return tau_f, lam_f
+
+
+def _fit_orthogonal_core(A, Xstack, D0, codes, w, tau, lam_b):
+    p = np.exp(log_softmax(A, axis=1))
+    gamma, D_perp = _orth_gamma_and_perp(p, Xstack, D0, w)
+    beta, deriv0 = _orth_beta(A, D_perp, codes, w, tau, lam_b)
+    lp_after = log_softmax(A + beta * D_perp, axis=1)
+    return {
+        "gamma": gamma,
+        "beta": float(beta),
+        "D_perp": D_perp,
+        "oof_lp": lp_after,
+        "nll_before": _orth_mean_nll(A, codes, w),
+        "nll_after": _orth_mean_nll(lp_after, codes, w),
+        "Rprime0": float(deriv0),
+    }
+
+
+def fit_orthogonal_stage2_residual(A_oof, X_oos_list, D0_oof, y, groups, *,
+                                   tau=0.0, lam_b=None, weights=None):
+    """Frozen-OOS Fisher-orthogonal Stage-2 residual with one scalar beta.
+
+    ``A_oof`` is the frozen Stage-A OOS log-prob matrix, ``X_oos_list``
+    the list of ``M`` centred OOS reader matrices and ``D0_oof`` the
+    RMS-normalised Stage-2 minus Stage-1.5 delta.  With
+    ``p = softmax(A)`` and per-row Fisher matrices
+    ``V_i = diag(p_i) - p_i p_i^T``, ``gamma`` solves
+    ``(sum_i w_i X_i^T V_i X_i + 1e-6 I) gamma = sum_i w_i X_i^T V_i D0_i``
+    and ``D_perp = D0 - sum_m gamma_m X_m`` is the Fisher-orthogonal
+    residual.  A single ``beta in [0, 1]`` then minimises
+    ``L_bal(A + beta D_perp) - L_bal(A) + tau beta + 0.5 lam_b beta^2``
+    (``L_bal`` = weighted-mean NLL; ``lam_b`` defaults to
+    ``1 / n_prompts``).  The fit is exact at the boundary: if
+    ``R'(0) = dL_bal/dbeta|_0 + tau >= 0`` then ``beta = 0``.
+
+    ``weights=None`` uses class-balanced weights (summing to ``n``).
+    Returns a dict with ``gamma``, ``beta``, ``D_perp``, ``oof_lp``
+    (= ``log_softmax(A + beta D_perp)``), ``nll_before``/``nll_after``
+    (weighted-mean balanced NLLs), plus ``tau``, ``lam_b``, ``Rprime0``.
+    """
+    A, Xstack, D0, codes, w, _supplied = _parse_orthogonal_inputs(
+        A_oof, X_oos_list, D0_oof, y=y, weights=weights)
+    n = A.shape[0]
+    n_prompts = _orth_n_prompts(groups, n)  # also validates groups length
+    tau_f, lam_f = _validate_orth_tau_lam(
+        tau, lam_b if lam_b is not None else 1.0 / n_prompts)
+    fit = _fit_orthogonal_core(A, Xstack, D0, codes, w, tau_f, lam_f)
+    fit["tau"] = float(tau_f)
+    fit["lam_b"] = float(lam_f)
+    fit["derivative_at_0"] = float(fit["Rprime0"])
+    return fit
+
+
+def apply_orthogonal_stage2_residual(A_test, X_oos_test, D0_test, fit):
+    """Apply a fitted orthogonal residual: ``log_softmax(A + beta D_perp)``."""
+    if not isinstance(fit, dict) or "gamma" not in fit or "beta" not in fit:
+        raise ValueError("fit must be the dict returned by fit_orthogonal_stage2_residual")
+    A = np.asarray(A_test, dtype=np.float64)
+    if A.ndim != 2:
+        raise ValueError("A_test must be a 2-D (n, C) array")
+    n, C = A.shape
+    if np.isnan(A).any() or np.isposinf(A).any() or not np.isfinite(A).any(axis=1).all():
+        raise ValueError("A_test must not contain NaN/+inf and each row needs a finite entry")
+    D0 = _as_scores(D0_test, n, C, "D0_test")
+    if not np.isfinite(D0).all():
+        raise ValueError("D0_test must be finite")
+    Xstack = _orth_X_stack(X_oos_test, n, C)
+    gamma = np.asarray(fit["gamma"], dtype=np.float64).ravel()
+    if gamma.size != Xstack.shape[0]:
+        raise ValueError("fit gamma length must match the number of test readers")
+    beta = float(fit["beta"])
+    D_perp = np.asarray(D0, dtype=np.float64) - np.einsum("m,mnc->nc", gamma, Xstack) \
+        if gamma.size else np.asarray(D0, dtype=np.float64).copy()
+    return log_softmax(A + beta * D_perp, axis=1)
+
+
+def crossfit_orthogonal_stage2_residual(A_oof, X_oos_list, D0_oof, y, groups, *,
+                                        tau=0.0, lam_b=None, weights=None,
+                                        n_splits=5):
+    """Prompt-grouped cross-fitted version of the orthogonal residual.
+
+    Gamma/beta are refitted on each training fold of prompt groups and
+    applied to the held-out fold.  Returns the full-data fit dict (with
+    ``gamma``/``beta``/``D_perp``) but with ``oof_lp`` replaced by the
+    cross-fitted log-probs and ``nll_after`` the matching cross-fitted
+    NLL; the full-data pieces are kept under ``fit``/``full_oof_lp`` and
+    per-fold parameters under ``fold_betas``/``fold_gammas``.
+    """
+    A, Xstack, D0, codes, w, weights_supplied = _parse_orthogonal_inputs(
+        A_oof, X_oos_list, D0_oof, y=y, weights=weights)
+    n, C = A.shape
+    n_prompts = _orth_n_prompts(groups, n)
+    tau_f, lam_f = _validate_orth_tau_lam(
+        tau, lam_b if lam_b is not None else 1.0 / n_prompts)
+    full = _fit_orthogonal_core(A, Xstack, D0, codes, w, tau_f, lam_f)
+    full["tau"] = float(tau_f)
+    full["lam_b"] = float(lam_f)
+    full["derivative_at_0"] = float(full["Rprime0"])
+
+    folds = _group_folds(groups, n, int(n_splits))
+    if not folds:
+        out = dict(full)
+        out["fit"] = full
+        out["full_oof_lp"] = full["oof_lp"]
+        out["oof_lp_crossfit"] = full["oof_lp"]
+        out["fold_betas"] = []
+        out["fold_gammas"] = []
+        return out
+
+    oof_cross = np.empty_like(full["oof_lp"])
+    fold_betas, fold_gammas = [], []
+    groups_arr = np.asarray(groups).ravel() if groups is not None else None
+    for train_idx, test_idx in folds:
+        train_idx = np.asarray(train_idx)
+        test_idx = np.asarray(test_idx)
+        if weights_supplied:
+            w_tr = w[train_idx]
+        else:
+            w_tr = _balanced_weights(codes[train_idx], C, True)
+        if lam_b is not None:
+            lam_tr = lam_f
+        elif groups_arr is not None:
+            lam_tr = 1.0 / _orth_n_prompts(groups_arr[train_idx], train_idx.size)
+        else:
+            lam_tr = lam_f
+        core_tr = _fit_orthogonal_core(
+            A[train_idx], Xstack[:, train_idx, :], D0[train_idx],
+            codes[train_idx], w_tr, tau_f, lam_tr)
+        gamma_tr = core_tr["gamma"]
+        D_perp_te = D0[test_idx] - np.einsum(
+            "m,mnc->nc", gamma_tr, Xstack[:, test_idx, :]) \
+            if gamma_tr.size else D0[test_idx]
+        oof_cross[test_idx] = log_softmax(
+            A[test_idx] + core_tr["beta"] * D_perp_te, axis=1)
+        fold_betas.append(float(core_tr["beta"]))
+        fold_gammas.append(gamma_tr)
+
+    out = dict(full)
+    out["oof_lp"] = oof_cross
+    out["oof_lp_crossfit"] = oof_cross
+    out["nll_after"] = _orth_mean_nll(oof_cross, codes, w)
+    out["crossfit_nll_after"] = float(out["nll_after"])
+    out["full_nll_after"] = float(full["nll_after"])
+    out["fit"] = full
+    out["full_oof_lp"] = full["oof_lp"]
+    out["fold_betas"] = fold_betas
+    out["fold_gammas"] = fold_gammas
+    return out
