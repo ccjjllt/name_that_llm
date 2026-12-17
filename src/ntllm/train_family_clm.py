@@ -1597,6 +1597,7 @@ def build_family_clm(backbone_name, candidates, *, device="auto", dtype_name="bf
         backbone.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False})
     if quant != "nf4":
+        import os
         ple_mode = os.environ.get("NTLLM_PLE_CPU", "auto").strip().lower()
         ple_mod = getattr(text_lm, "embed_tokens_per_layer", None) if text_lm is not None else None
         keep_ple_cpu = False
