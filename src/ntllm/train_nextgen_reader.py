@@ -260,13 +260,21 @@ def load_backbone(backbone_name: str, *, quant: str = "none",
     kwargs["device_map"] = device_map if device_map is not None else {"": torch.device(device)}
     try:
         outer = AutoModel.from_pretrained(backbone_name, **kwargs)
-    except (TypeError, ValueError):
+    except ValueError as _exc:
+        if "does not support an attention implementation" in str(_exc) and kwargs.get("attn_implementation") != "eager":
+            kwargs_e = dict(kwargs, attn_implementation="eager")
+            outer = AutoModel.from_pretrained(backbone_name, **kwargs_e)
+        else:
+            from transformers import AutoModelForCausalLM
+            outer = AutoModelForCausalLM.from_pretrained(backbone_name, **kwargs)
+    except TypeError:
         from transformers import AutoModelForCausalLM
         outer = AutoModelForCausalLM.from_pretrained(backbone_name, **kwargs)
     # Drop the LM head and multimodal vision/audio towers: text attribution
     # never uses them, freeing 2-4 GB VRAM on Gemma-4 / Qwen3.8 VL wrappers.
     for attr in ("lm_head", "embed_out", "vision_tower", "audio_tower",
-                 "multi_modal_projector", "visual", "vision_model", "embed_vision"):
+                 "multi_modal_projector", "visual", "vision_model", "embed_vision",
+                 "embed_audio", "audio_projector"):
         for container in (outer, getattr(outer, "model", None)):
             if container is not None and attr in getattr(container, "_modules", {}):
                 try:
@@ -277,6 +285,11 @@ def load_backbone(backbone_name: str, *, quant: str = "none",
         torch.cuda.empty_cache()
     inner = find_text_model(outer)
     inner.config.use_cache = False  # type: ignore[attr-defined]
+    if attn_implementation and getattr(inner.config, "_attn_implementation", None) != attn_implementation:
+        try:
+            inner.config._attn_implementation = attn_implementation
+        except Exception:
+            pass
     if keep_layers and keep_layers > 0 and hasattr(inner, "layers"):
         layers_mod = inner.layers  # type: ignore[attr-defined]
         if keep_layers < len(layers_mod):
@@ -305,9 +318,17 @@ def apply_peft(inner: nn.Module, *, r: int, alpha: int, dropout: float,
                targets: Sequence[str] | None,
                gradient_checkpointing: bool = False, kbit: bool = False) -> nn.Module:
     from peft import LoraConfig, get_peft_model
-    if kbit:  # NF4 QLoRA: frozen quantized base + grad-checkpointing hooks
-        from peft import prepare_model_for_kbit_training
-        inner = prepare_model_for_kbit_training(inner, use_gradient_checkpointing=gradient_checkpointing)
+    if kbit:  # NF4 QLoRA: freeze base, upcast 1D norms only (keep huge 2D PLE/embed tables in fp16/bf16)
+        for p in inner.parameters():
+            p.requires_grad_(False)
+            if p.ndim == 1 and p.dtype in (torch.float16, torch.bfloat16):
+                p.data = p.data.to(torch.float32)
+        if gradient_checkpointing:
+            try:
+                inner.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                inner.enable_input_require_grads()
+            except Exception:
+                pass
     found = detect_target_modules(inner, targets)
     if not found:
         raise ValueError("no LoRA target linear modules found in backbone")
@@ -673,7 +694,7 @@ class ReaderConfig:
 
     @classmethod
     def from_dict(cls, values: dict[str, Any]) -> "ReaderConfig":
-        known = {f.name for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+        known = set(cls.__dataclass_fields__)  # type: ignore[attr-defined]
         kw = {k: v for k, v in values.items() if k in known}
         for key in ("labels", "layer_indices", "pool_fractions", "lora_targets"):
             if key in kw:
@@ -954,24 +975,141 @@ def prompt_split(prompt_ids: np.ndarray, val_frac: float, rng: np.random.Generat
 
 
 def class_weights_for(label_codes: np.ndarray, num_classes: int) -> np.ndarray:
-    counts = np.bincount(label_codes, minlength=num_classes).astype(np.float64)
-    weights = np.where(counts > 0, len(label_codes) / np.maximum(num_classes * counts, 1), 0.0)
+    """Inverse-class-frequency weights, normalised to row-mean 1.0.
+
+    The normalisation is over the rows whose codes are passed in (the
+    training indices), so ``class_weights_for(codes, C)[codes].mean()``
+    is 1.0 whenever at least one class is present.  When every class is
+    present this coincides with the historic ``N / (C * count_c)``.
+    """
+    codes = np.asarray(label_codes, dtype=np.int64)
+    if codes.size == 0:
+        return np.zeros(int(num_classes), dtype=np.float64)
+    counts = np.bincount(codes, minlength=int(num_classes)).astype(np.float64)
+    weights = np.where(counts > 0,
+                       codes.size / np.maximum(int(num_classes) * counts, 1), 0.0)
+    row_mean = float(weights[codes].mean())
+    if row_mean > 0:
+        weights = weights / row_mean
+    return weights
+
+
+def clipped_propensity_weights(sample_weights: np.ndarray, label_codes: np.ndarray,
+                               *, low: float = 0.5, high: float = 2.0) -> np.ndarray:
+    """Mild propensity weights ``clip(sqrt(w), low, high)``, class-mean 1.0.
+
+    Each class present in ``label_codes`` is normalised separately, so the
+    propensity term reweights rows within a class without shifting the
+    class balance (handled once by :func:`class_weights_for`).  With no
+    sample-weight column ``PassageData`` stores ones, giving all ones.
+    """
+    weights = np.asarray(sample_weights, dtype=np.float64)
+    codes = np.asarray(label_codes, dtype=np.int64)
+    if weights.shape != codes.shape:
+        raise ValueError("sample_weights and label_codes must have the same shape")
+    if weights.size == 0:
+        return weights.copy()
+    finite = np.where(np.isfinite(weights), weights, 1.0)
+    tilde = np.clip(np.sqrt(np.clip(finite, 0.0, None)), float(low), float(high))
+    out = tilde.copy()
+    for c in np.unique(codes).tolist():
+        mask = codes == c
+        mean = float(tilde[mask].mean())
+        if mean > 0:
+            out[mask] = tilde[mask] / mean
+    return out
+
+
+def length_bin_loss_weights(word_lens: np.ndarray) -> np.ndarray:
+    """Length-bin quota weights (target share / empirical share), mean 1.0.
+
+    This is the single-pass relocation of the old sampler-side length
+    factor: applied once in the loss by :func:`training_loss_weights`,
+    never in the sampler.
+    """
+    lens = np.asarray(word_lens)
+    if lens.size == 0:
+        return np.empty(0, dtype=np.float64)
+    bins = np.array([length_bin(int(w)) for w in lens.tolist()], dtype=np.int64)
+    weights = np.ones(lens.shape, dtype=np.float64)
+    for b, share in enumerate(LENGTH_BIN_SHARES):
+        empirical = float((bins == b).mean())
+        if empirical > 0:
+            weights = np.where(bins == b, weights * (float(share) / empirical), weights)
+    mean = float(weights.mean())
+    if mean > 0:
+        weights = weights / mean
+    return weights
+
+
+def training_loss_weights(data: PassageData, indices: np.ndarray,
+                          num_classes: int) -> np.ndarray:
+    """Single-pass per-row loss weights aligned to ``indices`` (mean 1.0).
+
+    ``w_i = tilde_i * cw[label_i] * length_w_i`` with ``tilde`` from
+    :func:`clipped_propensity_weights` (mean 1.0 within each class),
+    ``cw`` from :func:`class_weights_for` (mean 1.0 over ``indices``)
+    and the length-bin quota, renormalised to overall mean 1.0.  The
+    sampler is unweighted, so this product is applied exactly once --
+    in the CE loss -- instead of the historic sampler x loss squaring.
+    """
+    idx = np.asarray(indices, dtype=np.int64)
+    if idx.size == 0:
+        return np.empty(0, dtype=np.float64)
+    codes = data.label_codes[idx]
+    cw = class_weights_for(codes, int(num_classes))
+    tilde = clipped_propensity_weights(data.sample_weights[idx], codes)
+    length_w = length_bin_loss_weights(data.word_lens[idx])
+    weights = tilde * cw[codes] * length_w
+    mean = float(weights.mean())
+    if mean > 0:
+        weights = weights / mean
     return weights
 
 
 def sampling_probabilities(data: PassageData, indices: np.ndarray, num_classes: int) -> np.ndarray:
-    """Class-balanced x length-bin-quota x sample_weight probabilities."""
-    cw = class_weights_for(data.label_codes[indices], num_classes)
-    bins = np.array([length_bin(int(w)) for w in data.word_lens[indices]])
-    probs = cw[data.label_codes[indices]] * data.sample_weights[indices]
-    for b, share in enumerate(LENGTH_BIN_SHARES):
-        empirical = float((bins == b).mean()) if len(bins) else 0.0
-        if empirical > 0:
-            probs = np.where(bins == b, probs * (share / empirical), probs)
-    total = probs.sum()
-    if total <= 0:
+    """Uniform probabilities (1/N) for the without-replacement sampler.
+
+    Kept for backward compatibility of the signature only: training no
+    longer draws with replacement from class/sample/length weights
+    (that, combined with weighting the loss, squared the weights).
+    Importance weighting now lives solely in the loss via
+    :func:`training_loss_weights`.
+    """
+    idx = np.asarray(indices)
+    if idx.size == 0:
         raise ValueError("sampling probabilities sum to zero")
-    return probs / total
+    return np.full(idx.shape, 1.0 / idx.size, dtype=np.float64)
+
+
+def stratified_permutation_without_replacement(data: PassageData, indices: np.ndarray,
+                                               rng: np.random.Generator) -> np.ndarray:
+    """Permutation of ``indices`` visiting every row exactly once.
+
+    Rows are shuffled within each ``(label, length_bin)`` stratum and
+    the strata are interleaved round-robin, so the pre-batch order is
+    stratified by class and length; the caller then length-sorts into
+    token-budget batches and shuffles batch order.  No row is drawn
+    more than once (the epoch covers 100% of the training rows).
+    """
+    idx = np.asarray(indices, dtype=np.int64)
+    if idx.size == 0:
+        return idx.copy()
+    strata: dict[tuple[int, int], list[int]] = {}
+    for row in idx.tolist():
+        row_int = int(row)
+        key = (int(data.label_codes[row_int]),
+               length_bin(int(data.word_lens[row_int])))
+        strata.setdefault(key, []).append(row_int)
+    shuffled = [rng.permutation(np.asarray(rows, dtype=np.int64))
+                for _, rows in sorted(strata.items())]
+    merged: list[int] = []
+    max_stratum_len = max(len(rows) for rows in shuffled)
+    for pos in range(max_stratum_len):
+        for rows in shuffled:
+            if pos < len(rows):
+                merged.append(int(rows[pos]))
+    return np.asarray(merged, dtype=np.int64)
 
 
 def chunk_sorted_by_length(indices: np.ndarray, token_lens: np.ndarray,
@@ -994,9 +1132,20 @@ def chunk_sorted_by_length(indices: np.ndarray, token_lens: np.ndarray,
 
 def make_single_batches(data: PassageData, train_idx: np.ndarray, *, rng: np.random.Generator,
                         token_budget: int, max_rows: int, num_classes: int) -> list[np.ndarray]:
-    probs = sampling_probabilities(data, train_idx, num_classes)
-    draws = rng.choice(train_idx, size=len(train_idx), replace=True, p=probs)
-    batches = chunk_sorted_by_length(draws, data.token_lens, token_budget, max_rows)
+    """One epoch of single-passage batches: every training row exactly once.
+
+    Stratified shuffling *without* replacement (see
+    :func:`stratified_permutation_without_replacement`) replaces the old
+    weighted ``replace=True`` draws, which visited only ~63% of unique
+    rows per epoch.  Batching still uses length-sorted token-budget
+    chunking, so the batch count matches the ``steps_per_epoch``
+    estimate from ``chunk_sorted_by_length(train_idx, ...)`` and batch
+    order is shuffled per epoch.  ``num_classes`` is retained for
+    backward compatibility; weighting is loss-only now.
+    """
+    _ = int(num_classes)
+    order = stratified_permutation_without_replacement(data, train_idx, rng)
+    batches = chunk_sorted_by_length(order, data.token_lens, token_budget, max_rows)
     rng.shuffle(batches)
     return batches
 
@@ -1200,6 +1349,51 @@ def set_pad_token(tokenizer: Any) -> int:
 
 
 @torch.no_grad()
+def _single_passage_logits(reader: NextGenReader, data: PassageData, rows: np.ndarray, *,
+                           pad_id: int, eos_id: int, sep_id: int,
+                           token_budget: int, max_rows: int,
+                           max_packed_len: int) -> np.ndarray:
+    """Clean single-passage logits aligned to ``rows`` (zero peer context).
+
+    Primary path is the batched ``forward_single`` used by the ``single``
+    and ``set_group`` modes (group size 1, no packed peers, no
+    ``eos + sep`` context).  Readers exposing only ``forward_causal``
+    fall back to singleton packed groups (group size 1) batched by
+    length.  Keeping this separate from the grouped forward lets
+    callers form ``single_logits`` vs grouped ``logits`` without leaking
+    peer context into the single-passage simplex.
+    """
+    rows = np.asarray(rows)
+    out_logits = np.empty((len(rows), len(reader.config.labels)), dtype=np.float32)
+    if len(rows) == 0:
+        return out_logits
+    reader.eval()
+    pos_of = {int(r): i for i, r in enumerate(rows)}
+    forward_single = getattr(reader, "forward_single", None)
+    grouped_batches = chunk_sorted_by_length(rows, data.token_lens, token_budget, max_rows)
+    if callable(forward_single):
+        for batch in grouped_batches:
+            ids, mask, _ = collate_token_batch(
+                [data.token_ids[int(r)] for r in batch], pad_id, device=reader.device)
+            out = forward_single(ids, mask)
+            for j, r in enumerate(batch):
+                out_logits[pos_of[int(r)]] = out["logits_single"][j].float().cpu().numpy()
+        return out_logits
+    for batch in grouped_batches:
+        groups = [GroupExample(rows=(int(r),),
+                               prompts=(str(data.prompt_ids[int(r)]),),
+                               kind="pure", clean_blocks=(),
+                               w=np.ones((1, 1), dtype=np.float32))
+                  for r in batch]
+        ids, mask, spans, flat = pack_causal_batch(
+            groups, data, pad_id, eos_id, sep_id, max_packed_len, reader.device)
+        out = reader.forward_causal(ids, mask, spans)
+        for j, r in enumerate(flat):
+            out_logits[pos_of[int(r)]] = out["logits"][j].float().cpu().numpy()
+    return out_logits
+
+
+@torch.no_grad()
 def predict_rows(reader: NextGenReader, data: PassageData, rows: np.ndarray, *,
                  pad_id: int, eos_id: int, sep_id: int,
                  token_budget: int = 8192, max_rows: int = 32,
@@ -1276,7 +1470,16 @@ def predict_rows(reader: NextGenReader, data: PassageData, rows: np.ndarray, *,
                     if not reverse:
                         h[i] = out["h"][j].float().cpu().numpy()
         logits /= np.maximum(counts, 1)[:, None]
-        return (logits, h, None) if return_single else (logits, h)
+        if return_single:
+            # Clean single-passage forward (group size = 1, zero peer
+            # context) alongside the grouped logits above, so downstream
+            # single vs group deltas never mix the two forwards.
+            single_logits = _single_passage_logits(
+                reader, data, rows, pad_id=pad_id, eos_id=eos_id, sep_id=sep_id,
+                token_budget=token_budget, max_rows=max_rows,
+                max_packed_len=max_packed_len)
+            return logits, h, single_logits
+        return logits, h
     raise ValueError(f"unknown mode {mode!r}")
 
 
@@ -1305,8 +1508,15 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
     num_classes = len(reader.config.labels)
     rng = np.random.default_rng(args.seed)
     sampler = GroupSampler(data, train_idx, rng) if args.mode != "single" else None
-    cw = torch.as_tensor(class_weights_for(data.label_codes[train_idx], num_classes),
-                         device=device, dtype=torch.float32)
+    # Single-pass importance weights (loss only; sampler is unweighted):
+    # clipped sqrt propensity (class-mean 1) x inverse-class-frequency
+    # (mean 1) x length-bin quota, overall mean 1 over the training rows.
+    # Indexed by original row id so group batches can look rows up directly.
+    loss_weight_by_row = np.ones(len(data), dtype=np.float64)
+    _train_arr = np.asarray(train_idx, dtype=np.int64)
+    if _train_arr.size:
+        loss_weight_by_row[_train_arr] = training_loss_weights(
+            data, _train_arr, num_classes)
 
     lora_params = [p for n, p in reader.named_parameters()
                    if p.requires_grad and n.startswith("backbone")]
@@ -1416,10 +1626,10 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
                 ids, mask, _ = collate_token_batch(
                     [data.token_ids[int(r)] for r in rows], pad_id, device=device)
                 targets = torch.as_tensor(data.label_codes[rows], device=device)
-                weights = torch.as_tensor(data.sample_weights[rows], device=device, dtype=torch.float32)
+                weights = torch.as_tensor(loss_weight_by_row[rows], device=device, dtype=torch.float32)
                 out = reader.forward_single(ids, mask)
                 ce = weighted_ce_loss(out["logits_single"], targets, sample_weight=weights,
-                                      class_weight=cw, label_smoothing=args.label_smoothing)
+                                      label_smoothing=args.label_smoothing)
                 loss = ce
                 losses = {"ce": float(ce.detach())}
                 step_rows, step_tokens = len(rows), int(mask.sum())
@@ -1430,13 +1640,13 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
                 ids, mask, lengths = collate_token_batch(
                     [data.token_ids[int(r)] for r in flat_rows], pad_id, device=device)
                 targets = torch.as_tensor(data.label_codes[flat_rows], device=device)
-                weights = torch.as_tensor(data.sample_weights[flat_rows], device=device, dtype=torch.float32)
+                weights = torch.as_tensor(loss_weight_by_row[flat_rows], device=device, dtype=torch.float32)
                 out = reader.forward_set(ids, mask, lengths.tolist(),
                                          [len(g.rows) for g in samples],
                                          [torch.as_tensor(g.w, device=device) for g in samples])
                 logits = out["logits"]
                 ce = weighted_ce_loss(logits, targets, sample_weight=weights,
-                                      class_weight=cw, label_smoothing=args.label_smoothing)
+                                      label_smoothing=args.label_smoothing)
                 flat_prompts = [p for g in samples for p in g.prompts]
                 swap = swap_loss(logits, targets.cpu(), flat_prompts, margin=args.swap_margin)
                 set_losses = []
@@ -1464,9 +1674,9 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
                 flat_rows = np.asarray(flat_rows_list, dtype=np.int64)
                 out = reader.forward_causal(ids, mask, spans)
                 targets = torch.as_tensor(data.label_codes[flat_rows], device=device)
-                weights = torch.as_tensor(data.sample_weights[flat_rows], device=device, dtype=torch.float32)
+                weights = torch.as_tensor(loss_weight_by_row[flat_rows], device=device, dtype=torch.float32)
                 ce = weighted_ce_loss(out["logits"], targets, sample_weight=weights,
-                                      class_weight=cw, label_smoothing=args.label_smoothing)
+                                      label_smoothing=args.label_smoothing)
                 row_to_prompt = {int(r): str(data.prompt_ids[int(r)]) for r in flat_rows}
                 flat_prompts = [row_to_prompt[int(r)] for r in flat_rows]
                 swap = swap_loss(out["logits"], targets.cpu(), flat_prompts, margin=args.swap_margin)
@@ -1528,13 +1738,17 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
                 max_packed_len=args.max_packed_len, return_single=True)
         finally:
             ema.restore(reader, backup)
+        group_ba = balanced_accuracy(
+            data.label_codes[val_idx], logits.argmax(axis=1), num_classes)
         result.update({"val_logits": logits, "val_embeds": embeds,
                        "val_single_logits": single_logits,
-                       "val_ba_ema": balanced_accuracy(
-                           data.label_codes[val_idx], logits.argmax(axis=1), num_classes)})
+                       "val_ba_ema": group_ba, "val_group_ba_ema": group_ba,
+                       "group_ba": group_ba})
         if single_logits is not None:
-            result["val_single_ba_ema"] = balanced_accuracy(
+            single_ba = balanced_accuracy(
                 data.label_codes[val_idx], single_logits.argmax(axis=1), num_classes)
+            result["val_single_ba_ema"] = single_ba
+            result["single_ba"] = single_ba
     return result
 
 
@@ -1678,10 +1892,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                  **extra_npz)
         summary = {"eval_only": True, "init_from": str(args.init_from), "mode": args.mode,
                    "pooled_ba": pooled_ba, "pooled_single_ba": pooled_single_ba,
+                   "group_ba": pooled_ba, "single_ba": pooled_single_ba,
                    "rows": int(len(data)), "per_class_recall": per_class}
         (out_dir / "metrics_s15_oos.json").write_text(json.dumps(summary, indent=2) + "\n")
         _log_line(eval_only_done=True, pooled_ba=round(pooled_ba, 4),
                   pooled_single_ba=None if pooled_single_ba is None else round(pooled_single_ba, 4),
+                  group_ba=round(pooled_ba, 4),
+                  single_ba=None if pooled_single_ba is None else round(pooled_single_ba, 4),
                   rows=int(len(data)))
         return
 
@@ -1723,8 +1940,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             if result.get("val_single_logits") is not None:
                 oof_single_logits[val_idx] = result["val_single_logits"]
             oof_embeds[val_idx] = result["val_embeds"]
-            per_fold[str(fold)] = {k: result[k] for k in ("best_ba", "val_ba_ema", "val_single_ba_ema", "steps")
-                                   if k in result}
+            per_fold[str(fold)] = {k: result[k] for k in (
+                "best_ba", "val_ba_ema", "val_single_ba_ema", "val_group_ba_ema",
+                "single_ba", "group_ba", "steps") if k in result}
             del reader, tok
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -1744,17 +1962,21 @@ def main(argv: Sequence[str] | None = None) -> None:
                  logits=oof_logits[covered],
                  embeds=oof_embeds[covered], labels=data.label_codes[covered],
                  folds=folds[covered], label_names=np.array(list(labels)), **extra_npz)
+        pooled_group_ba = balanced_accuracy(data.label_codes[covered],
+                                            np.nanargmax(oof_logits[covered], axis=1),
+                                            len(labels)) if covered.any() else None
+        pooled_single_ba = balanced_accuracy(data.label_codes[covered],
+                                             np.nanargmax(oof_single_logits[covered], axis=1),
+                                             len(labels)) if has_single else None
         summary = {"per_fold": per_fold,
-                   "pooled_ba": balanced_accuracy(data.label_codes[covered],
-                                                  np.nanargmax(oof_logits[covered], axis=1),
-                                                  len(labels)) if covered.any() else None,
-                   "pooled_single_ba": balanced_accuracy(data.label_codes[covered],
-                                                         np.nanargmax(oof_single_logits[covered], axis=1),
-                                                         len(labels)) if has_single else None,
+                   "pooled_ba": pooled_group_ba, "pooled_single_ba": pooled_single_ba,
+                   "group_ba": pooled_group_ba, "single_ba": pooled_single_ba,
                    "rows": int(covered.sum())}
         (out_dir / "metrics.json").write_text(json.dumps(summary, indent=2) + "\n")
         _log_line(stage2_done=True, pooled_ba=summary["pooled_ba"],
-                  pooled_single_ba=summary["pooled_single_ba"], rows=int(covered.sum()))
+                  pooled_single_ba=summary["pooled_single_ba"],
+                  group_ba=summary["group_ba"], single_ba=summary["single_ba"],
+                  rows=int(covered.sum()))
         return
 
     reader, tokenizer = build()
@@ -1777,7 +1999,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                            resume_path=Path(args.resume) if args.resume else None,
                            init_tensors=init_tensors)
     (run_dir / "run_metrics.json").write_text(json.dumps(
-        {k: v for k, v in result.items() if k in ("best_ba", "val_ba_ema", "steps")}, indent=2) + "\n")
+        {k: v for k, v in result.items() if k in (
+            "best_ba", "val_ba_ema", "val_single_ba_ema", "val_group_ba_ema",
+            "single_ba", "group_ba", "steps")}, indent=2) + "\n")
     _log_line(done=True, best=result.get("best_ba"), val_ba_ema=result.get("val_ba_ema"))
 
 

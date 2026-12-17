@@ -44,6 +44,14 @@ selection), cosine LR schedule, AdamW weight decay, and returns OOF
 log-probabilities plus balanced accuracy / AUC / NLL. Saved reader
 weights are fp16 (well under 1 MB) for instant Kaggle inference via
 ``load_reader``.
+
+Zero-exposure external pretraining (``pretrain_clm_trajectory_reader`` /
+``--pretrain-npz [--zero-exposure-only]``): train the stacked multiclass
+reader (21 channels for a 4-author CLM) on prompt-disjoint external packed
+trajectories, zero-shot evaluate on official packed scores using only that
+file's labels (no ``train.csv`` read), and optionally warm-start 5-fold
+Stage-2 fine-tuning (``train_clm_trajectory_reader`` / ``init_from=`` in
+``train_and_eval_oof``) from ``pretrained.pt``.
 """
 
 from __future__ import annotations
@@ -673,14 +681,60 @@ def _eval_loss(model, seqs, y, idx, mode, swap_pairs, flip_channels,
     return total / max(count, 1)
 
 
+def _init_source_name(init_from):
+    if init_from is None:
+        return None
+    return str(init_from) if isinstance(init_from, (str, Path)) \
+        else type(init_from).__name__
+
+
+def _load_init_state(model, init_from):
+    """Warm-start ``model`` from a reader model, state dict, or checkpoint path.
+
+    Accepts a ``TrajectoryReader``, a raw state dict, a ``save_reader``
+    payload dict, or a path to a ``save_reader`` checkpoint. Only tensors
+    whose key and shape match are loaded (so e.g. a K-class pretrained head
+    is skipped when fine-tuning a (K+1)-class head, while the convolutional
+    trunk still warm-starts). Returns ``{"loaded", "skipped"}`` counts and
+    raises ``ValueError`` when nothing matches.
+    """
+    if isinstance(init_from, TrajectoryReader):
+        state = init_from.state_dict()
+    elif isinstance(init_from, (str, Path)):
+        payload = torch.load(Path(init_from), map_location="cpu", weights_only=False)
+        state = payload.get("state_dict", payload) if isinstance(payload, dict) else payload
+    elif isinstance(init_from, dict):
+        state = init_from.get("state_dict", init_from) \
+            if isinstance(init_from.get("state_dict"), dict) else init_from
+    else:
+        raise TypeError(
+            "init_from must be a TrajectoryReader, state dict, or checkpoint path, "
+            f"got {type(init_from).__name__}.")
+    target = model.state_dict()
+    usable = {}
+    for key, value in state.items():
+        if key in target and hasattr(value, "shape") \
+                and tuple(value.shape) == tuple(target[key].shape):
+            usable[key] = value.float() if value.is_floating_point() else value
+    if not usable:
+        raise ValueError(
+            f"init_from {_init_source_name(init_from)!r} has no tensors matching "
+            f"the target reader (in_channels={model.config.in_channels}, "
+            f"n_classes={model.config.n_classes}); cannot warm-start.")
+    model.load_state_dict(usable, strict=False)
+    return {"loaded": int(len(usable)), "skipped": int(len(state) - len(usable))}
+
+
 def _train_one(seqs, y, inner_train, inner_val, *, mode, n_classes, swap_pairs,
                flip_channels, max_epochs, patience, lr, weight_decay, batch_size,
-               max_len, device, seed):
+               max_len, device, seed, init_from=None):
     rng = np.random.default_rng(seed)
     config = ReaderConfig(in_channels=seqs[0].shape[1],
                           n_classes=1 if mode == "pairwise" else n_classes)
     torch.manual_seed(seed)
     model = TrajectoryReader(config).to(device)
+    if init_from is not None:
+        _load_init_state(model, init_from)
     if mode == "pairwise":
         # BCE positive class is author a (y == 0), matching D_ab > 0 => a.
         pos = float((y[inner_train] == 0).sum()); neg = float((y[inner_train] == 1).sum())
@@ -766,7 +820,7 @@ def train_and_eval_oof(sequences, labels, groups, *, mode="multiclass",
                        max_epochs=60, patience=10, lr=2e-3, weight_decay=1e-2,
                        batch_size=64, max_len=512, device="auto", seed=0,
                        n_splits=5, inner_val_fraction=0.15, output_dir=None,
-                       save_final=True, verbose=True):
+                       save_final=True, verbose=True, init_from=None):
     """Strict GroupKFold OOF training by ``groups`` (``prompt_id``).
 
     Multiclass ``labels`` may be class names (``classes`` inferred sorted)
@@ -775,7 +829,10 @@ def train_and_eval_oof(sequences, labels, groups, *, mode="multiclass",
     ``swap_pairs``/``flip_channels`` come from ``build_pair_channels``.
     Returns a dict with ``oof_logprobs``, ``metrics``, ``fold_info`` and,
     when ``output_dir`` is set, saved ``fold{k}.pt`` / ``final.pt`` (<1 MB
-    fp16 each), ``oof.npz`` and ``summary.json``.
+    fp16 each), ``oof.npz`` and ``summary.json``. ``init_from`` optionally
+    warm-starts every fold (and the final model) from a pretrained reader
+    (model / state dict / ``save_reader`` checkpoint path; matching-shape
+    tensors only, see ``_load_init_state``).
     """
     from sklearn.model_selection import GroupKFold
     seqs = normalize_sequences(sequences)
@@ -828,7 +885,7 @@ def train_and_eval_oof(sequences, labels, groups, *, mode="multiclass",
             swap_pairs=swap_pairs, flip_channels=flip_channels,
             max_epochs=max_epochs, patience=patience, lr=lr,
             weight_decay=weight_decay, batch_size=batch_size, max_len=max_len,
-            device=dev, seed=seed + fold)
+            device=dev, seed=seed + fold, init_from=init_from)
         logp = predict_logprobs(model, [seqs[i] for i in va], mode=mode,
                                 swap_pairs=swap_pairs, flip_channels=flip_channels,
                                 batch_size=batch_size, max_len=max_len, device=dev)
@@ -836,13 +893,15 @@ def train_and_eval_oof(sequences, labels, groups, *, mode="multiclass",
         best_epochs.append(best_epoch)
         info = {"fold": fold, "n_train": int(len(tr)), "n_val": int(len(va)),
                 "best_epoch": int(best_epoch), "inner_val_loss": float(best_loss),
-                "n_params": int(model.count_parameters())}
+                "n_params": int(model.count_parameters()),
+                "init_from": _init_source_name(init_from)}
         fold_info.append(info)
         if verbose:
             print(f"[fold {fold}] best_epoch={best_epoch} inner_val_loss={best_loss:.4f} "
                   f"params={info['n_params']}", flush=True)
         if out_dir:
             meta = {"mode": mode, "classes": class_names, "fold": fold,
+                    "init_from": _init_source_name(init_from),
                     "swap_pairs": [list(p) for p in swap_pairs] if swap_pairs else None,
                     "flip_channels": list(flip_channels)}
             path = save_reader(model, out_dir / f"fold{fold}.pt", meta)
@@ -862,8 +921,10 @@ def train_and_eval_oof(sequences, labels, groups, *, mode="multiclass",
             seqs, y, inner_tr, inner_va, mode=mode, n_classes=n_classes,
             swap_pairs=swap_pairs, flip_channels=flip_channels,
             max_epochs=final_epochs, patience=0, lr=lr, weight_decay=weight_decay,
-            batch_size=batch_size, max_len=max_len, device=dev, seed=seed)
+            batch_size=batch_size, max_len=max_len, device=dev, seed=seed,
+            init_from=init_from)
         meta = {"mode": mode, "classes": class_names, "final": True,
+                "init_from": _init_source_name(init_from),
                 "swap_pairs": [list(p) for p in swap_pairs] if swap_pairs else None,
                 "flip_channels": list(flip_channels)}
         path = save_reader(model, out_dir / "final.pt", meta)
@@ -887,14 +948,651 @@ def train_and_eval_oof(sequences, labels, groups, *, mode="multiclass",
 
 
 # --------------------------------------------------------------------------
+# Zero-exposure external pretraining + optional Stage-2 warm start
+# --------------------------------------------------------------------------
+
+def _clm_supervised_rows(data, authors):
+    """``(y, groups, classes, keep)`` from packed CLM ``model``/``prompt_id``.
+
+    Labels inside ``authors`` give plain K-way classes; any other nonblank
+    label maps to an extra ``"Other"`` class (``["Other", *authors]``), like
+    the heavyweight-sprint trajectory CNN. Blank-label rows are dropped
+    (``keep`` marks rows to retain from the full sequence list).
+    """
+    if "model" not in data:
+        raise ValueError("CLM data needs a 'model' label column for supervised "
+                         "reader training (dump it via save_scores labels=...).")
+    raw = [str(x).strip() for x in np.asarray(data["model"]).tolist()]
+    if "prompt_id" in data:
+        groups = np.asarray([str(x).strip() for x in np.asarray(data["prompt_id"]).tolist()])
+    elif "ids" in data:
+        groups = np.asarray([str(x) for x in np.asarray(data["ids"]).tolist()])
+    else:
+        groups = np.asarray([str(i) for i in range(len(raw))])
+    authors = [str(a) for a in authors]
+    present = {r for r in raw if r}
+    if present and present <= set(authors):
+        classes = list(authors)
+        lookup = {c: i for i, c in enumerate(classes)}
+        y = np.array([lookup.get(r, -1) for r in raw], dtype=np.int64)
+    else:
+        classes = ["Other", *authors]
+        lookup = {c: i for i, c in enumerate(classes)}
+        y = np.array([lookup.get(r, 0) if r else -1 for r in raw], dtype=np.int64)
+    keep = y >= 0
+    return y[keep], groups[keep], classes, keep
+
+
+def _zero_shot_clm_eval(model, eval_source, classes, *, batch_size, max_len, device):
+    """Zero-shot multiclass log-probs/metrics on packed CLM data.
+
+    Labels come only from the eval file's own ``model`` column — no
+    ``train.csv`` join — so this is a genuine zero-exposure evaluation.
+    Channel authors are ``classes`` minus ``"Other"``, in pretrain order.
+    """
+    data = load_clm_data(eval_source)
+    channel_authors = [c for c in classes if c != "Other"]
+    seqs, names, chosen = multiclass_channels_from_clm(data, authors=channel_authors)
+    logprobs = predict_logprobs(model, seqs, mode="multiclass",
+                                batch_size=batch_size, max_len=max_len, device=device)
+    ids = ([str(i) for i in np.asarray(data["ids"]).tolist()] if "ids" in data
+           else [str(i) for i in range(len(seqs))])
+    lookup = {c: i for i, c in enumerate(classes)}
+    has_other = "Other" in classes
+    y = np.full(len(seqs), -1, dtype=np.int64)
+    metrics = None
+    if "model" in data:
+        raw = [str(x).strip() for x in np.asarray(data["model"]).tolist()]
+        y = np.array([(lookup.get(r, 0) if has_other else lookup.get(r, -1)) if r else -1
+                      for r in raw], dtype=np.int64)
+        known = y >= 0
+        if known.sum() >= 2 and len(np.unique(y[known])) >= 2:
+            try:
+                metrics = _metrics(y[known], logprobs[known], list(classes), "multiclass")
+            except Exception:
+                metrics = None
+    return {"logprobs": logprobs, "ids": ids, "y": y, "channel_names": names,
+            "authors": chosen, "metrics": metrics, "n_rows": int(len(seqs))}
+
+
+def pretrain_clm_trajectory_reader(ext_npz, out_dir, *, eval_npz=None,
+                                   official_eval_npz=None, authors=None,
+                                   max_epochs=60, patience=10, lr=2e-3,
+                                   weight_decay=1e-2, batch_size=64, max_len=512,
+                                   device="auto", seed=0, verbose=True):
+    """Pretrain the Trajectory 1D-CNN on prompt-disjoint external CLM scores.
+
+    ``ext_npz`` is a packed Family-CLM ``scores.npz`` (path or dict with
+    ``ids/authors/ll/n_tok/traj_*/prompt_id/model``), e.g. produced by
+    ``train_family_clm --eval-external-parquet`` on tens of thousands of
+    external passages whose ``prompt_id`` never appears in official
+    training. Trains one reader with an inner prompt-group split for early
+    stopping, saves ``pretrained.pt`` (``save_reader`` layout, loadable via
+    ``load_reader`` and usable as ``init_from``), and — when ``eval_npz``
+    (alias ``official_eval_npz``) is given — evaluates it zero-shot on that
+    official packed file (e.g. ``eval_scores.npz`` / ``oof_traj_s1_oos.npz``)
+    using only the eval file's own labels: ZERO official ``train.csv``
+    exposure. Writes ``pretrain_summary.json`` and, with an eval target,
+    ``zero_shot_eval.npz`` under ``out_dir``. Returns the summary dict
+    (including ``pretrained_path`` and ``zero_shot_metrics``).
+    """
+    eval_target = eval_npz if eval_npz is not None else official_eval_npz
+    data = load_clm_data(ext_npz)
+    all_authors = [str(a) for a in data["authors"]]
+    chosen_in = [str(a) for a in authors] if authors is not None else all_authors
+    seqs, channel_names, chosen = multiclass_channels_from_clm(data, authors=chosen_in)
+    y, groups, classes, keep = _clm_supervised_rows(data, chosen)
+    seqs_used = [s for s, k in zip(seqs, keep) if k]
+    if len(seqs_used) < 4 or len(np.unique(y)) < 2:
+        raise ValueError(
+            f"External pretraining needs >=2 labelled classes over several rows; "
+            f"got {len(seqs_used)} usable rows, classes={classes}, "
+            f"label counts={np.bincount(y, minlength=len(classes)).tolist() if len(y) else []}.")
+    dev = resolve_device(device)
+    rng = np.random.default_rng(seed)
+    inner_tr, inner_va = _inner_group_split(np.arange(len(seqs_used)), groups, 0.15, rng)
+    model, best_epoch, best_loss, _config = _train_one(
+        seqs_used, y, inner_tr, inner_va, mode="multiclass", n_classes=len(classes),
+        swap_pairs=None, flip_channels=(), max_epochs=max_epochs, patience=patience,
+        lr=lr, weight_decay=weight_decay, batch_size=batch_size, max_len=max_len,
+        device=dev, seed=seed)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    meta = {"mode": "multiclass", "classes": classes, "pretrained": True,
+            "source": "external_prompt_disjoint",
+            "zero_official_train_exposure": True,
+            "external_source": str(ext_npz) if isinstance(ext_npz, (str, Path)) else "dict",
+            "channel_names": list(channel_names)}
+    pretrained_path = save_reader(model, out / "pretrained.pt", meta)
+    val_metrics = None
+    try:
+        val_logp = predict_logprobs(model, [seqs_used[i] for i in inner_va],
+                                    mode="multiclass", batch_size=batch_size,
+                                    max_len=max_len, device=dev)
+        if len(np.unique(y[inner_va])) >= 2:
+            val_metrics = _metrics(y[inner_va], val_logp, classes, "multiclass")
+    except Exception:
+        val_metrics = None
+    zero_shot = None
+    if eval_target is not None:
+        zs = _zero_shot_clm_eval(model, eval_target, classes,
+                                 batch_size=batch_size, max_len=max_len, device=dev)
+        zs_path = out / "zero_shot_eval.npz"
+        np.savez(zs_path, logprobs=zs["logprobs"], ids=np.array(zs["ids"]),
+                 y=zs["y"], classes=np.array(classes))
+        zero_shot = {"metrics": zs["metrics"], "n_eval": zs["n_rows"],
+                     "logprobs_path": str(zs_path),
+                     "eval_source": str(eval_target)
+                     if isinstance(eval_target, (str, Path)) else "dict"}
+    summary = {"pretrained_path": str(pretrained_path),
+               "model_path": str(pretrained_path),
+               "classes": list(classes), "authors": list(chosen),
+               "channel_names": list(channel_names),
+               "n_channels": int(len(channel_names)),
+               "n_external_rows": int(len(seqs)),
+               "n_rows_used": int(len(seqs_used)),
+               "n_params": int(model.count_parameters()),
+               "best_epoch": int(best_epoch),
+               "inner_val_loss": float(best_loss),
+               "external_val_metrics": val_metrics,
+               "zero_shot": zero_shot,
+               "zero_shot_metrics": zero_shot["metrics"] if zero_shot else None,
+               "zero_official_train_exposure": True}
+    (out / "pretrain_summary.json").write_text(
+        json.dumps(summary, indent=2, default=str) + "\n")
+    if verbose:
+        print(json.dumps({"pretrained_path": summary["pretrained_path"],
+                          "classes": classes, "n_channels": summary["n_channels"],
+                          "n_rows_used": summary["n_rows_used"],
+                          "best_epoch": summary["best_epoch"],
+                          "external_val_metrics": val_metrics,
+                          "zero_shot_metrics": summary["zero_shot_metrics"]},
+                         indent=2, default=str), flush=True)
+    return summary
+
+
+def train_clm_trajectory_reader(clm_npz=None, train_csv="data/train.csv",
+                                out_dir=None, *, mode="multiclass",
+                                pretrain_npz=None, zero_exposure_only=False,
+                                eval_npz=None, pretrain_out_dir=None,
+                                authors=None, include_other=None,
+                                epochs=60, pretrain_epochs=None, patience=10,
+                                lr=2e-3, pretrain_lr=None, weight_decay=1e-2,
+                                batch_size=64, max_len=512, device="auto",
+                                seed=0, n_splits=5, verbose=True):
+    """Official Stage-2 trajectory training, optionally warm-started.
+
+    Without ``pretrain_npz`` this is the plain CLI Stage-2 flow
+    (``multiclass_channels_from_clm`` + ``train_and_eval_oof`` on
+    ``train_csv`` labels). With ``pretrain_npz`` it first pretrains on the
+    prompt-disjoint external file (zero-shot evaluated on ``eval_npz`` or
+    ``clm_npz``) and warm-starts every Stage-2 fold from ``pretrained.pt``
+    via ``init_from``. With ``zero_exposure_only=True`` it only pretrains
+    and zero-shot evaluates — ``train_csv`` is never read. ``include_other``
+    defaults to following the pretrained classes (plain author classes
+    otherwise). Pairwise mode is not supported here; use
+    ``train_and_eval_oof`` directly for pairwise readers.
+    """
+    if mode != "multiclass":
+        raise ValueError("train_clm_trajectory_reader supports multiclass only; "
+                         "use train_and_eval_oof directly for pairwise mode.")
+    pre_epochs = pretrain_epochs if pretrain_epochs is not None else epochs
+    pre_lr = pretrain_lr if pretrain_lr is not None else lr
+    if zero_exposure_only:
+        if pretrain_npz is None:
+            raise ValueError("zero_exposure_only=True requires pretrain_npz "
+                             "(prompt-disjoint external trajectories).")
+        target = eval_npz if eval_npz is not None else clm_npz
+        if target is None:
+            raise ValueError("zero_exposure_only=True requires an eval target "
+                             "(eval_npz= or clm_npz= official packed scores).")
+        pre_out = pretrain_out_dir if pretrain_out_dir is not None else out_dir
+        if pre_out is None:
+            raise ValueError("zero_exposure_only=True requires out_dir or pretrain_out_dir.")
+        return pretrain_clm_trajectory_reader(
+            pretrain_npz, pre_out, eval_npz=target, authors=authors,
+            max_epochs=pre_epochs, patience=patience, lr=pre_lr,
+            weight_decay=weight_decay, batch_size=batch_size, max_len=max_len,
+            device=device, seed=seed, verbose=verbose)
+    if clm_npz is None:
+        raise ValueError("clm_npz is required unless zero_exposure_only=True.")
+    if out_dir is None:
+        raise ValueError("out_dir is required for Stage-2 training.")
+    pretrain_summary, init_from, pretrain_classes = None, None, None
+    if pretrain_npz is not None:
+        pre_out = Path(pretrain_out_dir) if pretrain_out_dir is not None \
+            else Path(out_dir) / "pretrained_external"
+        pretrain_summary = pretrain_clm_trajectory_reader(
+            pretrain_npz, pre_out,
+            eval_npz=eval_npz if eval_npz is not None else clm_npz,
+            authors=authors, max_epochs=pre_epochs, patience=patience, lr=pre_lr,
+            weight_decay=weight_decay, batch_size=batch_size, max_len=max_len,
+            device=device, seed=seed, verbose=verbose)
+        init_from = pretrain_summary["pretrained_path"]
+        pretrain_classes = pretrain_summary["classes"]
+    import pandas as pd
+    data = load_clm_data(clm_npz)
+    frame = pd.read_csv(train_csv, dtype={"id": str, "prompt_id": str, "model": str})
+    frame = frame.set_index("id")
+    ids = [str(i) for i in data["ids"]]
+    missing = [i for i in ids if i not in frame.index]
+    if missing:
+        raise ValueError(f"{len(missing)} CLM ids are absent from {train_csv} "
+                         f"(first: {missing[0]}).")
+    labels_all = frame.loc[ids, "model"].astype(str).to_numpy()
+    groups_all = frame.loc[ids, "prompt_id"].astype(str).to_numpy()
+    seqs, _names, chosen_authors = multiclass_channels_from_clm(data, authors=authors)
+    use_other = include_other if include_other is not None else (
+        "Other" in pretrain_classes if pretrain_classes else False)
+    if use_other:
+        classes = ["Other", *chosen_authors]
+        lookup = {c: i for i, c in enumerate(classes)}
+        y_stage2 = np.array([lookup.get(m, 0) for m in labels_all], dtype=np.int64)
+        seqs_stage2, groups_stage2 = seqs, groups_all
+    else:
+        classes = list(chosen_authors)
+        keep = np.isin(labels_all, classes)
+        seqs_stage2 = [s for s, k in zip(seqs, keep) if k]
+        y_stage2 = labels_all[keep]
+        groups_stage2 = groups_all[keep]
+    result = train_and_eval_oof(
+        seqs_stage2, y_stage2, groups_stage2, mode="multiclass", classes=classes,
+        max_epochs=epochs, patience=patience, lr=lr, weight_decay=weight_decay,
+        batch_size=batch_size, max_len=max_len, device=device, seed=seed,
+        n_splits=n_splits, output_dir=out_dir, init_from=init_from, verbose=verbose)
+    result["pretrain"] = pretrain_summary
+    result["init_from"] = init_from
+    result["zero_shot_metrics"] = (
+        pretrain_summary.get("zero_shot_metrics") if pretrain_summary else None)
+    return result
+
+
+# --------------------------------------------------------------------------
+# Pickle-free CLM tagdiff features + external logistic head
+# --------------------------------------------------------------------------
+
+def _coerce_clm_data(source):
+    """Materialize packed CLM ``source`` (path / NpzFile / Mapping) as a dict."""
+    if isinstance(source, (str, Path)):
+        with np.load(Path(source), allow_pickle=False) as z:
+            data = {k: np.asarray(z[k]) for k in z.files}
+    elif hasattr(source, "files") and hasattr(source, "__getitem__"):
+        # Caller-owned NpzFile: read its arrays without closing it.
+        data = {k: np.asarray(source[k]) for k in source.files}
+    else:
+        from collections.abc import Mapping
+        if not isinstance(source, Mapping):
+            raise TypeError(
+                "CLM data must be a path, NpzFile, or mapping, "
+                f"got {type(source).__name__}.")
+        data = dict(source)
+    for key in ("authors", "ll", "traj_offsets", "traj_lp", "traj_ent"):
+        if key not in data:
+            raise ValueError(f"CLM data is missing '{key}'.")
+    return data
+
+
+def _tagdiff_full_coef(coef, intercept, n_classes, classes=None):
+    """Normalize LR ``coef``/``intercept`` to ``(K, D)`` / ``(K,)`` by class.
+
+    ``classes`` are the fitted class labels (ints in ``[0, K)``). A binary
+    sklearn model stores a single row for class 1 (logit vs. a zero logit
+    for class 0), so that row is placed at index 1 with a zero row for
+    class 0; softmax over ``[0, d]`` then equals sklearn's binary probs.
+    Classes absent from ``classes`` keep zero rows.
+    """
+    coef = np.asarray(coef, dtype=np.float64)
+    if coef.ndim == 1:
+        coef = coef[None, :]
+    intercept = np.asarray(intercept, dtype=np.float64).ravel()
+    if coef.ndim != 2:
+        raise ValueError(f"Tagdiff coef must be [K, D] or [1, D], got {coef.shape}.")
+    if classes is None:
+        if coef.shape[0] == n_classes:
+            class_arr = np.arange(n_classes)
+        elif n_classes == 2 and coef.shape[0] == 1:
+            class_arr = np.array([1])
+        else:
+            raise ValueError(
+                f"Tagdiff coef has {coef.shape[0]} rows for {n_classes} classes.")
+    else:
+        class_arr = np.asarray(classes).ravel()
+    full_coef = np.zeros((n_classes, coef.shape[1]), dtype=np.float64)
+    full_intercept = np.zeros(n_classes, dtype=np.float64)
+    if n_classes == 2 and coef.shape[0] == 1 and len(class_arr) == 2:
+        cls1 = int(class_arr[1])
+        if 0 <= cls1 < n_classes:
+            full_coef[cls1] = coef[0]
+            full_intercept[cls1] = intercept[0] if intercept.size else 0.0
+        return full_coef, full_intercept
+    if len(class_arr) != coef.shape[0]:
+        raise ValueError("Tagdiff coef rows do not match the fitted classes.")
+    for row, cls in enumerate(class_arr):
+        idx = int(cls)
+        if 0 <= idx < n_classes:
+            full_coef[idx] = coef[row]
+            full_intercept[idx] = intercept[row] if row < intercept.size else 0.0
+    return full_coef, full_intercept
+
+
+def extract_clm_tagdiff_features(data):
+    """Per-row tagdiff features from any packed Family-CLM trajectory dict.
+
+    ``data`` may be a path, ``NpzFile``, or mapping as accepted by
+    ``load_clm_data``. Returns ``(X [N, D] float64, ok [N] bool,
+    authors list[str])`` with ``D = 13*K + 3*K*(K-1)//2``: per author the
+    mean/std/percentiles/prefix-means/win-rate/entropy-mean of
+    ``D = lp - mean_k lp``, then per author pair a full-sequence
+    studentized t-stat, a high-entropy-token t-stat, and a
+    first-half-vs-second-half mean difference. Rows with ``L < 4`` or
+    non-finite raw ``lp``/``ent`` get ``ok=False`` and zero features;
+    any remaining non-finite feature values are replaced by 0.0.
+    """
+    packed = _coerce_clm_data(data)
+    authors = [str(a) for a in np.asarray(packed["authors"]).tolist()]
+    ll = np.asarray(packed["ll"])
+    if ll.ndim != 2:
+        raise ValueError(f"CLM 'll' must be [N, K], got shape {ll.shape}.")
+    n_rows, n_authors = ll.shape
+    if len(authors) != n_authors:
+        raise ValueError(
+            f"CLM authors ({len(authors)}) do not match 'll' width ({n_authors}).")
+    flat_offsets = np.asarray(packed["traj_offsets"]).astype(np.int64).ravel()
+    if flat_offsets.size != n_rows * n_authors + 1:
+        raise ValueError(
+            "CLM 'traj_offsets' size does not match [N, K] in 'll'.")
+    lp_flat = np.asarray(packed["traj_lp"])
+    ent_flat = np.asarray(packed["traj_ent"])
+    if lp_flat.ndim != 1 or ent_flat.ndim != 1:
+        raise ValueError("CLM 'traj_lp'/'traj_ent' must be flat 1-D arrays.")
+    starts = flat_offsets[:-1].reshape(n_rows, n_authors)
+    ends = flat_offsets[1:].reshape(n_rows, n_authors)
+    if n_rows and (starts.min() < 0 or ends.max() > min(len(lp_flat), len(ent_flat))):
+        raise ValueError("CLM 'traj_offsets' exceed the flat trajectory arrays.")
+    n_pairs = n_authors * (n_authors - 1) // 2
+    n_features = 13 * n_authors + 3 * n_pairs
+    X = np.zeros((n_rows, n_features), dtype=np.float64)
+    ok = np.zeros(n_rows, dtype=bool)
+    for i in range(n_rows):
+        # Aligned tokens per author; L is the common (minimum) length.
+        L = int((ends[i] - starts[i]).min()) if n_authors else 0
+        if L < 4:
+            continue
+        lp = np.empty((n_authors, L), dtype=np.float64)
+        ent = np.empty((n_authors, L), dtype=np.float64)
+        for c in range(n_authors):
+            s = int(starts[i, c])
+            lp[c] = np.asarray(lp_flat[s:s + L], dtype=np.float64)
+            ent[c] = np.asarray(ent_flat[s:s + L], dtype=np.float64)
+        if not (np.isfinite(lp).all() and np.isfinite(ent).all()):
+            continue  # ok stays False and the row stays zero-filled.
+        D = lp - lp.mean(axis=0, keepdims=True)
+        best = D.argmax(axis=0)
+        feats = []
+        for c in range(n_authors):
+            d = D[c]
+            feats.extend([
+                float(d.mean()), float(d.std()),
+                float(np.percentile(d, 10)), float(np.percentile(d, 25)),
+                float(np.percentile(d, 50)), float(np.percentile(d, 75)),
+                float(np.percentile(d, 90)),
+                float(d[:16].mean()), float(d[:32].mean()),
+                float(d[:64].mean()), float(d[L // 2:].mean()),
+                float((best == c).mean()), float(ent[c].mean()),
+            ])
+        ent_mean = ent.mean(axis=0)
+        hi = ent_mean >= np.percentile(ent_mean, 75)
+        half = L // 2
+        for a in range(n_authors):
+            for b in range(a + 1, n_authors):
+                e = lp[a] - lp[b]
+                eh = e[hi]
+                feats.extend([
+                    float(e.mean() / (e.std() / math.sqrt(L) + 1e-6)),
+                    float(eh.mean() / (eh.std() / math.sqrt(len(eh)) + 1e-6))
+                    if len(eh) else 0.0,
+                    float(e[:half].mean() - e[half:].mean()),
+                ])
+        row = np.where(np.isfinite(feats), np.asarray(feats, dtype=np.float64), 0.0)
+        X[i] = row
+        ok[i] = True
+    return X, ok, authors
+
+
+def _load_tagdiff_head(head_json_or_dict):
+    """Load a tagdiff head from a JSON path or an in-memory mapping."""
+    if isinstance(head_json_or_dict, (str, Path)):
+        return json.loads(Path(head_json_or_dict).read_text())
+    from collections.abc import Mapping
+    if isinstance(head_json_or_dict, Mapping):
+        return dict(head_json_or_dict)
+    raise TypeError(
+        "Tagdiff head must be a JSON path or mapping, "
+        f"got {type(head_json_or_dict).__name__}.")
+
+
+def fit_clm_tagdiff_head(ext_npz, out_json, *, eval_npz=None,
+                         c_grid=(0.03, 0.1, 0.3, 1.0)):
+    """Fit a zero-official-exposure tagdiff logistic head on external rows.
+
+    Uses only valid ``ok`` rows of ``ext_npz`` whose ``model`` label is one
+    of the packed ``authors`` (never ``train.csv``); selects ``C`` from
+    ``c_grid`` by prompt-group ``GroupKFold`` OOF NLL on ``ext_npz`` alone
+    (``n_splits=min(5, n_unique_groups)``; a single-group file falls back
+    to a deterministic row split, since group CV is then impossible).
+    Saves a pickle-free JSON head (``authors``, ``mean``, ``scale``,
+    normalized ``(K, D)`` ``coef`` aligned to ``authors`` order, ...) to
+    ``out_json`` and returns the summary dict. With ``eval_npz``, also
+    writes the sibling ``tagdiff_zero_shot_eval.npz`` and records the
+    zero-shot within-family balanced accuracy (file's own ``model``
+    labels only) in the returned summary and JSON.
+    """
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import GroupKFold
+    from sklearn.preprocessing import StandardScaler
+
+    c_grid = tuple(float(c) for c in c_grid)
+    if not c_grid:
+        raise ValueError("c_grid must contain at least one C value.")
+    packed = _coerce_clm_data(ext_npz)
+    X_all, ok_all, authors = extract_clm_tagdiff_features(packed)
+    n_classes = len(authors)
+    if "model" not in packed:
+        raise ValueError("CLM data needs a 'model' label column for tagdiff fitting.")
+    labels = [str(x).strip() for x in np.asarray(packed["model"]).tolist()]
+    if "prompt_id" in packed:
+        groups_all = np.asarray(
+            [str(x).strip() for x in np.asarray(packed["prompt_id"]).tolist()])
+    elif "ids" in packed:
+        groups_all = np.asarray([str(x) for x in np.asarray(packed["ids"]).tolist()])
+    else:
+        groups_all = np.asarray([str(i) for i in range(len(labels))])
+    lookup = {c: i for i, c in enumerate(authors)}
+    y_all = np.array([lookup.get(m, -1) for m in labels], dtype=np.int64)
+    keep = ok_all & (y_all >= 0)
+    X, y, groups = X_all[keep], y_all[keep], groups_all[keep]
+    if len(y) < 4 or len(np.unique(y)) < 2:
+        raise ValueError(
+            f"Tagdiff fitting needs >=2 labelled classes over several valid "
+            f"rows; got {len(y)} usable rows, "
+            f"counts={np.bincount(y, minlength=n_classes).tolist() if len(y) else []}.")
+
+    def _balanced_accuracy(y_true, y_pred):
+        recalls = [float((y_pred[y_true == c] == c).mean())
+                   for c in np.unique(y_true)]
+        return float(np.mean(recalls)) if recalls else float("nan")
+
+    def _new_lr(C):
+        # sklearn >=1.7: lbfgs defaults to multinomial loss for K>2; the
+        # removed `multi_class` argument must not be passed.
+        return LogisticRegression(C=C, class_weight="balanced", solver="lbfgs",
+                                  max_iter=1000)
+
+    idx = np.arange(len(y))
+    n_groups = len(np.unique(groups))
+    if n_groups >= 2:
+        splits = list(GroupKFold(min(5, n_groups)).split(idx, y, groups))
+    else:
+        perm = np.random.default_rng(0).permutation(idx)
+        splits = [(np.setdiff1d(idx, va), np.sort(va))
+                  for va in np.array_split(perm, min(5, len(y)))]
+    best_C, best_nll, best_oof = None, None, None
+    neg_log_k = -math.log(n_classes) if n_classes > 1 else 0.0
+    for C in c_grid:
+        oof_logp = np.full((len(y), n_classes), neg_log_k, dtype=np.float64)
+        for tr, va in splits:
+            if not len(va) or len(np.unique(y[tr])) < 2:
+                continue  # uniform logprobs already filled in
+            scaler = StandardScaler().fit(X[tr])
+            clf = _new_lr(C).fit(scaler.transform(X[tr]), y[tr])
+            raw = clf.predict_proba(scaler.transform(X[va]))
+            probs = np.zeros((len(va), n_classes), dtype=np.float64)
+            for col, cls in enumerate(clf.classes_):
+                if 0 <= int(cls) < n_classes:
+                    probs[:, int(cls)] = raw[:, col]
+            probs = np.clip(probs, 1e-15, None)
+            probs /= probs.sum(axis=1, keepdims=True)
+            oof_logp[va] = np.log(probs)
+        nll = float(-oof_logp[idx, y].mean())
+        if best_nll is None or nll < best_nll:
+            best_C, best_nll, best_oof = C, nll, oof_logp
+    ext_oof_ba = _balanced_accuracy(y, best_oof.argmax(axis=1))
+    scaler = StandardScaler().fit(X)
+    clf = _new_lr(best_C).fit(scaler.transform(X), y)
+    coef, intercept = _tagdiff_full_coef(clf.coef_, clf.intercept_, n_classes,
+                                         classes=clf.classes_)
+    payload = {
+        "authors": list(authors),
+        "mean": scaler.mean_.astype(np.float64).tolist(),
+        "scale": scaler.scale_.astype(np.float64).tolist(),
+        "coef": coef.tolist(),
+        "intercept": intercept.tolist(),
+        "best_C": float(best_C),
+        "ext_oof_ba": float(ext_oof_ba),
+        "ext_oof_nll": float(best_nll),
+        "n_features": int(X.shape[1]),
+        "n_rows_used": int(len(y)),
+        "zero_official_train_exposure": True,
+    }
+    out_path = Path(out_json)
+    zero_shot_metrics, zero_shot_ba, eval_path = None, None, None
+    if eval_npz is not None:
+        logprobs, probs, ok_eval = predict_clm_tagdiff_head(eval_npz, payload)
+        eval_packed = _coerce_clm_data(eval_npz)
+        ids_eval = ([str(i) for i in np.asarray(eval_packed["ids"]).tolist()]
+                    if "ids" in eval_packed
+                    else [str(i) for i in range(len(ok_eval))])
+        arrays = {}
+        if "model" in eval_packed:
+            eval_labels = [str(m).strip()
+                           for m in np.asarray(eval_packed["model"]).tolist()]
+            y_eval = np.array([lookup.get(m, -1) for m in eval_labels],
+                              dtype=np.int64)
+            labelled_ok = ok_eval & (y_eval >= 0)
+            if labelled_ok.any() and len(np.unique(y_eval[labelled_ok])) >= 1:
+                zero_shot_ba = _balanced_accuracy(
+                    y_eval[labelled_ok], probs[labelled_ok].argmax(axis=1))
+                zero_shot_nll = float(
+                    -logprobs[labelled_ok, y_eval[labelled_ok]].mean())
+                zero_shot_metrics = {
+                    "balanced_accuracy": float(zero_shot_ba),
+                    "nll": zero_shot_nll,
+                    "n_eval": int(len(ok_eval)),
+                    "n_labelled_ok": int(labelled_ok.sum()),
+                }
+                arrays["zero_shot_nll"] = np.asarray(zero_shot_nll)
+            ba_value = float(zero_shot_ba) if zero_shot_ba is not None else float("nan")
+            arrays["y"] = y_eval
+            arrays["ba"] = np.asarray(ba_value)
+            arrays["balanced_accuracy"] = np.asarray(ba_value)
+            arrays["zero_shot_ba"] = np.asarray(ba_value)
+        eval_path = out_path.parent / "tagdiff_zero_shot_eval.npz"
+        eval_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(eval_path, ids=np.asarray(ids_eval), authors=np.asarray(authors),
+                 ok=ok_eval, probs=probs, logprobs=logprobs, **arrays)
+        payload["zero_shot_metrics"] = zero_shot_metrics
+        payload["zero_shot_ba"] = (
+            float(zero_shot_ba) if zero_shot_ba is not None else None)
+        payload["zero_shot_eval_path"] = str(eval_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2) + "\n")
+    summary = dict(payload)
+    summary["out_json"] = str(out_path)
+    return summary
+
+
+def predict_clm_tagdiff_head(data, head_json_or_dict):
+    """Pure-NumPy tagdiff head inference; no sklearn or pickle at run time.
+
+    Returns ``(logprobs [N, K], probs [N, K], ok [N])`` from packed CLM
+    ``data`` (path / NpzFile / mapping) and a head saved by
+    ``fit_clm_tagdiff_head`` (JSON path or dict). A raw binary sklearn
+    head with ``coef`` of shape ``(1, D)`` is accepted alongside the
+    normalized ``(K, D)`` layout. Numerically stable log-softmax;
+    ``ok=False`` rows get uniform probs and ``-log(K)`` logprobs.
+    """
+    head = _load_tagdiff_head(head_json_or_dict)
+    X, ok, authors_data = extract_clm_tagdiff_features(data)
+    authors_head = ([str(a) for a in head["authors"]]
+                    if "authors" in head else list(authors_data))
+    if authors_head != authors_data:
+        raise ValueError(
+            f"Tagdiff head authors {authors_head} do not match data "
+            f"authors {authors_data}.")
+    n_classes = len(authors_head)
+    try:
+        mean = np.asarray(head["mean"], dtype=np.float64).ravel()
+        scale = np.asarray(head["scale"], dtype=np.float64).ravel()
+        coef_raw, intercept_raw = head["coef"], head["intercept"]
+    except KeyError as exc:
+        raise ValueError(f"Tagdiff head is missing '{exc.args[0]}'.") from exc
+    coef, intercept = _tagdiff_full_coef(coef_raw, intercept_raw, n_classes)
+    if mean.shape != scale.shape or coef.shape[1:] != mean.shape \
+            or X.shape[1] != mean.size:
+        raise ValueError(
+            f"Tagdiff head feature size {mean.size} does not match data "
+            f"features {X.shape[1]}.")
+    mean_safe = np.where(np.isfinite(mean), mean, 0.0)
+    scale_safe = np.where(np.isfinite(scale) & (scale != 0.0), scale, 1.0)
+    coef_safe = np.where(np.isfinite(coef), coef, 0.0)
+    intercept_safe = np.where(np.isfinite(intercept), intercept, 0.0)
+    logits = ((X - mean_safe) / scale_safe) @ coef_safe.T + intercept_safe
+    logits = np.nan_to_num(logits, nan=0.0, posinf=1e6, neginf=-1e6)
+    shifted = logits - logits.max(axis=1, keepdims=True)
+    logprobs = shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True))
+    probs = np.exp(logprobs)
+    logprobs = np.nan_to_num(logprobs, nan=0.0, posinf=0.0, neginf=-1e6)
+    probs = np.nan_to_num(probs, nan=0.0, posinf=1.0, neginf=0.0)
+    if (~ok).any():
+        probs[~ok] = 1.0 / n_classes
+        logprobs[~ok] = -math.log(n_classes) if n_classes > 1 else 0.0
+    return (logprobs.astype(np.float64), probs.astype(np.float64), ok)
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
 def _main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
+    source = parser.add_mutually_exclusive_group(required=False)
     source.add_argument("--clm-npz", type=Path, help="Family-CLM scores.npz")
     source.add_argument("--glm-cache", type=Path, help="GLM likelihood cache dir")
+    parser.add_argument("--pretrain-npz", type=Path, default=None,
+                        help="Prompt-disjoint external Family-CLM trajectories "
+                             "for zero-exposure pretraining (warm-starts Stage-2 "
+                             "unless --zero-exposure-only)")
+    parser.add_argument("--zero-exposure-only", action="store_true",
+                        help="Pretrain on --pretrain-npz and zero-shot evaluate "
+                             "on --eval-npz/--clm-npz without reading --train-csv")
+    parser.add_argument("--eval-npz", type=Path, default=None,
+                        help="Official packed scores for zero-shot evaluation "
+                             "(default: --clm-npz)")
+    parser.add_argument("--pretrain-output", type=Path, default=None,
+                        help="Pretraining output dir (default: <output>/pretrained_external, "
+                             "or <output> with --zero-exposure-only)")
+    parser.add_argument("--pretrain-epochs", type=int, default=None,
+                        help="Pretraining epochs (default: --epochs)")
     parser.add_argument("--mode", choices=("pairwise", "multiclass"), default="multiclass")
     parser.add_argument("--author-a")
     parser.add_argument("--author-b")
@@ -910,6 +1608,51 @@ def _main(argv=None):
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
+
+    if args.clm_npz is None and args.glm_cache is None and args.pretrain_npz is None:
+        parser.error("One of --clm-npz, --glm-cache or --pretrain-npz is required.")
+    if args.zero_exposure_only and args.pretrain_npz is None:
+        parser.error("--zero-exposure-only requires --pretrain-npz.")
+    if args.pretrain_npz is not None and args.glm_cache is not None:
+        parser.error("--pretrain-npz cannot be combined with --glm-cache.")
+    if args.pretrain_npz is not None or args.zero_exposure_only:
+        if args.mode != "multiclass":
+            parser.error("--pretrain-npz/--zero-exposure-only supports "
+                         "--mode multiclass (21-ch stacked CLM channels).")
+        pre_epochs = args.pretrain_epochs if args.pretrain_epochs is not None else args.epochs
+        if args.zero_exposure_only:
+            target = args.eval_npz or args.clm_npz
+            if target is None:
+                parser.error("--zero-exposure-only needs --eval-npz or --clm-npz "
+                             "as the official zero-shot eval target.")
+            pre_out = args.pretrain_output or args.output
+            summary = pretrain_clm_trajectory_reader(
+                args.pretrain_npz, pre_out, eval_npz=target,
+                max_epochs=pre_epochs, patience=args.patience, lr=args.lr,
+                batch_size=args.batch_size, max_len=args.max_len,
+                device=args.device, seed=args.seed)
+            print(json.dumps({"pretrained_path": summary["pretrained_path"],
+                              "classes": summary["classes"],
+                              "zero_shot_metrics": summary["zero_shot_metrics"]},
+                             indent=2, default=str))
+            return
+        if args.clm_npz is None:
+            parser.error("--pretrain-npz fine-tuning requires --clm-npz "
+                         "(official Stage-2 scores); add --zero-exposure-only "
+                         "for pretrain-only mode.")
+        result = train_clm_trajectory_reader(
+            args.clm_npz, args.train_csv, args.output,
+            pretrain_npz=args.pretrain_npz,
+            eval_npz=args.eval_npz or args.clm_npz,
+            pretrain_out_dir=args.pretrain_output,
+            epochs=args.epochs, pretrain_epochs=args.pretrain_epochs,
+            patience=args.patience, lr=args.lr,
+            batch_size=args.batch_size, max_len=args.max_len,
+            device=args.device, seed=args.seed)
+        print(json.dumps({"metrics": result["metrics"],
+                          "zero_shot_metrics": result["zero_shot_metrics"],
+                          "init_from": result["init_from"]}, indent=2, default=str))
+        return
 
     import pandas as pd
     frame = pd.read_csv(args.train_csv, dtype={"id": str, "prompt_id": str, "model": str})

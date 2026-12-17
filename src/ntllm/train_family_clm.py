@@ -36,7 +36,14 @@ Training objective (§5.3), with ``ell_c(x)`` the mean token log-likelihood
 ``C_i`` is the true author plus its same-family hard negatives (all of them
 by default for 4-5-way family experts; ``--attr-negatives`` subsamples for
 18-way ATLAS). The swap term uses same-``prompt_id`` passage pairs co-occurring
-in a batch (the batch sampler groups prompts so such pairs occur).
+in a batch (the batch sampler groups prompts so such pairs occur). With one
+or more hard pairs (``--hard-pairs "a:b:w1,c:d:w2"``; legacy ``--hard-pair
+a,b`` is a single pair of weight 1.0) the swap term is replaced by the
+normalized ``w_ab``-weighted average, over active pairs, of the balanced
+binary + same-prompt ranking loss on the length-scaled margin
+``g_ab(x) = (L_x**score_alpha / temperature) * (ell_a - ell_b)`` — no extra
+trainable parameters. ``--eval-external-parquet`` additionally scores
+prompt-disjoint external passages after a single-fold/final run.
 
 Usage::
 
@@ -121,6 +128,111 @@ def resolve_device(name="auto"):
 # Configuration
 # --------------------------------------------------------------------------
 
+def normalize_hard_pairs(hard_pairs=None, hard_pair=None, candidates=None):
+    """Normalize hard-pair specs to a tuple of ``(author_a, author_b, weight)``.
+
+    Accepts the multi-pair ``hard_pairs`` (entries ``(a, b)`` or
+    ``(a, b, w)``, weights defaulting to 1.0) and/or the legacy single
+    ``hard_pair=(a, b)`` (weight 1.0). Explicit ``hard_pairs`` win on
+    duplicates (same unordered author pair); orientation of the first
+    occurrence is kept. Raises ``ValueError`` for non-distinct authors,
+    authors absent from ``candidates`` (when given), or non-positive /
+    non-finite weights.
+    """
+    specs, seen = [], set()
+
+    def add(author_a, author_b, weight):
+        a, b = str(author_a).strip(), str(author_b).strip()
+        if not a or not b or a == b:
+            raise ValueError(
+                f"hard_pairs entries need two distinct authors, got ({a!r}, {b!r}).")
+        try:
+            w = float(weight)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"hard pair ({a}, {b}) weight {weight!r} is not a number.") from exc
+        if not math.isfinite(w) or w <= 0:
+            raise ValueError(f"hard pair ({a}, {b}) weight must be > 0, got {w}.")
+        if candidates is not None:
+            unknown = [x for x in (a, b) if x not in candidates]
+            if unknown:
+                raise ValueError(
+                    f"hard pair authors not in candidates: {unknown}; "
+                    f"candidates={list(candidates)}")
+        key = frozenset((a, b))
+        if key not in seen:
+            seen.add(key)
+            specs.append((a, b, w))
+
+    def consume(item, where):
+        if isinstance(item, str):
+            raise ValueError(
+                f"{where} entries must be (author_a, author_b[, weight]) pairs, "
+                f"got the string {item!r}; use parse_hard_pairs for CLI specs.")
+        try:
+            parts = tuple(item)
+        except TypeError as exc:
+            raise ValueError(f"{where} entry {item!r} is not a pair.") from exc
+        if len(parts) == 2:
+            add(parts[0], parts[1], 1.0)
+        elif len(parts) == 3:
+            add(parts[0], parts[1], parts[2])
+        else:
+            raise ValueError(
+                f"{where} entry {item!r} must hold 2 authors and an optional weight.")
+
+    def consume_maybe_single(spec, where):
+        if spec is None:
+            return
+        if isinstance(spec, str):
+            raise ValueError(
+                f"{where} must be a pair or list of pairs, got the string {spec!r}; "
+                f"a 2-tuple of author names is required, e.g. "
+                f"('gemini-3.7-flash', 'gemini-3.8-flash').")
+        seq = tuple(spec)
+        if seq and all(not isinstance(x, (list, tuple)) for x in seq):
+            consume(seq, where)  # one bare pair / triple
+        else:
+            for item in seq:
+                consume(item, where)
+
+    consume_maybe_single(hard_pairs, "hard_pairs")
+    consume_maybe_single(hard_pair, "hard_pair")
+    return tuple(specs)
+
+
+def parse_hard_pairs(spec, candidates=None):
+    """Parse a ``--hard-pairs`` CLI spec ``"a:b:w1,c:d:w2,..."``.
+
+    Weights default to 1.0 when omitted (``"a:b,c:d"``). Validates distinct
+    authors, presence in ``candidates`` (when given) and ``weight > 0``.
+    """
+    if spec is None or not str(spec).strip():
+        return ()
+    entries = []
+    for chunk in str(spec).split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        fields = [f.strip() for f in chunk.split(":")]
+        if len(fields) == 2:
+            entries.append((fields[0], fields[1], 1.0))
+        elif len(fields) == 3:
+            try:
+                weight = float(fields[2])
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid --hard-pairs entry {chunk!r}: weight "
+                    f"{fields[2]!r} is not a number; expected "
+                    f"author_a:author_b[:weight].") from exc
+            entries.append((fields[0], fields[1], weight))
+        else:
+            raise ValueError(
+                f"Invalid --hard-pairs entry {chunk!r}: expected "
+                f"author_a:author_b[:weight], e.g. "
+                f"'gemini-3.7-flash:gemini-3.8-flash:2.0'.")
+    return normalize_hard_pairs(tuple(entries), candidates=candidates)
+
+
 @dataclass
 class FamilyCLMConfig:
     backbone_name: str = "Qwen/Qwen3-8B-Base"
@@ -140,7 +252,8 @@ class FamilyCLMConfig:
     lm_weight: float = 1.0
     attr_weight: float = 0.15
     swap_weight: float = 0.10
-    hard_pair: tuple[str, str] | None = None
+    hard_pair: tuple[str, str] | None = None  # legacy single pair (= first hard_pairs entry)
+    hard_pairs: tuple = ()  # tuple of (author_a, author_b, weight); empty = none
     hard_pair_bin_weight: float = 0.05
     hard_pair_rank_weight: float = 0.05
     score_alpha: float = 0.5
@@ -165,36 +278,36 @@ class FamilyCLMConfig:
         if self.candidate_families is not None:
             self.candidate_families = tuple(self.candidate_families)
         self.target_modules = tuple(self.target_modules)
-        if self.hard_pair is not None:
-            if isinstance(self.hard_pair, str):
-                raise ValueError(
-                    "hard_pair must be a 2-tuple of author names, e.g. "
-                    "('gemini-3.7-flash', 'gemini-3.8-flash').")
-            self.hard_pair = tuple(self.hard_pair)
-            if len(self.hard_pair) != 2 or self.hard_pair[0] == self.hard_pair[1]:
-                raise ValueError("hard_pair must hold two distinct authors.")
-            unknown = [a for a in self.hard_pair if a not in self.candidates]
-            if unknown:
-                raise ValueError(
-                    f"hard_pair authors not in candidates: {unknown}; "
-                    f"candidates={list(self.candidates)}")
-        if self.hard_pair_bin_weight < 0 or self.hard_pair_rank_weight < 0:
-            raise ValueError("hard_pair weights must be >= 0.")
         if not self.candidates or len(set(self.candidates)) != len(self.candidates):
             raise ValueError("candidates must be a nonempty list of unique authors.")
         if self.candidate_families is not None \
                 and len(self.candidate_families) != len(self.candidates):
             raise ValueError("candidate_families must align with candidates.")
+        # Single source of truth: hard_pairs (author_a, author_b, weight).
+        # Legacy configs carrying only hard_pair load as one pair of weight
+        # 1.0; hard_pair stays as the first pair for backward compatibility.
+        self.hard_pairs = normalize_hard_pairs(
+            self.hard_pairs, self.hard_pair, candidates=self.candidates)
+        self.hard_pair = self.hard_pairs[0][:2] if self.hard_pairs else None
+        if self.hard_pair_bin_weight < 0 or self.hard_pair_rank_weight < 0:
+            raise ValueError("hard_pair weights must be >= 0.")
         if self.score_alpha not in (0.0, 0.5, 1.0):
             raise ValueError("score_alpha must be in {0, 0.5, 1}.")
         if self.temperature <= 0:
             raise ValueError("temperature must be positive.")
+
+    def resolved_hard_pairs(self):
+        """All configured hard pairs as ``((author_a, author_b, weight), ...)``."""
+        return normalize_hard_pairs(
+            self.hard_pairs, self.hard_pair, candidates=self.candidates)
 
     def to_dict(self):
         data = asdict(self)
         for key in ("candidates", "candidate_families", "target_modules", "hard_pair"):
             if data[key] is not None:
                 data[key] = list(data[key])
+        if data.get("hard_pairs") is not None:
+            data["hard_pairs"] = [list(pair) for pair in data["hard_pairs"]]
         return data
 
     @classmethod
@@ -203,6 +316,12 @@ class FamilyCLMConfig:
         for key in ("candidates", "candidate_families", "target_modules", "hard_pair"):
             if data.get(key) is not None:
                 data[key] = tuple(data[key])
+        if data.get("hard_pairs") is not None:
+            # Entries are [author_a, author_b] or [author_a, author_b, weight].
+            data["hard_pairs"] = tuple(
+                (str(pair[0]), str(pair[1]),
+                 float(pair[2]) if len(pair) > 2 else 1.0)
+                for pair in data["hard_pairs"])
         return cls(**data)
 
 
@@ -690,18 +809,72 @@ def collate_rows(token_lists, idx, pad_id, device):
             torch.from_numpy(lengths).to(device))
 
 
-def make_batches(indices, prompt_keys, author_idx, batch_size, rng, hard_pair=None):
+def _normalize_index_hard_pairs(hard_pair=None, hard_pairs=None):
+    """Normalize hard-pair specs in author-index units to ``((a, b, w), ...)``.
+
+    Accepts the legacy single ``hard_pair=(a, b)`` and/or multi-pair
+    ``hard_pairs`` entries ``(a, b)`` / ``(a, b, w)`` (explicit weights win
+    on duplicate unordered pairs). Raises ``ValueError`` on non-distinct
+    authors or non-positive weights.
+    """
+    specs, seen = [], set()
+
+    def add(a, b, weight):
+        if a == b:
+            raise ValueError(f"hard pair authors must be distinct, got ({a!r}, {b!r}).")
+        try:
+            w = float(weight)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"hard pair ({a!r}, {b!r}) weight {weight!r} is not a number.") from exc
+        if not math.isfinite(w) or w <= 0:
+            raise ValueError(f"hard pair ({a!r}, {b!r}) weight must be > 0, got {w}.")
+        key = frozenset((a, b))
+        if key not in seen:
+            seen.add(key)
+            specs.append((a, b, w))
+
+    def consume(item, where):
+        if isinstance(item, str):
+            raise ValueError(f"{where} entry {item!r} is a string, not an author pair.")
+        parts = tuple(item)
+        if len(parts) == 2:
+            add(parts[0], parts[1], 1.0)
+        elif len(parts) == 3:
+            add(parts[0], parts[1], parts[2])
+        else:
+            raise ValueError(f"{where} entry {item!r} must be (a, b) or (a, b, weight).")
+
+    def consume_maybe_single(spec, where):
+        if spec is None:
+            return
+        seq = tuple(spec)
+        if seq and all(not isinstance(x, (list, tuple)) for x in seq):
+            consume(seq, where)
+        else:
+            for item in seq:
+                consume(item, where)
+
+    consume_maybe_single(hard_pairs, "hard_pairs")
+    consume_maybe_single(hard_pair, "hard_pair")
+    return tuple(specs)
+
+
+def make_batches(indices, prompt_keys, author_idx, batch_size, rng,
+                 hard_pair=None, hard_pairs=None):
     """Prompt-grouped batches: prompts shuffled, <=2 passages (preferring two
     distinct authors) per prompt visit until ``batch_size``; every row of
     ``indices`` appears exactly once per epoch so same-prompt swap pairs
     co-occur in batches without dropping rows.
 
-    ``hard_pair`` holds the two author labels/indices (in ``author_idx``
-    units) of a discriminative pair: real same-``prompt_id`` pairs with one
-    row of each author are seeded into the same micro-batch first (never
-    fabricated; surplus/unpaired rows stay in the normal prompt-grouped
-    batches below).
+    ``hard_pair`` (legacy single pair) and/or ``hard_pairs`` (all configured
+    pairs, author indices with weights) seed real same-``prompt_id`` pairs
+    (one row of each author) into the same micro-batch first, greedily by
+    descending pair weight ``w_ab`` (rng-shuffled tie-break; a row is seeded
+    at most once). Pairs are never fabricated; surplus/unpaired rows stay in
+    the normal prompt-grouped batches below. ``batches`` are globally
+    shuffled at the end regardless.
     """
+    specs = _normalize_index_hard_pairs(hard_pair, hard_pairs)
     by_prompt = {}
     for i in indices:
         by_prompt.setdefault(str(prompt_keys[i]), []).append(i)
@@ -711,21 +884,26 @@ def make_batches(indices, prompt_keys, author_idx, batch_size, rng, hard_pair=No
         rows = by_prompt[key]
         rng.shuffle(rows)
     batches, current = [], []
-    if hard_pair is not None and batch_size >= 2:
-        ha, hb = hard_pair
+    if specs and batch_size >= 2:
+        pairings = []
         for key in order:
-            queue = by_prompt[key]
-            while True:
-                pa = next((j for j, r in enumerate(queue)
-                           if author_idx[r] == ha), None)
-                pb = next((j for j, r in enumerate(queue)
-                           if author_idx[r] == hb), None)
-                if pa is None or pb is None:
-                    break
-                hi, lo = max(pa, pb), min(pa, pb)
-                second, first = queue.pop(hi), queue.pop(lo)
-                row_a = first if author_idx[first] == ha else second
-                row_b = second if row_a is first else first
+            rows = by_prompt[key]
+            for ha, hb, w_ab in specs:
+                a_rows = [r for r in rows if author_idx[r] == ha]
+                b_rows = [r for r in rows if author_idx[r] == hb]
+                pairings.extend((w_ab, ra, rb) for ra in a_rows for rb in b_rows)
+        if pairings:
+            try:
+                perm = rng.permutation(len(pairings))
+                pairings = [pairings[int(j)] for j in perm]
+            except Exception:
+                rng.shuffle(pairings)
+            pairings.sort(key=lambda item: -item[0])  # stable: heavier pairs first
+            consumed = set()
+            for _w_ab, row_a, row_b in pairings:
+                if row_a in consumed or row_b in consumed:
+                    continue
+                consumed.update((row_a, row_b))
                 if len(current) == batch_size - 1:  # keep the pair unsplit
                     batches.append(current)
                     current = []
@@ -733,6 +911,8 @@ def make_batches(indices, prompt_keys, author_idx, batch_size, rng, hard_pair=No
                 if len(current) >= batch_size:
                     batches.append(current)
                     current = []
+            for key in order:
+                by_prompt[key] = [r for r in by_prompt[key] if r not in consumed]
     remaining = set(order)
     while remaining:
         for key in list(order):
@@ -765,27 +945,44 @@ def make_batches(indices, prompt_keys, author_idx, batch_size, rng, hard_pair=No
 # Training step: LM + attribution (+ swap) with in-place backward
 # --------------------------------------------------------------------------
 
-def _candidates_for_rows(true_idx, num_authors, num_negatives, rng, hard_pair=None):
-    """Candidate rows with the true author first. When ``hard_pair=(a, b)``
-    (author indices) is set, every ``a``/``b`` row also scores the other
-    hard author, even under negative subsampling (rows stay rectangular)."""
+def _candidates_for_rows(true_idx, num_authors, num_negatives, rng,
+                         hard_pair=None, hard_pairs=None):
+    """Candidate rows with the true author first. For every configured hard
+    pair ``(a, b)`` (legacy ``hard_pair`` or multi-pair ``hard_pairs``, author
+    indices), each ``a``/``b`` row also scores its paired partner(s) — all of
+    them when an author sits in several pairs — even under negative
+    subsampling. Rows stay rectangular: the per-row negative count is
+    ``max(num_negatives, max forced partners in the batch)`` capped at
+    ``num_authors - 1`` (all others when ``num_negatives is None``)."""
+    specs = _normalize_index_hard_pairs(hard_pair, hard_pairs)
+    for a, b, _w in specs:
+        for idx in (a, b):
+            if not (0 <= int(idx) < int(num_authors)):
+                raise ValueError(
+                    f"hard pair author index {idx!r} outside [0, {num_authors}).")
+    partners = {}
+    for a, b, _w in specs:
+        for src, dst in ((int(a), int(b)), (int(b), int(a))):
+            bucket = partners.setdefault(src, [])
+            if dst not in bucket:
+                bucket.append(dst)
     true_idx = [int(y) for y in true_idx]
-    force_k = 1 if hard_pair is not None and any(y in hard_pair for y in true_idx) else 0
+    max_forced = max((len(partners.get(y, ())) for y in true_idx), default=0)
+    if num_negatives is None:
+        k_all = max(0, int(num_authors) - 1)
+    else:
+        k_all = min(max(0, int(num_authors) - 1),
+                    max(max(0, int(num_negatives)), max_forced))
     rows = []
     for y in true_idx:
-        others = [c for c in range(num_authors) if c != y]
+        forced = [c for c in partners.get(y, ()) if c != y]
         if num_negatives is None:
-            negatives = others
+            negatives = [c for c in range(num_authors) if c != y]
         else:
-            k = max(min(int(num_negatives), len(others)), min(force_k, len(others)))
-            if hard_pair is not None and y in hard_pair and k >= 1:
-                other = int(hard_pair[1] if y == hard_pair[0] else hard_pair[0])
-                pool = [c for c in others if c != other]
-                picked = rng.choice(len(pool), size=k - 1, replace=False) if k > 1 else []
-                negatives = [other] + [pool[int(j)] for j in picked]
-            else:
-                picked = rng.choice(len(others), size=k, replace=False) if k else []
-                negatives = [others[int(j)] for j in picked]
+            pool = [c for c in range(num_authors) if c != y and c not in forced]
+            need = max(0, k_all - len(forced))
+            picked = rng.choice(len(pool), size=need, replace=False) if need else []
+            negatives = forced + [pool[int(j)] for j in picked]
         rows.append([int(y)] + [int(c) for c in negatives])
     return np.array(rows, dtype=np.int64)
 
@@ -796,35 +993,48 @@ def training_step(model, token_lists, batch_idx, labels_idx, prompt_keys,
 
     ``labels_idx``/``prompt_keys`` are full-dataset arrays aligned with
     ``token_lists``. Returns detached metric floats. Swap pairs are
-    same-prompt, different-author passage pairs inside the batch. When
-    ``config.hard_pair`` is set the swap term is replaced by the paired
-    binary/ranking loss (both hard authors scored for every hard row).
+    same-prompt, different-author passage pairs inside the batch. When any
+    hard pairs are configured (``config.resolved_hard_pairs()``, incl. the
+    legacy single ``config.hard_pair``) the swap term is replaced by the
+    ``w_ab``-weighted average over active pairs of the balanced binary +
+    same-prompt ranking loss on ``g_ab`` (both hard authors scored for every
+    hard row; no extra trainable parameters).
     """
     batch_idx = list(batch_idx)
     input_ids, mask, lengths = collate_rows(token_lists, batch_idx, pad_id, device)
     true_idx = np.asarray(labels_idx)[batch_idx]
-    hard_idx = None
-    if config.hard_pair is not None:
-        names = list(getattr(model, "candidates", None) or config.candidates)
-        hard_idx = (names.index(config.hard_pair[0]), names.index(config.hard_pair[1]))
+    names = list(getattr(model, "candidates", None) or config.candidates)
+    getter = getattr(config, "resolved_hard_pairs", None)
+    if callable(getter):
+        named_pairs = getter()
+    else:
+        named_pairs = normalize_hard_pairs(
+            getattr(config, "hard_pairs", None), getattr(config, "hard_pair", None),
+            candidates=names)
+    hp_specs = [(names.index(a), names.index(b), float(w))
+                for a, b, w in named_pairs]
     cand = _candidates_for_rows(true_idx, len(model.candidates),
-                                config.attr_num_negatives, rng, hard_pair=hard_idx)
+                                config.attr_num_negatives, rng, hard_pairs=hp_specs)
     n_rows, n_cand = cand.shape
     chunk_rows = config.train_rows_per_chunk or n_rows
     lm_total = attr_total = 0.0
-    hp_pairs, hp_na, hp_nb = [], 0, 0
-    hp_bin_sum_a = hp_bin_sum_b = hp_rank_sum = 0.0
-    hp_rank_count = 0
-    if hard_idx is not None:
-        hp_na = int(np.sum(true_idx == hard_idx[0]))
-        hp_nb = int(np.sum(true_idx == hard_idx[1]))
-        by_prompt_hp = {}
-        for pos, row in enumerate(batch_idx):
-            by_prompt_hp.setdefault(str(prompt_keys[row]), []).append(pos)
+    by_prompt_hp = {}
+    for pos, row in enumerate(batch_idx):
+        by_prompt_hp.setdefault(str(prompt_keys[row]), []).append(pos)
+    hp_states = []
+    for idx_a, idx_b, weight in hp_specs:
+        pairs = []
         for positions in by_prompt_hp.values():
-            a_pos = [p for p in positions if int(true_idx[p]) == hard_idx[0]]
-            b_pos = [p for p in positions if int(true_idx[p]) == hard_idx[1]]
-            hp_pairs.extend((i, j) for i in a_pos for j in b_pos)
+            a_pos = [p for p in positions if int(true_idx[p]) == idx_a]
+            b_pos = [p for p in positions if int(true_idx[p]) == idx_b]
+            pairs.extend((i, j) for i in a_pos for j in b_pos)
+        hp_states.append({
+            "a": idx_a, "b": idx_b, "w": float(weight), "pairs": pairs,
+            "na": int(np.sum(true_idx == idx_a)),
+            "nb": int(np.sum(true_idx == idx_b)),
+            "bin_sum_a": 0.0, "bin_sum_b": 0.0,
+            "rank_sum": 0.0, "rank_count": 0})
+    hp_weight_total = sum(st["w"] for st in hp_states if st["na"] or st["nb"])
     for start in range(0, n_rows, chunk_rows):
         rows_local = list(range(start, min(n_rows, start + chunk_rows)))
         sub_cand = torch.from_numpy(cand[rows_local]).to(device)
@@ -841,49 +1051,58 @@ def training_step(model, token_lists, batch_idx, labels_idx, prompt_keys,
         attr_rows = F.cross_entropy(logits.float(), target, reduction="none")
         partial = (config.lm_weight * lm_rows.sum()
                    + config.attr_weight * attr_rows.sum()) * (backward_scale / n_rows)
-        if hard_idx is not None:
-            hard_pos = [p for p in rows_local if int(true_idx[p]) in hard_idx]
-            if hard_pos:
+        if hp_states:
+            weighted_terms = []
+            for st in hp_states:
+                if not (st["na"] or st["nb"]):
+                    continue  # inactive pair in this batch: no weight, no loss
+                hard_pos = [p for p in rows_local
+                            if int(true_idx[p]) in (st["a"], st["b"])]
+                if not hard_pos:
+                    continue
                 ell_a = torch.stack([
-                    ell_cand[p - start, int(np.flatnonzero(cand[p] == hard_idx[0])[0])]
+                    ell_cand[p - start, int(np.flatnonzero(cand[p] == st["a"])[0])]
                     for p in hard_pos])
                 ell_b = torch.stack([
-                    ell_cand[p - start, int(np.flatnonzero(cand[p] == hard_idx[1])[0])]
+                    ell_cand[p - start, int(np.flatnonzero(cand[p] == st["b"])[0])]
                     for p in hard_pos])
                 g = length_scaled_margin(ell_a, ell_b, lengths[hard_pos],
                                          config.score_alpha, config.temperature)
                 is_a = torch.as_tensor(
-                    [int(true_idx[p]) == hard_idx[0] for p in hard_pos],
+                    [int(true_idx[p]) == st["a"] for p in hard_pos],
                     dtype=torch.bool, device=device)
                 bin_a = F.softplus(-g[is_a])
                 bin_b = F.softplus(g[~is_a])
-                hp_bin_sum_a += float(bin_a.detach().sum())
-                hp_bin_sum_b += float(bin_b.detach().sum())
+                st["bin_sum_a"] += float(bin_a.detach().sum())
+                st["bin_sum_b"] += float(bin_b.detach().sum())
                 bin_contrib = g.new_zeros(())
-                if hp_na and hp_nb:
-                    bin_contrib = 0.5 * (bin_a.sum() / hp_na + bin_b.sum() / hp_nb)
-                elif hp_na:
-                    bin_contrib = bin_a.sum() / hp_na
-                elif hp_nb:
-                    bin_contrib = bin_b.sum() / hp_nb
+                if st["na"] and st["nb"]:
+                    bin_contrib = 0.5 * (bin_a.sum() / st["na"] + bin_b.sum() / st["nb"])
+                elif st["na"]:
+                    bin_contrib = bin_a.sum() / st["na"]
+                elif st["nb"]:
+                    bin_contrib = bin_b.sum() / st["nb"]
                 pos_to_g = {p: k for k, p in enumerate(hard_pos)}
-                chunk_pairs = [(pos_to_g[i], pos_to_g[j]) for i, j in hp_pairs
-                                if i in pos_to_g and j in pos_to_g]
+                chunk_pairs = [(pos_to_g[i], pos_to_g[j]) for i, j in st["pairs"]
+                               if i in pos_to_g and j in pos_to_g]
                 rank_contrib = g.new_zeros(())
                 if chunk_pairs:
                     rank_terms = F.softplus(-(
                         g[[c[0] for c in chunk_pairs]] - g[[c[1] for c in chunk_pairs]]))
-                    hp_rank_sum += float(rank_terms.detach().sum())
-                    hp_rank_count += len(chunk_pairs)
-                    rank_contrib = rank_terms.sum() / len(hp_pairs)
-                partial = partial + backward_scale * (
+                    st["rank_sum"] += float(rank_terms.detach().sum())
+                    st["rank_count"] += len(chunk_pairs)
+                    rank_contrib = rank_terms.sum() / len(st["pairs"])
+                weighted_terms.append(st["w"] * (
                     config.hard_pair_bin_weight * bin_contrib
-                    + config.hard_pair_rank_weight * rank_contrib)
+                    + config.hard_pair_rank_weight * rank_contrib))
+            if weighted_terms and hp_weight_total > 0:
+                partial = partial + backward_scale * (
+                    torch.stack(weighted_terms).sum() / hp_weight_total)
         partial.backward()
         lm_total += float(lm_rows.detach().sum())
         attr_total += float(attr_rows.detach().sum())
     swap_value, n_pairs = None, 0
-    if hard_idx is None and config.swap_weight > 0:
+    if not hp_states and config.swap_weight > 0:
         by_prompt = {}
         for pos, row in enumerate(batch_idx):
             by_prompt.setdefault(str(prompt_keys[row]), []).append(pos)
@@ -918,18 +1137,32 @@ def training_step(model, token_lists, batch_idx, labels_idx, prompt_keys,
     result = {"lm_loss": lm_total / max(n_rows, 1), "attr_loss": attr_total / max(n_rows, 1),
               "swap_loss": swap_value, "n_swap_pairs": n_pairs,
               "batch_size": n_rows, "backward_scale": backward_scale}
-    if hard_idx is not None:
-        if hp_na and hp_nb:
-            hp_bin = 0.5 * (hp_bin_sum_a / hp_na + hp_bin_sum_b / hp_nb)
-        elif hp_na:
-            hp_bin = hp_bin_sum_a / hp_na
-        elif hp_nb:
-            hp_bin = hp_bin_sum_b / hp_nb
-        else:
-            hp_bin = 0.0
-        result.update({"hp_bin": float(hp_bin),
-                       "hp_rank": float(hp_rank_sum / hp_rank_count) if hp_rank_count else 0.0,
-                       "n_hp_pairs": len(hp_pairs)})
+    if hp_states:
+        hp_details = []
+        for st in hp_states:
+            if st["na"] and st["nb"]:
+                pair_bin = 0.5 * (st["bin_sum_a"] / st["na"] + st["bin_sum_b"] / st["nb"])
+            elif st["na"]:
+                pair_bin = st["bin_sum_a"] / st["na"]
+            elif st["nb"]:
+                pair_bin = st["bin_sum_b"] / st["nb"]
+            else:
+                pair_bin = 0.0
+            pair_rank = st["rank_sum"] / st["rank_count"] if st["rank_count"] else 0.0
+            hp_details.append({
+                "pair": [names[st["a"]], names[st["b"]]],
+                "weight": float(st["w"]), "bin": float(pair_bin),
+                "rank": float(pair_rank), "n_a": int(st["na"]),
+                "n_b": int(st["nb"]), "n_pairs": int(len(st["pairs"]))})
+        active_hp = [d for d in hp_details if d["n_a"] or d["n_b"]]
+        active_w = sum(d["weight"] for d in active_hp)
+        hp_bin = (sum(d["weight"] * d["bin"] for d in active_hp) / active_w
+                  if active_w > 0 else 0.0)
+        hp_rank = (sum(d["weight"] * d["rank"] for d in active_hp) / active_w
+                   if active_w > 0 else 0.0)
+        result.update({"hp_bin": float(hp_bin), "hp_rank": float(hp_rank),
+                       "n_hp_pairs": int(sum(d["n_pairs"] for d in hp_details)),
+                       "hp_details": hp_details})
     return result
 
 
@@ -951,13 +1184,12 @@ def train_fold(model, token_lists, labels_idx, prompt_keys, train_idx,
     """Train ``model`` on ``train_idx`` rows; returns per-step history dicts."""
     rng = np.random.default_rng(config.seed)
     epochs = max(1, int(config.epochs))
-    hp_idx = None
-    if config.hard_pair is not None:
-        hp_idx = (list(config.candidates).index(config.hard_pair[0]),
-                  list(config.candidates).index(config.hard_pair[1]))
+    hp_specs = [(list(config.candidates).index(a),
+                 list(config.candidates).index(b), float(w))
+                for a, b, w in config.resolved_hard_pairs()]
     batches_by_epoch = [
         make_batches(list(train_idx), prompt_keys, labels_idx,
-                     config.batch_size, rng, hard_pair=hp_idx) for _ in range(epochs)]
+                     config.batch_size, rng, hard_pairs=hp_specs) for _ in range(epochs)]
     accum = max(1, int(config.grad_accum))
     groups = []
     for epoch_batches in batches_by_epoch:
@@ -1012,7 +1244,7 @@ def train_fold(model, token_lists, labels_idx, prompt_keys, train_idx,
                   "n_swap_pairs": metrics["n_swap_pairs"],
                   "grad_norm": float(grad_norm),
                   "lr": float(optimizer.param_groups[0]["lr"])}
-        if config.hard_pair is not None:
+        if hp_specs:
             record.update({
                 "hp_bin": metrics["hp_bin"] / max(metrics["hp_rows"], 1),
                 "hp_rank": (metrics["hp_rank"] / metrics["n_hp_pairs"]
@@ -1040,7 +1272,7 @@ def train_fold(model, token_lists, labels_idx, prompt_keys, train_idx,
         if should_log:
             hp_text = (f"hp_bin={record['hp_bin']:.4f} hp_rank={record['hp_rank']:.4f} "
                        f"hp_pairs={record['n_hp_pairs']} "
-                       if config.hard_pair is not None else "")
+                       if hp_specs else "")
             print(f"[train] step {step}/{total_steps} lm={record['lm_loss']:.4f} "
                   f"attr={record['attr_loss']:.4f} swap={record['swap_loss']} "
                   f"pairs={record['n_swap_pairs']} {hp_text}|g|={record['grad_norm']:.3f} "
@@ -1277,6 +1509,7 @@ def load_family_clm(adapter_dir, device="auto", dtype_name="bfloat16",
         n_prefix=config.n_prefix, lora_dropout=config.lora_dropout,
         target_modules=config.target_modules, score_alpha=config.score_alpha,
         temperature=config.temperature, hard_pair=config.hard_pair,
+        hard_pairs=config.hard_pairs,
         hard_pair_bin_weight=config.hard_pair_bin_weight,
         hard_pair_rank_weight=config.hard_pair_rank_weight)
     weights = load_file(str(adapter_dir / "clm_adapter.safetensors"))
@@ -1321,6 +1554,95 @@ def _balanced_accuracy(labels, ll, authors):
     if len(set(truth)) < 2:
         return None
     return float(balanced_accuracy_score(truth, pred))
+
+
+def select_prompt_disjoint_external(frame, train_prompt_ids, max_rows=0, seed=0):
+    """Rows of ``frame`` whose ``prompt_id`` was never seen in training.
+
+    Strictly excludes every prompt in ``train_prompt_ids``. With
+    ``max_rows > 0`` exactly ``min(max_rows, available)`` rows are kept:
+    whole prompt groups are drawn in seeded-shuffled order until the cap is
+    reached (the last group may be truncated), then file order is restored.
+    ``max_rows <= 0`` keeps all disjoint rows. Raises ``ValueError`` when no
+    prompt-disjoint rows remain.
+    """
+    if frame is None or len(frame) == 0:
+        raise ValueError("External frame is empty; no prompt-disjoint rows to score.")
+    if "prompt_id" in frame.columns:
+        prompts = frame["prompt_id"].astype(str).tolist()
+    elif "id" in frame.columns:
+        prompts = frame["id"].astype(str).tolist()
+    else:
+        prompts = [str(i) for i in range(len(frame))]
+    blocked = {str(p) for p in train_prompt_ids}
+    disjoint = [i for i, prompt in enumerate(prompts) if prompt not in blocked]
+    if not disjoint:
+        raise ValueError(
+            f"No prompt-disjoint external rows remain: all {len(prompts)} rows "
+            f"share a prompt_id with the {len(blocked)} training prompts.")
+    if max_rows and int(max_rows) > 0 and len(disjoint) > int(max_rows):
+        groups, group_order = {}, []
+        for i in disjoint:
+            if prompts[i] not in groups:
+                groups[prompts[i]] = []
+                group_order.append(prompts[i])
+            groups[prompts[i]].append(i)
+        rng = np.random.default_rng(seed)
+        picked = []
+        for j in rng.permutation(len(group_order)):
+            for i in groups[group_order[int(j)]]:
+                picked.append(i)
+                if len(picked) >= int(max_rows):
+                    break
+            if len(picked) >= int(max_rows):
+                break
+        disjoint = sorted(picked[:int(max_rows)])
+    return frame.iloc[disjoint].reset_index(drop=True)
+
+
+def score_prompt_disjoint_external(model, external_frame, train_prompt_ids,
+                                   output_npz, authors, pad_id, device,
+                                   max_rows=0, seed=0, backbone_name=None,
+                                   max_len=None):
+    """Score prompt-disjoint external passages; dump packed trajectories.
+
+    Tokenizes ``external_frame`` (already loaded via ``load_frame``), keeps
+    only rows whose ``prompt_id`` is absent from ``train_prompt_ids``, scores
+    every candidate author, and writes the standard ``scores.npz`` layout
+    (``ids, authors, ll, n_tok, traj_*``, plus ``prompt_id``/``model`` when
+    available) consumable by ``trajectory_reader.load_clm_data``. Returns a
+    small summary dict. ``pad_id`` is accepted for symmetry but the tokenizer
+    pad id is used (same backbone as training).
+    """
+    selected = select_prompt_disjoint_external(
+        external_frame, train_prompt_ids, max_rows=max_rows, seed=seed)
+    blocked = {str(p) for p in train_prompt_ids}
+    if "prompt_id" in external_frame.columns:
+        ext_prompts = external_frame["prompt_id"].astype(str).tolist()
+    else:
+        ext_prompts = external_frame["id"].astype(str).tolist()
+    name = backbone_name or getattr(getattr(model, "config", None),
+                                    "backbone_name", None)
+    length = int(max_len or getattr(getattr(model, "config", None), "max_len", 512))
+    _, tokens, token_pad_id = _tokenizer_and_ids(name, selected, length)
+    result = infer_scores(model, tokens, list(range(len(selected))),
+                          token_pad_id, device)
+    labels = (selected["model"].astype(str).tolist()
+              if "model" in selected.columns else None)
+    save_scores(result, selected["id"].astype(str).tolist()
+                if "id" in selected.columns else list(range(len(selected))),
+                list(authors), output_npz,
+                prompt_ids=(selected["prompt_id"].astype(str).tolist()
+                            if "prompt_id" in selected.columns else None),
+                labels=labels)
+    print(f"[clm] external prompt-disjoint scoring: kept {len(selected)} of "
+          f"{len(external_frame)} rows "
+          f"({sum(p in blocked for p in ext_prompts)} overlapping rows excluded, "
+          f"{len(blocked)} training prompts blocked) -> {output_npz}", flush=True)
+    return {"out": str(output_npz), "n_rows": int(len(selected)),
+            "n_external_rows": int(len(external_frame)),
+            "n_overlap_rows_excluded": int(sum(p in blocked for p in ext_prompts)),
+            "n_train_prompts_blocked": int(len(blocked))}
 
 
 def _train_and_score(build_kwargs, frame, tokens, labels_idx, prompt_keys,
@@ -1370,6 +1692,10 @@ def _main(argv=None):
                         help="Two candidate authors discriminated by the paired "
                              "binary/ranking loss, e.g. "
                              "gemini-3.7-flash,gemini-3.8-flash")
+    parser.add_argument("--hard-pairs", default=None,
+                        help="Weighted hard pairs 'a:b:w1,c:d:w2,...' (weights "
+                             "default to 1.0, e.g. 'a:b,c:d'); combinable with "
+                             "--hard-pair (single pair, weight 1.0)")
     parser.add_argument("--hard-pair-bin-weight", type=float, default=0.05)
     parser.add_argument("--hard-pair-rank-weight", type=float, default=0.05)
     parser.add_argument("--r-shared", type=int, default=16)
@@ -1385,6 +1711,16 @@ def _main(argv=None):
     parser.add_argument("--eval-csv", type=Path, default=None,
                         help="Optional .csv/.parquet scored after --fold final "
                              "(all rows, unfiltered by candidates)")
+    parser.add_argument("--eval-external-parquet", type=Path, default=None,
+                        help="Optional external .parquet/.csv scored after a "
+                             "--fold final/K run, keeping only rows whose "
+                             "prompt_id never appears in train_idx")
+    parser.add_argument("--eval-external-out", type=Path, default=None,
+                        help="Packed-trajectory .npz output for --eval-external-parquet")
+    parser.add_argument("--eval-external-max-rows", type=int, default=0,
+                        help="Cap on prompt-disjoint external rows scored "
+                             "(0 = all disjoint rows; feature off without "
+                             "--eval-external-parquet)")
     parser.add_argument("--init-from", type=Path, default=None,
                         help="Adapter dir (adapter.safetensors) to init each fold from")
     parser.add_argument("--max-rows", type=int, default=0,
@@ -1396,6 +1732,18 @@ def _main(argv=None):
     args = parser.parse_args(argv)
     device = resolve_device(args.device)
     args.output.mkdir(parents=True, exist_ok=True)
+    external_enabled = args.eval_external_parquet is not None
+    if external_enabled and not args.eval_external_out:
+        parser.error("--eval-external-out is required with --eval-external-parquet.")
+    if args.eval_external_out and not external_enabled:
+        parser.error("--eval-external-out requires --eval-external-parquet.")
+    if int(args.eval_external_max_rows) < 0:
+        parser.error("--eval-external-max-rows must be >= 0 (0 = all disjoint rows).")
+    if external_enabled and args.infer:
+        parser.error("--eval-external-* is a training-run option, not --infer.")
+    if external_enabled and args.oof:
+        parser.error("--eval-external-* requires a single --fold K/final run "
+                     "(one train_idx), not --oof.")
 
     if args.infer:
         if not args.adapter or not args.input:
@@ -1431,7 +1779,8 @@ def _main(argv=None):
         parser.error("Training requires --family or --authors.")
     families = tuple(family_of_author(c) for c in candidates)
     use_family = bool(args.family_adapter and len(set(families)) > 1)
-    hard_pair = None
+    hard_pairs = parse_hard_pairs(args.hard_pairs, candidates=candidates) \
+        if args.hard_pairs else ()
     if args.hard_pair:
         parts = tuple(p.strip() for p in str(args.hard_pair).split(",") if p.strip())
         if len(parts) != 2:
@@ -1445,14 +1794,18 @@ def _main(argv=None):
             raise ValueError(
                 f"--hard-pair authors not in candidates: {unknown}; "
                 f"candidates={list(candidates)}")
-        hard_pair = parts
+        # Legacy single pair (weight 1.0), appended unless already listed.
+        if frozenset(parts) not in {frozenset(p[:2]) for p in hard_pairs}:
+            hard_pairs = hard_pairs + ((parts[0], parts[1], 1.0),)
+    hard_pair = hard_pairs[0][:2] if hard_pairs else None
     config = FamilyCLMConfig(
         backbone_name=args.backbone, candidates=candidates,
         candidate_families=families, use_family_adapter=use_family,
         r_shared=args.r_shared, r_author=args.r_author,
         attr_num_negatives=None if args.attr_negatives < 0 else args.attr_negatives,
         score_alpha=args.score_alpha, temperature=args.temperature,
-        hard_pair=hard_pair, hard_pair_bin_weight=args.hard_pair_bin_weight,
+        hard_pair=hard_pair, hard_pairs=hard_pairs,
+        hard_pair_bin_weight=args.hard_pair_bin_weight,
         hard_pair_rank_weight=args.hard_pair_rank_weight,
         max_len=args.max_len, lr=args.lr, epochs=args.epochs,
         batch_size=args.batch_size, grad_accum=args.grad_accum, seed=args.seed,
@@ -1471,6 +1824,8 @@ def _main(argv=None):
     index_of = {c: i for i, c in enumerate(candidates)}
     labels_idx = frame["model"].map(index_of).to_numpy(dtype=np.int64)
     prompt_keys = frame["prompt_id"].to_numpy()
+    external_frame = (load_frame(args.eval_external_parquet)
+                      if external_enabled else None)
     build_kwargs = {"dtype_name": args.dtype, "quant": args.quant,
                     "candidate_families": families,
                     "use_family_adapter": use_family,
@@ -1479,7 +1834,7 @@ def _main(argv=None):
                     "r_shared": args.r_shared, "r_author": args.r_author,
                     "attr_num_negatives": config.attr_num_negatives,
                     "score_alpha": args.score_alpha, "temperature": args.temperature,
-                    "hard_pair": hard_pair,
+                    "hard_pair": hard_pair, "hard_pairs": hard_pairs,
                     "hard_pair_bin_weight": args.hard_pair_bin_weight,
                     "hard_pair_rank_weight": args.hard_pair_rank_weight}
     from sklearn.model_selection import GroupKFold
@@ -1509,7 +1864,7 @@ def _main(argv=None):
     if args.fold == "final":
         result, model = run_one("final", all_idx, all_idx,
                                 skip_score=args.skip_final_score,
-                                keep_model=bool(args.eval_csv))
+                                keep_model=bool(args.eval_csv or external_enabled))
         if result is not None:
             save_scores(result, frame["id"].tolist(), list(candidates),
                         args.output / "final" / "train_scores.npz",
@@ -1525,6 +1880,14 @@ def _main(argv=None):
             print(json.dumps({"mode": "final_train_fit", "skip_final_score": True,
                               "note": "adapter saved; full-training-set scoring skipped"},
                              indent=2), flush=True)
+        if external_enabled:
+            ext_summary = score_prompt_disjoint_external(
+                model, external_frame, prompt_keys[all_idx],
+                args.eval_external_out, list(candidates), pad_id, device,
+                max_rows=args.eval_external_max_rows, seed=args.seed,
+                backbone_name=args.backbone, max_len=config.max_len)
+            print(json.dumps({"mode": "final_external_prompt_disjoint",
+                              **ext_summary}, indent=2), flush=True)
         if args.eval_csv:
             # candidates=None: score ALL eval rows, even authors outside candidates.
             eval_frame = load_frame(args.eval_csv)
@@ -1546,6 +1909,10 @@ def _main(argv=None):
             del model
             if device.type == "cuda":
                 torch.cuda.empty_cache()
+        elif external_enabled:
+            del model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
         return
 
     splits = list(GroupKFold(args.n_splits).split(all_idx, labels_idx, prompt_keys))
@@ -1554,7 +1921,19 @@ def _main(argv=None):
         if not 0 <= fold < len(splits):
             parser.error(f"--fold must be 0..{len(splits) - 1} or 'final'.")
         tr, va = splits[fold]
-        result, _model = run_one(f"fold{fold}", tr, va)
+        result, _model = run_one(f"fold{fold}", tr, va,
+                                 keep_model=external_enabled)
+        if external_enabled:
+            ext_summary = score_prompt_disjoint_external(
+                _model, external_frame, prompt_keys[tr],
+                args.eval_external_out, list(candidates), pad_id, device,
+                max_rows=args.eval_external_max_rows, seed=args.seed,
+                backbone_name=args.backbone, max_len=config.max_len)
+            print(json.dumps({"mode": "fold_external_prompt_disjoint",
+                              "fold": fold, **ext_summary}, indent=2), flush=True)
+            del _model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
         folds = np.full(n_rows, -1, dtype=np.int64); folds[va] = fold
         save_scores(result, frame["id"].iloc[va].tolist(), list(candidates),
                     args.output / f"fold{fold}" / "val_scores.npz",

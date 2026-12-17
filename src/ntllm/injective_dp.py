@@ -26,7 +26,7 @@ import math
 from collections import namedtuple
 
 import numpy as np
-from scipy.special import gammaln, log_softmax, logsumexp
+from scipy.special import expit, gammaln, log_softmax, logsumexp
 
 __all__ = [
     "ElementarySymmetric",
@@ -41,6 +41,8 @@ __all__ = [
     "soft_exact_marginals",
     "soft_prior_normalizer_and_row_prior",
     "soft_em_injective_ba_decode",
+    "soft_dp_pairwise_marginals",
+    "apply_conditional_swap_verifier",
 ]
 
 ElementarySymmetric = namedtuple("ElementarySymmetric", ["e", "leave_one_out"])
@@ -1016,30 +1018,56 @@ def soft_prior_normalizer_and_row_prior(k_counts, b, rho):
     return float(total_A), pi
 
 
+def _validate_min_group_size(min_group_size):
+    if isinstance(min_group_size, bool):
+        raise ValueError("min_group_size must be a positive integer")
+    try:
+        mgs = int(min_group_size)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("min_group_size must be a positive integer") from exc
+    if mgs != min_group_size or mgs < 1:
+        raise ValueError("min_group_size must be a positive integer")
+    return mgs
+
+
 def soft_em_injective_ba_decode(unary_groups, *, kappa=100.0, rho=0.01,
-                                max_iter=25, tol=1e-6):
+                                max_iter=25, tol=1e-6, min_group_size=3):
     """Joint global soft-collision EM + balanced-accuracy decode.
 
-    One prior ``b`` is fitted across *all* groups at once.  Each E-step
-    uses :func:`soft_exact_marginals` (analytic ``softmax(b + u)`` for
-    singletons); each M-step maximises the concave
+    One prior ``b`` is fitted across all *active* groups at once
+    (groups with ``len(group) >= max(min_group_size, 2)``).  Each
+    E-step uses :func:`soft_exact_marginals` for active groups; each
+    M-step maximises the concave
 
-        Q(b) = nbar @ b - sum_g A_{k_g}(b, rho)
+        Q(b) = nbar @ b - sum_{active g} A_{k_g}(b, rho)
                + kappa * mean(log_softmax(b))
 
     by L-BFGS with exact gradient
-    ``nbar - N*pi(b, rho) + kappa * (1/C - softmax(b))``, where
-    ``nbar = sum_i q_i`` and ``pi`` comes from
-    :func:`soft_prior_normalizer_and_row_prior`.  ``kappa = inf`` fixes
-    the uniform prior.  The final E-step uses ``ba_score[i, c] =
-    log(q[i, c] + 1e-30) - log(pi[c] + 1e-30)``, row-normalised to
-    log-probs.
+    ``nbar - N_active*pi(b, rho) + kappa * (1/C - softmax(b))``, where
+    ``nbar = sum_i q_i`` over active rows only and ``pi`` (returned)
+    comes from :func:`soft_prior_normalizer_and_row_prior` over the
+    active group sizes only.  ``kappa = inf`` fixes the uniform prior.
 
-    Returns a dict with ``b``, ``theta`` (= softmax(b)), ``pi``,
-    ``marginals`` (per-group ``q``), ``ba_logprobs``, ``rho``,
-    ``kappa``, plus ``ba_probs``/``ba_pred`` aliases.
+    Exact singleton / bypass neutrality: groups with
+    ``len(group) < max(min_group_size, 2)`` always bypass EM, the DP
+    and the ``pi`` BA decode.  Their marginals, BA log-probs/probs and
+    predictions are exactly the normalised input single-passage
+    probabilities ``softmax(u)`` (no ``b``/``pi`` drift, unchanged
+    argmax), and they contribute neither to ``nbar`` nor to the prior
+    counts.  In particular singletons are neutral for every
+    ``min_group_size >= 1`` (``k = 1`` has no pairs anyway);
+    ``min_group_size=2`` restores DP treatment of pairs, while the
+    default ``3`` leaves pairs (``k = 2``) untouched as well.
+
+    The final E-step for active groups uses ``ba_score[i, c] =
+    log(q[i, c] + 1e-30) - log(pi[c] + 1e-30)``, row-normalised to
+    log-probs.  Returns a dict with ``b``, ``theta`` (= softmax(b)),
+    ``pi``, ``marginals`` (per-group ``q``), ``ba_logprobs``, ``rho``,
+    ``kappa``, ``min_group_size``, plus ``ba_probs``/``ba_pred``
+    aliases.
     """
     rho_f = _validate_soft_rho(rho)
+    min_group_size = _validate_min_group_size(min_group_size)
     try:
         kappa_f = float(kappa)
     except (TypeError, ValueError) as exc:
@@ -1056,30 +1084,31 @@ def soft_em_injective_ba_decode(unary_groups, *, kappa=100.0, rho=0.01,
     if any(g.shape[1] != C for g in groups):
         raise ValueError("all groups must share the same number of authors C")
     sizes = [g.shape[0] for g in groups]
-    N = int(sum(sizes))
+    active_threshold = max(2, int(min_group_size))
+    is_active = [k >= active_threshold for k in sizes]
+    N_active = int(sum(k for k, a in zip(sizes, is_active) if a))
     k_counts = {}
-    for k in sizes:
-        if k:
+    for k, a in zip(sizes, is_active):
+        if a:
             k_counts[k] = k_counts.get(k, 0) + 1
 
     def e_step(bv):
         marginals = []
         nbar = np.zeros(C, dtype=np.float64)
-        for g in groups:
+        for g, active in zip(groups, is_active):
             k = g.shape[0]
             if k == 0:
                 marginals.append(np.empty((0, C), dtype=np.float64))
-            elif k == 1:
-                q = _row_softmax(g + bv[None, :])
-                marginals.append(q)
-                nbar += q.sum(axis=0)
+            elif not active:
+                # Exact singleton/bypass copy: normalised input only.
+                marginals.append(_row_softmax(g))
             else:
                 _, q = soft_exact_marginals(g, bv, rho_f)
                 marginals.append(q)
                 nbar += q.sum(axis=0)
         return marginals, nbar
 
-    if N == 0 or math.isinf(kappa_f):
+    if N_active == 0 or math.isinf(kappa_f):
         b = np.zeros(C, dtype=np.float64)
     else:
         from scipy.optimize import minimize
@@ -1095,7 +1124,7 @@ def soft_em_injective_ba_decode(unary_groups, *, kappa=100.0, rho=0.01,
                 theta_b = np.exp(logsm)
                 Q = float(nbar @ bv) - float(total_A) \
                     + kappa_f * float(np.mean(logsm))
-                grad = nbar - float(N) * pi_row \
+                grad = nbar - float(N_active) * pi_row \
                     + kappa_f * (1.0 / C - theta_b)
                 return -Q, -grad
 
@@ -1119,11 +1148,18 @@ def soft_em_injective_ba_decode(unary_groups, *, kappa=100.0, rho=0.01,
 
     ba_lps, ba_probs, ba_pred = [], [], []
     log_pi = np.log(pi + 1e-30)
-    for q in marginals:
+    for g, q, active in zip(groups, marginals, is_active):
         if q.shape[0] == 0:
             ba_lps.append(np.empty((0, C), dtype=np.float64))
             ba_probs.append(np.empty((0, C), dtype=np.float64))
             ba_pred.append(np.empty((0,), dtype=np.int64))
+            continue
+        if not active:
+            # Bypassed rows: BA output is the exact input posterior.
+            ba_lp = log_softmax(g, axis=1)
+            ba_lps.append(ba_lp)
+            ba_probs.append(q)
+            ba_pred.append(ba_lp.argmax(axis=1))
             continue
         ba_scores = np.log(q + 1e-30) - log_pi[None, :]
         ba_lp = ba_scores - logsumexp(ba_scores, axis=1, keepdims=True)
@@ -1141,4 +1177,169 @@ def soft_em_injective_ba_decode(unary_groups, *, kappa=100.0, rho=0.01,
         "pred": ba_pred,
         "rho": rho_f,
         "kappa": kappa_f,
+        "min_group_size": int(min_group_size),
     }
+
+
+# ----------------------------------------------------------------------
+# Exact Soft-DP pairwise marginals and conditional swap verifier
+# ----------------------------------------------------------------------
+def soft_dp_pairwise_marginals(u, b, rho):
+    """Exact pairwise marginals $Q_{ij}(a,b)=P(y_i=a,y_j=b)$ under Soft-DP.
+
+    Uses the joint of :func:`soft_exact_marginals`,
+
+        $P(y) \\propto \\prod_l e^{b[y_l]+u[l,y_l]}
+        \\prod_c \\rho^{\\max(count_c(y)-1,0)}$,
+
+    enumerated exactly over all $C^k$ assignments (small clusters only,
+    $k\\in\\{2,3,4\\}$ intended; ``C**k`` is capped).  Returns ``Q`` of
+    shape ``(k, k, C, C)`` with ``Q[i, j, a, b]``; diagonal blocks
+    ``Q[i, i]`` are ``diag`` of the row marginal.  Summing axes
+    reproduces ``soft_exact_marginals`` marginals.  If the model is
+    infeasible (``rho=0``, ``k>C``) the independent ``softmax(b+u)``
+    outer product is returned (its off-diagonal blocks still satisfy
+    the swap ratio below).
+    """
+    u_arr = _validate_unary(u)
+    k, C = u_arr.shape
+    rho_f = _validate_soft_rho(rho)
+    b_arr = _validate_soft_b(b, C)
+    if k == 0:
+        return np.empty((0, 0, C, C), dtype=np.float64)
+    scores = u_arr + b_arr[None, :]
+    if k == 1:
+        q = _row_softmax(scores)
+        Q = np.zeros((1, 1, C, C), dtype=np.float64)
+        Q[0, 0] = np.diag(q[0])
+        return Q
+    n_assign = int(C) ** int(k)
+    if n_assign > 4_000_000:
+        raise ValueError("exact pairwise enumeration requires C**k <= 4_000_000 "
+                         f"for k={k}, C={C}")
+    assign = np.column_stack(np.unravel_index(
+        np.arange(n_assign), (C,) * k)).astype(np.int64)
+    rows = np.arange(k)
+    logw = scores[rows[None, :], assign].sum(axis=1)
+    distinct = np.ones(n_assign, dtype=np.int64)
+    for t in range(1, k):
+        distinct += ~(assign[:, :t] == assign[:, t:t + 1]).any(axis=1)
+    if rho_f == 0.0:
+        logw = np.where(distinct < k, -np.inf, logw)
+    elif rho_f < 1.0:
+        logw = logw + (k - distinct) * math.log(rho_f)
+    if not np.isfinite(logw).any():
+        p = _row_softmax(scores)
+        Q = np.zeros((k, k, C, C), dtype=np.float64)
+        for i in range(k):
+            for j in range(k):
+                Q[i, j] = np.diag(p[i]) if i == j else np.outer(p[i], p[j])
+        return Q
+    wts = np.exp(logw - float(logsumexp(logw)))
+    Q = np.zeros((k, k, C, C), dtype=np.float64)
+    for i in range(k):
+        Q[i, i] = np.diag(np.bincount(assign[:, i], weights=wts,
+                                      minlength=C))
+        for j in range(k):
+            if i == j:
+                continue
+            flat = np.bincount(assign[:, i] * C + assign[:, j],
+                               weights=wts, minlength=C * C)
+            Q[i, j] = flat.reshape(C, C)
+    return Q
+
+
+def apply_conditional_swap_verifier(u, b, rho, h, lam=0.0, *,
+                                    min_group_size=1):
+    """1-DOF author-multiset-preserving conditional swap verifier.
+
+    For each pair $(i,j)$ and unordered author pair $\\{a,b\\}$, $a\\ne b$,
+    let $Q_{ij}(a,b)$ be the exact Soft-DP pairwise marginal
+    (:func:`soft_dp_pairwise_marginals`), $M_{ij}^{ab}=Q_{ij}(a,b)+
+    Q_{ij}(b,a)$, and
+
+        $m_{ij}^{ab}=u_{ia}+u_{jb}-u_{ib}-u_{ja}$
+
+    with the same unary ``u`` entering the DP (``b`` cancels: the two
+    swapped assignments have identical $\\{a,b\\}$ multiset, identical
+    $b_a+b_b$ and identical $\\rho$ count penalty, for every fixed
+    assignment of the remaining rows).  Hence exactly
+
+        $Q_{ij}(a,b)/M_{ij}^{ab}=\\sigma(m_{ij}^{ab})$,
+
+    so with antisymmetric verifier scores $h_{ij}^{ab}=-h_{ji}^{ab}$
+    (equivalently $h_{ij}^{ba}=-h_{ij}^{ab}$) and $\\lambda\\in[0,1]$,
+
+        $Q'_{ij}(a,b)=M_{ij}^{ab}\\,\\sigma(m_{ij}^{ab}+\\lambda h_{ij}^{ab})$,
+        $Q'_{ij}(b,a)=M_{ij}^{ab}-Q'_{ij}(a,b)$,  $Q'_{ij}(a,a)=Q_{ij}(a,a)$
+
+    preserves every unordered author-multiset marginal exactly and is
+    the identity at $\\lambda=0$ (to round-off, $<10^{-15}$).  ``h`` is
+    an array of shape ``(k,k,C,C)`` (or ``None`` for zeros); the
+    $(j,i)$ block is folded in via $h^{eff}_{ij}=\\tfrac12(h_{ij}+
+    h_{ji}^\\top)$ so ordered blocks stay consistent.  Per-passage
+    posteriors are the partner-marginalised $q_i^{(j)}(a)=\\sum_b
+    Q'_{ij}(a,b)$ convexly averaged over the $k-1$ partners $j\\ne i$
+    (the single partner when $k=2$).
+
+    ``k=1`` is exact identity against the Soft-DP marginal, i.e.
+    ``softmax(b+u)``, and any ``k<min_group_size`` returns the Soft-DP
+    marginals untouched (no swap; distinct from the ``soft_em`` decode
+    bypass, which also skips the DP itself).  Returns ``(k,C)``
+    probabilities with rows summing to 1.
+    """
+    u_arr = _validate_unary(u)
+    k, C = u_arr.shape
+    rho_f = _validate_soft_rho(rho)
+    b_arr = _validate_soft_b(b, C)
+    min_group_size = _validate_min_group_size(min_group_size)
+    try:
+        lam_f = float(lam)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("lam must be a scalar in [0, 1]") from exc
+    if not np.isfinite(lam_f) or lam_f < 0.0 or lam_f > 1.0:
+        raise ValueError("lam must lie in [0, 1]")
+    scores = u_arr + b_arr[None, :]
+    if k == 0:
+        return np.empty((0, C), dtype=np.float64)
+    if C == 0:
+        raise ValueError("at least one author column is required when k > 0")
+    if k == 1:
+        return _row_softmax(scores)
+    if k < min_group_size:
+        return soft_exact_marginals(u_arr, b_arr, rho_f)[1]
+    if h is None:
+        H = np.zeros((k, k, C, C), dtype=np.float64)
+    else:
+        H = np.asarray(h, dtype=np.float64)
+        if H.shape != (k, k, C, C):
+            raise ValueError(f"h must have shape ({k}, {k}, {C}, {C})")
+        if not np.isfinite(H).all():
+            raise ValueError("h entries must be finite")
+    Q = soft_dp_pairwise_marginals(u_arr, b_arr, rho_f)
+    acc = np.zeros((k, C), dtype=np.float64)
+    for i in range(k):
+        for j in range(i + 1, k):
+            Qij = Q[i, j]
+            Mij = Qij + Qij.T
+            m = (u_arr[i][:, None] + u_arr[j][None, :]
+                 - u_arr[i][None, :] - u_arr[j][:, None])
+            heff = 0.5 * (H[i, j] + H[j, i].T)
+            Qp = Qij.copy()
+            for a in range(C):
+                for bb in range(a + 1, C):
+                    mass = float(Mij[a, bb])
+                    if mass <= 0.0 or not np.isfinite(m[a, bb]):
+                        continue
+                    new_ab = mass * float(expit(m[a, bb]
+                                                  + lam_f * heff[a, bb]))
+                    Qp[a, bb] = new_ab
+                    Qp[bb, a] = mass - new_ab
+            acc[i] += Qp.sum(axis=1)
+            acc[j] += Qp.sum(axis=0)
+    out = acc / float(k - 1)
+    out = np.maximum(out, 0.0)
+    row_sum = out.sum(axis=1, keepdims=True)
+    fallback = _row_softmax(scores)
+    return np.where(row_sum > 0, out / np.where(row_sum > 0, row_sum, 1.0),
+                    fallback)

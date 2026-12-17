@@ -1604,6 +1604,9 @@ def _multi_core(A, Xstack, Ustack, codes, w, G, tau):
     n_active = int(active.sum())
     D = _multi_scaled_D(Ustack, scales, active)
     p = np.exp(log_softmax(A, axis=1))
+    B_cond = 1.0
+    H_R_cond = 1.0
+    H_R_erank = 0.0
     if M and K:
         Xtr = np.ascontiguousarray(Xstack.transpose(1, 2, 0))
         PX = np.einsum("nc,ncm->nm", p, Xtr)
@@ -1613,13 +1616,26 @@ def _multi_core(A, Xstack, Ustack, codes, w, G, tau):
         B = np.einsum("n,ncm,ncq->mq", w, Xtr, VX)
         J = np.einsum("n,ncm,nck->mk", w, Xtr, VD)
         B = 0.5 * (B + B.T)
-        eigvals, eigvecs = np.linalg.eigh(B)
-        thresh = 1e-12 * max(float(eigvals.max()) if eigvals.size else 0.0, 1.0)
-        inv = np.zeros_like(eigvals)
-        keep = eigvals >= thresh
-        inv[keep] = 1.0 / eigvals[keep]
-        B_pinv = (eigvecs * inv[None, :]) @ eigvecs.T
-        B_pinv = 0.5 * (B_pinv + B_pinv.T)
+        # Fisher-norm column scaling B~ = D^{-1} B D^{-1} (well-scaled,
+        # scale-invariant pseudoinverse; B^+ = D^{-1} B~^+ D^{-1}).
+        d = np.sqrt(np.maximum(np.diag(B), 0.0))
+        usable = d > 1e-12
+        B_pinv = np.zeros((M, M), dtype=np.float64)
+        if usable.any():
+            du = d[usable]
+            Bt = B[np.ix_(usable, usable)] / np.outer(du, du)
+            Bt = 0.5 * (Bt + Bt.T)
+            eigvals, eigvecs = np.linalg.eigh(Bt)
+            thresh = 1e-8 * max(float(eigvals.max()) if eigvals.size else 0.0, 1.0)
+            inv = np.zeros_like(eigvals)
+            keep = eigvals >= thresh
+            inv[keep] = 1.0 / eigvals[keep]
+            Bt_pinv = (eigvecs * inv[None, :]) @ eigvecs.T
+            Bt_pinv = 0.5 * (Bt_pinv + Bt_pinv.T)
+            B_pinv[np.ix_(usable, usable)] = Bt_pinv / np.outer(du, du)
+            emin = float(eigvals.min()) if eigvals.size else 0.0
+            emax = float(eigvals.max()) if eigvals.size else 0.0
+            B_cond = float(emax / emin) if emin > 0.0 else float("inf")
         gamma = np.asarray(B_pinv @ J, dtype=np.float64)
         R = D - Xtr @ gamma
         # Fisher-orthogonality residual (checked, never fatal when degenerate).
@@ -1631,6 +1647,22 @@ def _multi_core(A, Xstack, Ustack, codes, w, G, tau):
         gamma = np.empty((M, K), dtype=np.float64)
         R = D.copy()
         orth_err = 0.0
+    if n_active:
+        Ra = R[:, :, active]
+        PRa = np.einsum("nc,nck->nk", p, Ra)
+        VRa = p[:, :, None] * (Ra - PRa[:, None, :])
+        H_R = np.einsum("n,nck,ncl->kl", w, Ra, VRa) / float(w.sum())
+        H_R = 0.5 * (H_R + H_R.T)
+        eig_R = np.linalg.eigvalsh(H_R)
+        rmax = float(eig_R.max()) if eig_R.size else 0.0
+        rmin = float(eig_R.min()) if eig_R.size else 0.0
+        H_R_cond = float(rmax / rmin) if rmax > 0.0 and rmin > 0.0 \
+            else float("inf")
+        tr_R = float(np.trace(H_R))
+        denom_R = float(np.sum(eig_R ** 2))
+        if denom_R > 0.0 and tr_R > 0.0:
+            H_R_erank = float(min(max(tr_R ** 2 / denom_R, 0.0),
+                                  float(n_active)))
     rows = np.arange(n)
     wn = w / w.sum()
 
@@ -1672,7 +1704,8 @@ def _multi_core(A, Xstack, Ustack, codes, w, G, tau):
     return {"beta": beta, "gamma": gamma, "scales": scales,
             "active": active, "n_prompts": int(G), "n_active": n_active,
             "loss": float(loss), "oof_lp": lp_after, "R": R,
-            "orth_err": float(orth_err)}
+            "orth_err": float(orth_err), "B_cond": float(B_cond),
+            "H_R_cond": float(H_R_cond), "H_R_erank": float(H_R_erank)}
 
 
 def _multi_public_fit(core):
@@ -1680,7 +1713,9 @@ def _multi_public_fit(core):
             "scales": core["scales"], "active": core["active"],
             "n_prompts": int(core["n_prompts"]),
             "n_active": int(core["n_active"]), "loss": float(core["loss"]),
-            "oof_lp": core["oof_lp"]}
+            "oof_lp": core["oof_lp"], "B_cond": float(core["B_cond"]),
+            "H_R_cond": float(core["H_R_cond"]),
+            "H_R_erank": float(core["H_R_erank"])}
 
 
 def _multi_mean_nll(lp, codes, w):
@@ -1704,14 +1739,23 @@ def fit_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, y,
     ``V_i = diag(p_i) - p_i p_i^T``, ``B = sum_i w_i X_i^T V_i X_i`` and
     ``J = sum_i w_i X_i^T V_i D_i`` (computed via
     ``V_i Z_i = p_i * (Z_i - p_i^T Z_i)``), gamma is the exact eigh
-    pseudoinverse solution (eigenvalues ``< 1e-12 * max(max_eig, 1)``
-    dropped) of ``B gamma = J`` and ``R = D - X gamma`` is Fisher
+    pseudoinverse solution of ``B gamma = J`` computed in Fisher-norm
+    scaled coordinates: with ``d_j = sqrt(max(B_jj, 0))`` (columns with
+    ``d_j <= 1e-12`` skipped), ``Bt = D^{-1} B D^{-1}`` is
+    eigendecomposed dropping eigenvalues ``< 1e-8 * max(max_eig, 1)``,
+    and ``B^+ = D^{-1} Bt^+ D^{-1}`` unscales exactly (scale-invariant,
+    identical when well-conditioned).  ``R = D - X gamma`` is Fisher
     orthogonal.  ``beta >= 0`` (inactive ``beta_k = 0``), ``sum beta <= 1``
     minimises ``L_bal(A + sum_k beta_k R_k) + tau sum beta
     + (K_active / (2G)) ||beta||^2`` by SLSQP with exact gradient.
     Returns ``{"beta", "gamma", "scales", "active", "n_prompts",
-    "n_active", "loss", "oof_lp"}`` with ``oof_lp`` the in-sample applied
-    log-probs.  ``n_splits`` is accepted for symmetry (use
+    "n_active", "loss", "oof_lp", "B_cond", "H_R_cond", "H_R_erank"}``
+    with ``oof_lp`` the in-sample applied log-probs; ``B_cond`` is
+    ``max/min`` eigenvalue of active ``Bt`` (``inf`` if singular,
+    ``1.0`` if empty), ``H_R_cond`` the analogous condition number of
+    ``H_R = R^T V R / sum(w)`` over active columns, and ``H_R_erank``
+    its effective rank ``tr(H_R)^2 / tr(H_R @ H_R)`` (0 if degenerate).
+    ``n_splits`` is accepted for symmetry (use
     :func:`crossfit_multi_orthogonal_stage2_residual` for OOF).
     """
     if prompts is None:
@@ -1763,7 +1807,8 @@ def crossfit_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, y,
 
     Scales, gamma and beta are refitted inside each fold-train and applied
     to the held-out fold.  Returns ``{"oof_lp", "fit", "fold_betas",
-    "oof_nll", "base_nll"}`` where ``fit`` is the full-train fit, NLLs are
+    "oof_nll", "base_nll"}`` where ``fit`` is the full-train fit (including
+    ``B_cond``/``H_R_cond``/``H_R_erank`` diagnostics), NLLs are
     class-balanced weighted-mean NLLs (same weights as the fit), and
     ``fold_betas`` holds one ``beta`` array per fold.
     """

@@ -51,7 +51,7 @@ from pathlib import Path
 
 STAGES = ("atlas", "gemma4", "qwen27b", "q14group",
           "clm_gemini", "clm_gpt", "clm_claude")
-EXTRA_STAGES = ("harrier27b", "qwen3emb8b")
+EXTRA_STAGES = ("harrier27b", "qwen3emb8b", "gemma4e4b")
 ALL_STAGE_CHOICES = (*STAGES, *EXTRA_STAGES)
 LARGE_VRAM_BYTES = 70 * 1024**3
 UPLOAD_TIMEOUT_S = 1800
@@ -75,6 +75,11 @@ FAMILY_BY_STAGE = {
     "clm_gemini": ("gemini", ("family_gemini4_v3.parquet", "family_gemini4_v2.parquet")),
     "clm_claude": ("claude", ("family_claude5_v3.parquet", "family_claude5_v2.parquet")),
     "clm_gpt": ("gpt", ("family_gpt5_v3.parquet", "family_gpt5_v2.parquet")),
+}
+FAMILY_HARD_PAIRS = {
+    "gemini": "gemini-3.7-flash:gemini-3.8-flash:1.0,gemini-3.6-flash:gemini-3.7-flash:0.7,gemini-3.6-flash:gemini-3.8-flash:0.6",
+    "gpt": "gpt-5.6-sol:gpt-5.6-terra:1.0,gpt-5.6-luna:gpt-5.6-sol:0.9,gpt-5.6-luna:gpt-5.6-terra:0.7,gpt-5.5:gpt-5.6-terra:0.7,gpt-5.5:gpt-5.6-luna:0.6",
+    "claude": "claude-fable-5:claude-opus-4-8:1.0,claude-opus-4-8:claude-sonnet-5:0.8,claude-opus-4-6:claude-opus-5:0.7,claude-fable-5:claude-sonnet-5:0.7",
 }
 
 
@@ -106,6 +111,8 @@ class GpuProfile:
     def token_budget(self, kind: str) -> int:
         if kind == "27b":
             return 8192 if self.large else 2048
+        if kind == "4b":
+            return 16384 if self.large else 4096
         if self.large:
             return 16384
         return 2048 if self.total_gib < 18.0 else 4096
@@ -157,6 +164,7 @@ class SprintContext:
     clm_max_rows: int = 0
     clm_max_len: int = 0
     clm_attr_negatives: int = -1
+    clm_ext_traj_rows: int = -1
 
     @property
     def sync_seconds(self) -> float:
@@ -646,6 +654,8 @@ NEXTGEN_SPECS = {
                             "Qwen/Qwen3-14B-Base", "14b", "causal_group", 200, 72000),
     "harrier27b": NextGenSpec("harrier27b", "ntl-harrier-27b-dec2026",
                               "microsoft/harrier-oss-v1-27b", "27b", "set_group", 150, 72000),
+    "gemma4e4b": NextGenSpec("gemma4e4b", "ntl-gemma4-e4b-dec2026",
+                             "google/gemma-4-E4B", "4b", "set_group", 120, 14400),
     "qwen3emb8b": NextGenSpec("qwen3emb8b", "ntl-qwen3-emb8b-dec2026",
                               "Qwen/Qwen3-Embedding-8B", "12b", "set_group", 180, 96000),
 }
@@ -657,7 +667,7 @@ def _best_done(best_dir: Path) -> bool:
 
 def _nextgen_cmd(ctx: SprintContext, spec: NextGenSpec, *, mode: str,
                  train_csv: Path, out_dir: Path, extra: list[str]) -> list[str]:
-    quant_kind = "27b" if spec.kind == "27b" else "12b14b"
+    quant_kind = "27b" if spec.kind == "27b" else ("4b" if spec.kind == "4b" else "12b14b")
     base = os.environ.get(f"NTLLM_{spec.stage.upper()}_BASE") or spec.base
     dtype_ng = "bf16"
     try:
@@ -710,7 +720,7 @@ def run_nextgen_stage(ctx: SprintContext, spec: NextGenSpec) -> None:
             s1_csv = prepare_balanced_rows(d1, s1_rows, ctx.work_dir)
             cmd = _nextgen_cmd(ctx, spec, mode="single", train_csv=s1_csv,
                                out_dir=s1_out,
-                               extra=["--epochs", "1", "--save-every-minutes", "12"])
+                               extra=["--epochs", "1", "--save-every-minutes", "8"])
             if ctx.resume and restore_latest(pkg_dir, "s1", s1_out / "stage1" / "latest"):
                 cmd += ["--resume", str(s1_out / "stage1" / "latest")]
             syncer.set_watches([Watch(s1_out / "stage1",
@@ -948,11 +958,13 @@ def run_atlas_stage(ctx: SprintContext) -> None:
 # ---------------------------------------------------------------------------
 
 def train_trajectory_cnn(eval_npz: Path, train_csv: Path, out_dir: Path,
-                         family: str) -> Path:
-    """(K+1)-way Trajectory 1D-CNN: 0=Other, 1..K=family authors (GroupKFold OOF)."""
+                         family: str, ext_traj_npz: Path | None = None) -> Path:
+    """(K+1)-way Trajectory 1D-CNN: optional external pretraining + GroupKFold OOF."""
     import numpy as np
     import pandas as pd
-    from ntllm.trajectory_reader import (load_clm_data, multiclass_channels_from_clm,
+    from ntllm.trajectory_reader import (fit_clm_tagdiff_head, load_clm_data,
+                                         multiclass_channels_from_clm,
+                                         pretrain_clm_trajectory_reader,
                                          train_and_eval_oof)
     data = load_clm_data(eval_npz)
     seqs, _names, authors = multiclass_channels_from_clm(data)
@@ -974,8 +986,25 @@ def train_trajectory_cnn(eval_npz: Path, train_csv: Path, out_dir: Path,
         device = "cuda" if torch.cuda.is_available() else "cpu"
     except Exception:
         device = "cpu"
+    init_from = None
+    if ext_traj_npz is not None and ext_traj_npz.is_file():
+        pre_dir = out_dir / "pretrain_ext"
+        log(f"[traj:{family}] zero-exposure external pretraining from {ext_traj_npz} ...")
+        pre_res = pretrain_clm_trajectory_reader(
+            ext_traj_npz, pre_dir, eval_npz=eval_npz, device=device)
+        log(f"[traj:{family}] pretrain summary: {json.dumps(pre_res.get('summary', {}), sort_keys=True)}")
+        if (pre_dir / "pretrained.pt").is_file():
+            init_from = pre_dir / "pretrained.pt"
+        try:
+            td_head = fit_clm_tagdiff_head(
+                ext_traj_npz, out_dir / "tagdiff_head.json", eval_npz=eval_npz)
+            log(f"[traj:{family}] tagdiff_head zero-shot: ext_ba={td_head.get('ext_oof_ba'):.4f} "
+                f"zs_ba={td_head.get('zero_shot_ba')}")
+        except Exception as exc:
+            log(f"[traj:{family}] tagdiff_head skipped ({exc!r})")
     result = train_and_eval_oof(seqs, y, groups_all, mode="multiclass",
-                                classes=classes, device=device, output_dir=out_dir)
+                                classes=classes, device=device, output_dir=out_dir,
+                                init_from=init_from)
     log(f"[traj:{family}] metrics: {json.dumps(result['metrics'], sort_keys=True)}")
     return out_dir
 
@@ -1019,6 +1048,11 @@ def run_clm_stage(ctx: SprintContext, stage: str) -> None:
                     dtype_clm = "float16"
             except Exception:
                 pass
+            clm_max_len = int(getattr(ctx, "clm_max_len", 0) or 384)
+            ext_traj_rows = int(getattr(ctx, "clm_ext_traj_rows", -1))
+            if ext_traj_rows < 0:
+                ext_traj_rows = 16000 if ctx.profile.large else 0
+            ext_traj_npz = final_dir / "ext_traj_scores.npz"
             cmd = [sys.executable, "-m", "ntllm.train_family_clm",
                    "--train", str(parquet), "--family", family,
                    "--backbone", "Qwen/Qwen3-8B-Base",
@@ -1026,16 +1060,19 @@ def run_clm_stage(ctx: SprintContext, stage: str) -> None:
                    "--fold", "final", "--skip-final-score",
                    "--eval-csv", str(train_csv),
                    "--max-rows", str(clm_max_rows),
+                   "--max-len", str(clm_max_len),
                    "--batch-size", str(ctx.profile.clm_batch_size),
                    "--quant", ctx.profile.quant_for("clm8b"),
                    "--dtype", dtype_clm, "--save-every-steps", "200",
                    "--grad-checkpoint"]
-            if family == "gemini":
-                cmd += ["--hard-pair", "gemini-3.7-flash,gemini-3.8-flash"]
+            if family in FAMILY_HARD_PAIRS:
+                cmd += ["--hard-pairs", FAMILY_HARD_PAIRS[family]]
+            if ext_traj_rows > 0:
+                cmd += ["--eval-external-parquet", str(parquet),
+                        "--eval-external-out", str(ext_traj_npz),
+                        "--eval-external-max-rows", str(ext_traj_rows)]
             if int(getattr(ctx, "clm_epochs", 0) or 0) > 0:
                 cmd += ["--epochs", str(int(ctx.clm_epochs))]
-            if int(getattr(ctx, "clm_max_len", 0) or 0) > 0:
-                cmd += ["--max-len", str(int(ctx.clm_max_len))]
             clm_attr_negatives = int(getattr(ctx, "clm_attr_negatives", -1))
             if clm_attr_negatives != -1:
                 cmd += ["--attr-negatives", str(clm_attr_negatives)]
@@ -1061,7 +1098,9 @@ def run_clm_stage(ctx: SprintContext, stage: str) -> None:
             eval_npz = final_dir / "eval_scores.npz"
             if not eval_npz.is_file():
                 raise FileNotFoundError(f"CLM eval scores missing: {eval_npz}")
-            train_trajectory_cnn(eval_npz, train_csv, traj_out, family)
+            ext_traj_npz = final_dir / "ext_traj_scores.npz"
+            train_trajectory_cnn(eval_npz, train_csv, traj_out, family,
+                                 ext_traj_npz=ext_traj_npz if ext_traj_npz.is_file() else None)
             ran_anything = True
             copy_tree_clean(traj_out, pkg_dir / "traj_cnn")
             syncer.push_now(f"clm-{family} trajectory CNN OOF")
@@ -1112,6 +1151,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="CLM max-len override (0 = train_family_clm default)")
     parser.add_argument("--clm-attr-negatives", type=int, default=-1,
                         help="CLM attr-negatives override (-1 = all candidates)")
+    parser.add_argument("--clm-ext-traj-rows", type=int, default=-1,
+                        help="Prompt-disjoint external rows for Trajectory CNN pretraining (-1 = 16000 on large GPU, 0 on small)")
     args = parser.parse_args(argv)
     if args.sync_minutes < 0:
         parser.error("--sync-minutes must be >= 0")
@@ -1132,7 +1173,8 @@ def main(argv: list[str] | None = None) -> None:
                         sync_minutes=args.sync_minutes, resume=args.resume,
                         fresh=args.fresh, clm_epochs=args.clm_epochs,
                         clm_max_rows=args.clm_max_rows, clm_max_len=args.clm_max_len,
-                        clm_attr_negatives=args.clm_attr_negatives)
+                        clm_attr_negatives=args.clm_attr_negatives,
+                        clm_ext_traj_rows=args.clm_ext_traj_rows)
     write_json(work_dir / "sprint_config.json",
                {"stage": args.stage, "work_dir": str(work_dir),
                 "kaggle_owner": args.kaggle_owner,
