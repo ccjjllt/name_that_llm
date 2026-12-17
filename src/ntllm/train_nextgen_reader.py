@@ -114,15 +114,52 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def encode_texts(tokenizer: Any, texts: Sequence[str], max_len: int) -> list[list[int]]:
-    """Encode in chunks to bound temporary tokenizer objects (raw text kept)."""
+def resolve_has_bos(tokenizer: Any, backbone_name: str | None,
+                    boundary_tokens: bool) -> bool:
+    """True iff boundary encoding should prepend a BOS token.
+
+    Only Gemma backbones get a leading BOS (their tokenizers define one);
+    other causal backbones (e.g. Qwen) encode as ``body + [eos]``.
+    BOS requires both a BOS and an EOS id to be defined.
+    """
+    if not boundary_tokens:
+        return False
+    name = str(backbone_name or getattr(tokenizer, "name_or_path", "") or "").lower()
+    return ("gemma" in name
+            and getattr(tokenizer, "bos_token_id", None) is not None
+            and getattr(tokenizer, "eos_token_id", None) is not None)
+
+
+def encode_texts(tokenizer: Any, texts: Sequence[str], max_len: int, *,
+                 boundary_tokens: bool = False,
+                 backbone_name: str | None = None) -> list[list[int]]:
+    """Encode in chunks to bound temporary tokenizer objects (raw text kept).
+
+    With ``boundary_tokens=True`` each passage becomes
+    ``[bos] + body[:max_len-2] + [eos]`` for Gemma (see
+    :func:`resolve_has_bos`, ``has_bos=True``) or
+    ``body[:max_len-1] + [eos]`` for other backbones (``has_bos=False``);
+    a missing EOS id degrades gracefully to plain body encoding.  The
+    default ``boundary_tokens=False`` is the legacy tokenization.
+    """
+    has_bos = resolve_has_bos(tokenizer, backbone_name, boundary_tokens)
+    bos_id = getattr(tokenizer, "bos_token_id", None) if has_bos else None
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    suffix = [int(eos_id)] if (boundary_tokens and eos_id is not None) else []
+    prefix = [int(bos_id)] if (has_bos and bos_id is not None) else []
+    overhead = len(prefix) + len(suffix)
+    body_cap = max(0, int(max_len) - overhead)
     out: list[list[int]] = []
     texts = list(texts)
     for start in range(0, len(texts), 2048):
         chunk = texts[start:start + 2048]
-        encoded = tokenizer(chunk, truncation=True, max_length=max_len,
-                            add_special_tokens=False)["input_ids"]
-        out.extend(list(map(list, encoded)))
+        if body_cap <= 0:
+            bodies: list[list[int]] = [[] for _ in chunk]
+        else:
+            bodies = list(map(list, tokenizer(
+                chunk, truncation=True, max_length=body_cap,
+                add_special_tokens=False)["input_ids"]))
+        out.extend(prefix + list(b)[:body_cap] + suffix for b in bodies)
     return out
 
 
@@ -347,6 +384,49 @@ def apply_peft(inner: nn.Module, *, r: int, alpha: int, dropout: float,
 # --------------------------------------------------------------------------
 # Heads
 # --------------------------------------------------------------------------
+def _body_bounds(length: int, *, boundary_tokens: bool, has_bos: bool) -> tuple[int, int]:
+    """(start, end) of the body-token span inside a passage of ``length``.
+
+    Boundary mode excludes a leading BOS (Gemma only) and the trailing
+    EOS from the mean pool, falling back to all non-pad tokens when the
+    passage is too short (``length <= 2``).  Legacy mode keeps the
+    historic exclude-position-0 span.
+    """
+    length = max(0, int(length))
+    if length == 0:
+        return (0, 0)
+    if boundary_tokens and length <= 2:
+        return (0, length)
+    start = 0 if (boundary_tokens and not has_bos) else 1
+    end = length - 1 if boundary_tokens else length
+    if end <= start:
+        return (0, length)
+    return (start, end)
+
+
+def _span_bounds_body(start: int, end: int) -> list[tuple[int, int]]:
+    """Four style spans (global / first-quarter / middle-half / last) over a body span."""
+    start, end = int(start), int(end)
+    span_len = max(1, end - start)
+    if span_len == 1:
+        return [(start, end)] * 4
+    q = max(1, span_len // 4)
+    return [(start, end), (start, start + q),
+            (start + q, start + max(q + 1, (3 * span_len) // 4)), (end - 1, end)]
+
+
+def _parse_span(span: Sequence[int]) -> tuple[int, int, int, int]:
+    """Normalise a span to ``(batch_row, body_start, body_end, eos_pos)``."""
+    if len(span) == 4:
+        b, s, e, eos_pos = (int(span[0]), int(span[1]), int(span[2]), int(span[3]))
+    elif len(span) == 3:
+        b, s, e = int(span[0]), int(span[1]), int(span[2])
+        eos_pos = e - 1
+    else:
+        raise ValueError(f"span must be a 3- or 4-tuple, got {tuple(span)!r}")
+    return b, s, e, eos_pos
+
+
 class MultiLayerPoolingHead(nn.Module):
     """Per-depth LayerNorm + learned softmax depth mix + mean/last pooling.
 
@@ -360,9 +440,12 @@ class MultiLayerPoolingHead(nn.Module):
 
     def __init__(self, hidden_size: int, layer_indices: Sequence[int], *,
                  num_classes: int = 18, embed_dim: int = 768, dropout: float = 0.1,
-                 device: torch.device | str | None = None):
+                 device: torch.device | str | None = None,
+                 boundary_tokens: bool = False, has_bos: bool = False):
         super().__init__()
         self.hidden_size = int(hidden_size)
+        self.boundary_tokens = bool(boundary_tokens)
+        self.has_bos = bool(has_bos)
         self.layer_indices = list(map(int, layer_indices))
         if not self.layer_indices:
             raise ValueError("layer_indices must be non-empty")
@@ -398,10 +481,12 @@ class MultiLayerPoolingHead(nn.Module):
         q = max(1, length // 4)
         return [(1, length), (1, 1 + q), (q, max(q + 1, (3 * length) // 4)), (length - 1, length)]
 
-    def style_tokens_from(self, mixed: torch.Tensor, lengths: Sequence[int]) -> torch.Tensor:
+    def style_tokens_from(self, mixed: torch.Tensor, lengths: Sequence[int],
+                          bounds: Sequence[tuple[int, int]] | None = None) -> torch.Tensor:
         rows = []
         for b, length in enumerate(lengths):
-            spans = self._span_bounds(int(length))
+            spans = (_span_bounds_body(*bounds[b]) if bounds is not None
+                     else self._span_bounds(int(length)))
             rows.append(torch.stack([mixed[b, s:e].mean(dim=0) for s, e in spans]))
         return torch.stack(rows)  # [B, 4, H]
 
@@ -412,36 +497,204 @@ class MultiLayerPoolingHead(nn.Module):
                 attention_mask: torch.Tensor) -> dict[str, torch.Tensor]:
         mixed = self.mixed_sequence(hidden_states)
         lengths = attention_mask.sum(dim=1).clamp(min=1)
-        mask = attention_mask.float().clone()
-        if mask.shape[1] > 1:
-            mask[:, 0] = 0.0  # exclude position 0 from the mean pool
+        lengths_list = [int(x) for x in lengths.tolist()]
+        bounds = [_body_bounds(ln, boundary_tokens=self.boundary_tokens,
+                               has_bos=self.has_bos) for ln in lengths_list]
+        mask = torch.zeros_like(attention_mask, dtype=torch.float32)
+        for b, (s, e) in enumerate(bounds):
+            if e > s:
+                mask[b, s:e] = 1.0
         fallback = (mask.sum(dim=1) == 0)
         if bool(fallback.any()):
             mask[fallback, 0] = 1.0
         count = mask.sum(dim=1, keepdim=True).clamp(min=1)
         mean_pool = (mixed * mask.unsqueeze(-1)).sum(dim=1) / count
-        last_idx = (lengths - 1).clamp(min=0)
+        # Last non-pad position: the EOS token in boundary mode, else the
+        # last body token -- identical index either way.
+        last_idx = (lengths - 1).clamp(min=0).long()
         last = mixed[torch.arange(mixed.shape[0], device=mixed.device), last_idx]
         h = self.embed_from_mean_last(mean_pool, last)
         return {"h": h, "logits_single": self.classifier(h),
-                "style_tokens": self.style_tokens_from(mixed, lengths.tolist()),
+                "style_tokens": self.style_tokens_from(
+                    mixed, lengths_list,
+                    bounds=bounds if self.boundary_tokens else None),
                 "mean_pool": mean_pool, "last_token": last, "mixed": mixed}
 
     def embed_spans(self, mixed: torch.Tensor,
-                    spans: Sequence[tuple[int, int, int]]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Embed packed-sequence spans ``(batch_row, start, end)`` (causal mode)."""
+                    spans: Sequence[Sequence[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Embed packed spans ``(batch_row, body_start, body_end, eos_pos)``.
+
+        Legacy 3-tuples ``(batch_row, start, end)`` are accepted with
+        ``eos_pos = end - 1``.  Pooling is invariant to the batch row.
+        """
         means, lasts = [], []
-        for b, s, e in spans:
-            s_eff = 1 if (b == 0 and s == 0 and e > 1) else s
-            seg = mixed[b, s_eff:e]
+        width = mixed.shape[1]
+        for span in spans:
+            b, s, e, eos_pos = _parse_span(span)
+            eos_pos = min(max(eos_pos, 0), width - 1)
+            seg = mixed[b, s:e]
             if seg.shape[0] == 0:
-                seg = mixed[b, s:e]
+                seg = mixed[b, eos_pos:eos_pos + 1]
             means.append(seg.mean(dim=0))
-            lasts.append(mixed[b, e - 1])
+            lasts.append(mixed[b, eos_pos])
         mean_pool = torch.stack(means)
         last = torch.stack(lasts)
         h = self.dropout(self.proj(torch.cat([mean_pool, last], dim=-1)))
         return h, self.classifier(h)
+
+
+class PerLayerPoolHead(nn.Module):
+    """Per-layer pool-then-LayerNorm head (``head_type="per_layer_v2"``).
+
+    For each selected layer ``l`` the body tokens are mean-pooled
+    (``mean_l``) and the EOS (last non-pad) token taken (``eos_l``)
+    directly from ``hidden_states[l]`` -- no per-token FP32 LayerNorm.
+    Independent LayerNorms give ``mu_l``/``e_l`` and independent linear
+    classifiers contribute ``z = bias + sum_l W_{l,mu}(drop(mu_l)) +
+    W_{l,e}(drop(e_l))``.  The compact style embedding ``h`` and the
+    4-span ``style_tokens`` come from a learned-softmax weighted sum of
+    the pooled (LayerNormed) layer states/spans, so ``set_group`` mode
+    works unchanged.
+    """
+
+    def __init__(self, hidden_size: int, layer_indices: Sequence[int], *,
+                 num_classes: int = 18, embed_dim: int = 768, dropout: float = 0.1,
+                 device: torch.device | str | None = None,
+                 boundary_tokens: bool = False, has_bos: bool = False):
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.boundary_tokens = bool(boundary_tokens)
+        self.has_bos = bool(has_bos)
+        self.layer_indices = list(map(int, layer_indices))
+        if not self.layer_indices:
+            raise ValueError("layer_indices must be non-empty")
+        dev = torch.device(device) if device is not None else None
+        L = len(self.layer_indices)
+        self.norms_mu = nn.ModuleList([nn.LayerNorm(hidden_size, device=dev, dtype=torch.float32)
+                                       for _ in range(L)])
+        self.norms_eos = nn.ModuleList([nn.LayerNorm(hidden_size, device=dev, dtype=torch.float32)
+                                        for _ in range(L)])
+        self.classifiers_mu = nn.ModuleList([
+            nn.Linear(hidden_size, num_classes, bias=False, device=dev, dtype=torch.float32)
+            for _ in range(L)])
+        self.classifiers_eos = nn.ModuleList([
+            nn.Linear(hidden_size, num_classes, bias=False, device=dev, dtype=torch.float32)
+            for _ in range(L)])
+        self.class_bias = nn.Parameter(torch.zeros(int(num_classes), device=dev))
+        self.depth_logits = nn.Parameter(torch.zeros(L, device=dev))
+        self.style_proj = nn.Linear(hidden_size, embed_dim, device=dev, dtype=torch.float32)
+        self.dropout = nn.Dropout(float(dropout))
+        self.embed_dim = int(embed_dim)
+
+    def _check_layers(self, hidden_states: Sequence[torch.Tensor]) -> None:
+        if max(self.layer_indices) >= len(hidden_states):
+            raise ValueError(f"layer index {max(self.layer_indices)} out of range for "
+                             f"{len(hidden_states)} hidden states")
+
+    @staticmethod
+    def _pool_layer(x: torch.Tensor, lengths_list: Sequence[int],
+                    bounds: Sequence[tuple[int, int]]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Body mean-pool and EOS-token extraction from one layer's sequence."""
+        mask = torch.zeros(x.shape[0], x.shape[1], device=x.device, dtype=torch.float32)
+        for b, (s, e) in enumerate(bounds):
+            if e > s:
+                mask[b, s:e] = 1.0
+        fallback = mask.sum(dim=1) == 0
+        if bool(fallback.any()):
+            mask[fallback, 0] = 1.0
+        count = mask.sum(dim=1, keepdim=True).clamp(min=1)
+        mean_l = (x * mask.unsqueeze(-1)).sum(dim=1) / count
+        last_idx = torch.tensor([max(0, ln - 1) for ln in lengths_list],
+                                device=x.device, dtype=torch.long)
+        eos_l = x[torch.arange(x.shape[0], device=x.device), last_idx]
+        return mean_l, eos_l
+
+    @staticmethod
+    def _span_means(x: torch.Tensor, bounds: Sequence[tuple[int, int]]) -> torch.Tensor:
+        rows = []
+        for b, (s, e) in enumerate(bounds):
+            spans = _span_bounds_body(s, e)
+            rows.append(torch.stack([x[b, sp:ep].mean(dim=0) for sp, ep in spans]))
+        return torch.stack(rows)  # [B, 4, H]
+
+    def mixed_sequence(self, hidden_states: Sequence[torch.Tensor]) -> torch.Tensor:
+        """Depth-weighted raw sum (no per-token LayerNorm); kept for interface parity."""
+        self._check_layers(hidden_states)
+        weights = torch.softmax(self.depth_logits.float(), dim=0)
+        mixed: torch.Tensor | None = None
+        for w, idx in zip(weights, self.layer_indices):
+            term = hidden_states[idx].float() * w
+            mixed = term if mixed is None else mixed + term.to(mixed.device)
+        assert mixed is not None
+        return mixed
+
+    def forward(self, hidden_states: Sequence[torch.Tensor],
+                attention_mask: torch.Tensor) -> dict[str, torch.Tensor]:
+        self._check_layers(hidden_states)
+        lengths = attention_mask.sum(dim=1).clamp(min=1)
+        lengths_list = [int(x) for x in lengths.tolist()]
+        bounds = [_body_bounds(ln, boundary_tokens=self.boundary_tokens,
+                               has_bos=self.has_bos) for ln in lengths_list]
+        weights = torch.softmax(self.depth_logits.float(), dim=0)
+        z = self.class_bias.float()
+        pooled_list: list[torch.Tensor] = []
+        mean_list: list[torch.Tensor] = []
+        eos_list: list[torch.Tensor] = []
+        span_list: list[torch.Tensor] = []
+        mixed_list: list[torch.Tensor] = []
+        for li, idx in enumerate(self.layer_indices):
+            norm_mu, norm_eos = self.norms_mu[li], self.norms_eos[li]
+            x = hidden_states[idx].to(norm_mu.weight.device).float()
+            mean_l, eos_l = self._pool_layer(x, lengths_list, bounds)
+            mu_l, e_l = norm_mu(mean_l), norm_eos(eos_l)
+            w = weights[li]
+            z = z + self.classifiers_mu[li](self.dropout(mu_l)) \
+                + self.classifiers_eos[li](self.dropout(e_l))
+            pooled_list.append(w * 0.5 * (mu_l + e_l))
+            mean_list.append(w * mean_l)
+            eos_list.append(w * eos_l)
+            spans_l = self._span_means(x, bounds)
+            span_list.append(w * norm_mu(spans_l.reshape(-1, spans_l.shape[-1]))
+                             .reshape(spans_l.shape))
+            mixed_list.append(w * x)
+        pooled = sum(pooled_list)
+        mean_pool = sum(mean_list)
+        last = sum(eos_list)
+        style_tokens = sum(span_list)
+        mixed = mixed_list[0]
+        for term in mixed_list[1:]:
+            mixed = mixed + term.to(mixed.device)
+        h = self.dropout(self.style_proj(pooled))
+        return {"h": h, "logits_single": z, "style_tokens": style_tokens,
+                "mean_pool": mean_pool, "last_token": last, "mixed": mixed}
+
+    def embed_spans(self, hidden_states: Sequence[torch.Tensor],
+                    spans: Sequence[Sequence[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-layer pool-then-LN over packed spans (causal mode)."""
+        self._check_layers(hidden_states)
+        parsed = [_parse_span(span) for span in spans]
+        weights = torch.softmax(self.depth_logits.float(), dim=0)
+        z = self.class_bias.float()
+        pooled_list: list[torch.Tensor] = []
+        for li, idx in enumerate(self.layer_indices):
+            norm_mu, norm_eos = self.norms_mu[li], self.norms_eos[li]
+            x = hidden_states[idx].to(norm_mu.weight.device).float()
+            width = x.shape[1]
+            seg_means, eos_vecs = [], []
+            for b, s, e, eos_pos in parsed:
+                eos_pos = min(max(eos_pos, 0), width - 1)
+                seg = x[b, s:e]
+                if seg.shape[0] == 0:
+                    seg = x[b, eos_pos:eos_pos + 1]
+                seg_means.append(seg.mean(dim=0))
+                eos_vecs.append(x[b, eos_pos])
+            mu = norm_mu(torch.stack(seg_means))
+            e_vec = norm_eos(torch.stack(eos_vecs))
+            z = z + self.classifiers_mu[li](self.dropout(mu)) \
+                + self.classifiers_eos[li](self.dropout(e_vec))
+            pooled_list.append(weights[li] * 0.5 * (mu + e_vec))
+        h = self.dropout(self.style_proj(sum(pooled_list)))
+        return h, z
 
 
 class BidirectionalSetTransformerHead(nn.Module):
@@ -680,6 +933,11 @@ class ReaderConfig:
     max_len: int = 384
     max_packed_len: int = 2048
     keep_layers: int = 0
+    # P0/P1 fields: old config.json files lack these keys and load with
+    # the legacy defaults below (from_dict only picks known fields).
+    head_type: str = "legacy_mix"
+    boundary_tokens: bool = False
+    has_bos: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"format": CHECKPOINT_FORMAT, "backbone": self.backbone, "mode": self.mode,
@@ -690,7 +948,9 @@ class ReaderConfig:
                 "set_dim": self.set_dim, "dropout": self.dropout, "lora_r": self.lora_r,
                 "lora_alpha": self.lora_alpha, "lora_dropout": self.lora_dropout,
                 "lora_targets": list(self.lora_targets), "max_len": self.max_len,
-                "max_packed_len": self.max_packed_len, "keep_layers": self.keep_layers}
+                "max_packed_len": self.max_packed_len, "keep_layers": self.keep_layers,
+                "head_type": self.head_type, "boundary_tokens": bool(self.boundary_tokens),
+                "has_bos": bool(self.has_bos)}
 
     @classmethod
     def from_dict(cls, values: dict[str, Any]) -> "ReaderConfig":
@@ -714,9 +974,19 @@ class NextGenReader(nn.Module):
         self.config = config
         self.device = torch.device(device)
         self.autocast_dtype = autocast_dtype
-        self.pool = MultiLayerPoolingHead(
-            config.hidden_size, config.layer_indices, num_classes=len(config.labels),
-            embed_dim=config.embed_dim, dropout=config.dropout, device=self.device).to(self.device)
+        head_type = str(getattr(config, "head_type", "legacy_mix") or "legacy_mix")
+        if head_type == "per_layer_v2":
+            self.pool: MultiLayerPoolingHead | PerLayerPoolHead = PerLayerPoolHead(
+                config.hidden_size, config.layer_indices, num_classes=len(config.labels),
+                embed_dim=config.embed_dim, dropout=config.dropout, device=self.device,
+                boundary_tokens=config.boundary_tokens, has_bos=config.has_bos).to(self.device)
+        elif head_type == "legacy_mix":
+            self.pool = MultiLayerPoolingHead(
+                config.hidden_size, config.layer_indices, num_classes=len(config.labels),
+                embed_dim=config.embed_dim, dropout=config.dropout, device=self.device,
+                boundary_tokens=config.boundary_tokens, has_bos=config.has_bos).to(self.device)
+        else:
+            raise ValueError(f"unknown head_type {head_type!r}")
         self.set_head: BidirectionalSetTransformerHead | None = None
         if config.mode == "set_group":
             self.set_head = BidirectionalSetTransformerHead(
@@ -748,8 +1018,12 @@ class NextGenReader(nn.Module):
                              group_lengths, w_list, single["logits_single"])
 
     def forward_causal(self, input_ids: torch.Tensor, attention_mask: torch.Tensor,
-                       spans: Sequence[tuple[int, int, int]]) -> dict[str, torch.Tensor]:
-        mixed = self.pool.mixed_sequence(self.encode(input_ids, attention_mask))
+                       spans: Sequence[Sequence[int]]) -> dict[str, torch.Tensor]:
+        hidden_states = self.encode(input_ids, attention_mask)
+        if isinstance(self.pool, PerLayerPoolHead):
+            h, logits = self.pool.embed_spans(hidden_states, spans)
+            return {"h": h, "logits": logits, "logits_single": logits}
+        mixed = self.pool.mixed_sequence(hidden_states)
         h, logits = self.pool.embed_spans(mixed, spans)
         return {"h": h, "logits": logits, "mixed": mixed}
 
@@ -764,7 +1038,8 @@ def build_reader(*, backbone_name: str, mode: str = "single", quant: str = "none
                  embed_dim: int = 768, set_dim: int = 512, dropout: float = 0.1,
                  pool_fractions: Sequence[float] = DEFAULT_POOL_FRACTIONS,
                  labels: Sequence[str] = LABELS, max_len: int = 384,
-                 max_packed_len: int = 2048) -> tuple[NextGenReader, Any]:
+                 max_packed_len: int = 2048, head_type: str = "legacy_mix",
+                 boundary_tokens: bool = False) -> tuple[NextGenReader, Any]:
     """Build tokenizer + reader; returns (reader, tokenizer)."""
     if tuple(labels) != tuple(sorted(labels)):
         raise ValueError("labels must be in alphabetical order")
@@ -789,13 +1064,17 @@ def build_reader(*, backbone_name: str, mode: str = "single", quant: str = "none
     else:
         for p in inner.parameters():
             p.requires_grad_(False)
+    if head_type not in ("legacy_mix", "per_layer_v2"):
+        raise ValueError(f"unknown head_type {head_type!r}")
     config = ReaderConfig(
         backbone=backbone_name, mode=mode, quant=quant, labels=tuple(labels),
         hidden_size=hidden, num_layers=num_layers, layer_indices=tuple(layer_indices),
         pool_fractions=tuple(pool_fractions), embed_dim=embed_dim, set_dim=set_dim,
         dropout=dropout, lora_r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
         lora_targets=tuple(targets_found), max_len=max_len, max_packed_len=max_packed_len,
-        keep_layers=int(keep_layers))
+        keep_layers=int(keep_layers), head_type=str(head_type),
+        boundary_tokens=bool(boundary_tokens),
+        has_bos=resolve_has_bos(tokenizer, backbone_name, bool(boundary_tokens)))
     autocast = compute_dtype if quant == "none" and compute_dtype in (torch.bfloat16, torch.float16) else (
         torch.bfloat16 if quant == "nf4" and compute_dtype == torch.bfloat16 else compute_dtype)
     reader = NextGenReader(backbone, outer=outer, config=config, device=dev, autocast_dtype=autocast)
@@ -812,7 +1091,9 @@ def reader_tensors(reader: NextGenReader,
     for name, p in reader.named_parameters():
         if shadow is not None and name in shadow:
             out[name] = shadow[name].detach().cpu().contiguous()
-        elif p.requires_grad:
+        elif p.requires_grad or name.startswith(("pool.", "set_head.")):
+            # Head tensors are always stored, even when frozen (Stage-1.5
+            # --freeze-backbone-s15), so checkpoints stay self-contained.
             out[name] = p.detach().float().cpu().contiguous()
     return out
 
@@ -928,7 +1209,8 @@ class PassageData:
 
     @classmethod
     def from_frame(cls, frame: pd.DataFrame, tokenizer: Any, labels: Sequence[str],
-                   max_len: int) -> "PassageData":
+                   max_len: int, *, boundary_tokens: bool = False,
+                   backbone_name: str | None = None) -> "PassageData":
         label_col = "model" if "model" in frame else ("label" if "label" in frame else None)
         if label_col is None:
             raise ValueError("training csv needs a 'model' (or 'label') column")
@@ -948,7 +1230,9 @@ class PassageData:
         return cls(ids=ids, prompt_ids=prompts.astype(str), label_codes=codes,
                    sample_weights=np.asarray(weights, dtype=np.float64),
                    word_lens=np.array([len(t.split()) for t in texts], dtype=np.int64),
-                   token_ids=encode_texts(tokenizer, texts, max_len), texts=texts)
+                   token_ids=encode_texts(tokenizer, texts, max_len,
+                                          boundary_tokens=boundary_tokens,
+                                          backbone_name=backbone_name), texts=texts)
 
 
 def make_folds(prompt_ids: np.ndarray, n_splits: int = 5) -> np.ndarray:
@@ -1150,6 +1434,33 @@ def make_single_batches(data: PassageData, train_idx: np.ndarray, *, rng: np.ran
     return batches
 
 
+def make_effective_single_batches(data: PassageData, train_idx: np.ndarray, *,
+                                  rng: np.random.Generator, token_budget: int,
+                                  max_rows: int,
+                                  effective_batch_size: int) -> list[list[np.ndarray]]:
+    """Logical effective batches for fixed-size single-mode training.
+
+    A stratified permutation without replacement of ``train_idx`` is
+    chunked into logical batches of ``effective_batch_size`` rows (last
+    may be smaller); within each logical batch ONLY its rows are sorted
+    by token length and split into physical microbatches fitting the
+    token budget / row cap.  The logical partition -- hence the exact
+    gradient of ``sum(micro_loss)`` with per-microbatch normalisation by
+    the logical batch size -- is independent of ``token_budget``/GPU.
+    Returns ``[[microbatch, ...], ...]`` per logical batch.
+    """
+    b_eff = int(effective_batch_size)
+    if b_eff <= 0:
+        raise ValueError("effective_batch_size must be > 0")
+    perm = stratified_permutation_without_replacement(data, train_idx, rng)
+    logical_batches: list[list[np.ndarray]] = []
+    for start in range(0, len(perm), b_eff):
+        logical = perm[start:start + b_eff]
+        logical_batches.append(chunk_sorted_by_length(
+            logical, data.token_lens, token_budget, max_rows))
+    return logical_batches
+
+
 # --------------------------------------------------------------------------
 # Group sampling (set_group / causal_group)
 # --------------------------------------------------------------------------
@@ -1171,6 +1482,12 @@ class GroupSampler:
         for row in self.allowed.tolist():
             self.rows_by_prompt[str(data.prompt_ids[row])].append(int(row))
         self.prompts = sorted(self.rows_by_prompt)
+        # Round-robin anchor-class balance over all present classes.
+        self.rows_by_class: dict[int, list[int]] = defaultdict(list)
+        for row in self.allowed.tolist():
+            self.rows_by_class[int(data.label_codes[row])].append(int(row))
+        self.present_classes = sorted(self.rows_by_class)
+        self._anchor_cursor = 0
         self.multi_prompts = [p for p in self.prompts if len(
             {int(data.label_codes[r]) for r in self.rows_by_prompt[p]}) >= 2] or self.prompts
         self.dup_prompts = [p for p in self.multi_prompts
@@ -1184,16 +1501,36 @@ class GroupSampler:
                 toks.update(data.token_ids[r][:64])
             self.rep_tokens[p] = toks
 
+    def _next_anchor_class(self, available: set[int]) -> int:
+        """Next anchor class in round-robin order over all present classes."""
+        if not self.present_classes:
+            return min(available)
+        n = len(self.present_classes)
+        for off in range(n):
+            pos = (self._anchor_cursor + off) % n
+            cand = self.present_classes[pos]
+            if cand in available:
+                self._anchor_cursor = (pos + 1) % n
+                return cand
+        return min(available)
+
     def _sample_distinct(self, prompt: str, k: int) -> list[int]:
         rows = self.rows_by_prompt[prompt]
         by_label: dict[int, list[int]] = defaultdict(list)
         for r in rows:
             by_label[int(self.data.label_codes[r])].append(r)
-        labels = list(by_label)
+        labels = sorted(by_label)
         if len(labels) < k:
             k = len(labels)
-        chosen_labels = self.rng.choice(labels, size=k, replace=False) if k else []
-        return [int(self.rng.choice(by_label[int(l)])) for l in chosen_labels]
+        if not k:
+            return []
+        anchor = self._next_anchor_class(set(labels))
+        rest = [l for l in labels if l != anchor]
+        chosen = [anchor]
+        if k > 1 and rest:
+            chosen += [int(l) for l in self.rng.choice(
+                rest, size=min(k - 1, len(rest)), replace=False)]
+        return [int(self.rng.choice(by_label[int(l)])) for l in chosen]
 
     def _hard_prompt(self, prompt: str) -> str:
         pool = self.rng.choice(self.prompts, size=min(32, len(self.prompts)), replace=False)
@@ -1232,8 +1569,12 @@ class GroupSampler:
         prompts: list[str] = []
         if kind == "noisy" or k == 1:
             kind = "noisy" if kind == "noisy" else "pure"
-            picked = rng.choice(self.allowed, size=k, replace=False) if len(self.allowed) >= k else self.allowed
-            rows = [int(r) for r in picked]
+            if kind == "pure" and k == 1 and self.present_classes:
+                anchor = self._next_anchor_class(set(self.present_classes))
+                rows = [int(rng.choice(self.rows_by_class[anchor]))]
+            else:
+                picked = rng.choice(self.allowed, size=k, replace=False) if len(self.allowed) >= k else self.allowed
+                rows = [int(r) for r in picked]
             prompts = [str(data.prompt_ids[r]) for r in rows]
         elif kind == "pure":
             p = str(rng.choice(multi))
@@ -1279,36 +1620,66 @@ class GroupSampler:
 def pack_causal_batch(groups: Sequence[GroupExample], data: PassageData, pad_id: int,
                       eos_id: int, sep_id: int, max_packed_len: int,
                       device: torch.device | str, *, shuffle: bool = False,
-                      rng: np.random.Generator | None = None
-                      ) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int, int]], list[int]]:
+                      rng: np.random.Generator | None = None,
+                      boundary_tokens: bool = False, has_bos: bool = False,
+                      bos_id: int | None = None
+                      ) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int, int, int]], list[int]]:
     """Pack each group into one causal sequence separated by ``eos + sep``.
 
-    Returns padded batch, spans ``(batch_row, start, end)`` per passage and
-    the flat row index of each span (in span order).
+    Returns padded batch, spans ``(batch_row, body_start, body_end,
+    eos_pos)`` per passage and the flat row index of each span (in span
+    order).  With ``boundary_tokens`` passages are placed as
+    ``[bos] body [eos] sep`` (BOS only when ``has_bos``; token lists
+    from :func:`encode_texts` already carry their boundary tokens, in
+    which case they are stripped to the body and re-placed identically),
+    so ``body_start:body_end`` excludes BOS/EOS and ``eos_pos`` is the
+    passage's own EOS position -- invariant to batch row ``b``.  Legacy
+    mode (``boundary_tokens=False``) places ``body [eos] sep`` with the
+    same 4-tuple contract (``eos_pos`` = appended EOS separator).
     """
     seqs: list[list[int]] = []
-    spans: list[tuple[int, int, int]] = []
+    spans: list[tuple[int, int, int, int]] = []
     flat_rows: list[int] = []
     for b, group in enumerate(groups):
         order = list(range(len(group.rows)))
         if shuffle and rng is not None and len(order) > 1:
             rng.shuffle(order)
         seq: list[int] = []
-        group_spans: list[tuple[int, int, int]] = []
+        group_spans: list[tuple[int, int, int, int]] = []
+        truncated = False
         for pos in order:
-            toks = data.token_ids[group.rows[pos]][:max_packed_len]
-            start = len(seq)
-            seq.extend(toks)
+            raw = list(data.token_ids[group.rows[pos]][:max_packed_len])
+            prefix: list[int] = []
+            body = raw
+            if boundary_tokens:
+                rest = raw
+                if has_bos:
+                    if bos_id is not None and rest and rest[0] != bos_id:
+                        prefix = [int(bos_id)]
+                    elif rest:
+                        prefix = [int(rest[0])]
+                        rest = rest[1:]
+                body = rest[:-1] if rest and rest[-1] == eos_id else rest
+            seq.extend(prefix)
+            body_start = len(seq)
+            seq.extend(body)
+            body_end = len(seq)
+            eos_pos = len(seq)
             seq.extend([eos_id, sep_id])
             if len(seq) > max_packed_len:
                 seq = seq[:max_packed_len]
-                end = min(len(seq), start + len(toks))
-                if end > start:
-                    group_spans.append((b, start, end))
+                body_end = min(body_end, len(seq))
+                if body_end < body_start:
+                    body_end = body_start
+                eos_pos = min(eos_pos, len(seq) - 1) if seq else 0
+                if len(seq) > body_start:
+                    group_spans.append((b, body_start, body_end, eos_pos))
                     flat_rows.append(int(group.rows[pos]))
+                truncated = True
                 break
-            group_spans.append((b, start, min(len(seq) - 2, start + len(toks))))
+            group_spans.append((b, body_start, body_end, eos_pos))
             flat_rows.append(int(group.rows[pos]))
+        _ = truncated
         seqs.append(seq)
         spans.extend(group_spans)
     input_ids, mask, _ = collate_token_batch(seqs, pad_id, device=device)
@@ -1318,37 +1689,44 @@ def pack_causal_batch(groups: Sequence[GroupExample], data: PassageData, pad_id:
 # --------------------------------------------------------------------------
 # Prediction helpers (batched, length-sorted; used for OOF / best selection)
 # --------------------------------------------------------------------------
-@torch.no_grad()
 def encode_rows_batched(reader: NextGenReader, data: PassageData, rows: np.ndarray,
                         token_budget: int, max_rows: int, pad_id: int
                         ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Single-passage (h, style_tokens, logits_single) in input row order."""
+    """Single-passage (h, style_tokens, logits_single) in input row order.
+
+    Runs in eval mode under ``torch.inference_mode()`` (dropout off) and
+    restores the reader's prior training flag afterwards.
+    """
     if len(rows) == 0:
         return (np.empty((0, reader.config.embed_dim), dtype=np.float32),
                 np.empty((0, 4, reader.config.hidden_size), dtype=np.float32),
                 np.empty((0, len(reader.config.labels)), dtype=np.float32))
+    was_training = bool(getattr(reader, "training", False))
     reader.eval()
-    h = np.empty((len(rows), reader.config.embed_dim), dtype=np.float32)
-    style = np.empty((len(rows), 4, reader.config.hidden_size), dtype=np.float32)
-    logits = np.empty((len(rows), len(reader.config.labels)), dtype=np.float32)
-    pos_of = {int(r): i for i, r in enumerate(rows)}
-    for batch in chunk_sorted_by_length(np.asarray(rows), data.token_lens, token_budget, max_rows):
-        ids, mask, _ = collate_token_batch(
-            [data.token_ids[int(r)] for r in batch], pad_id, device=reader.device)
-        out = reader.forward_single(ids, mask)
-        for j, r in enumerate(batch):
-            i = pos_of[int(r)]
-            h[i] = out["h"][j].float().cpu().numpy()
-            style[i] = out["style_tokens"][j].float().cpu().numpy()
-            logits[i] = out["logits_single"][j].float().cpu().numpy()
-    return h, style, logits
+    try:
+        with torch.inference_mode():
+            h = np.empty((len(rows), reader.config.embed_dim), dtype=np.float32)
+            style = np.empty((len(rows), 4, reader.config.hidden_size), dtype=np.float32)
+            logits = np.empty((len(rows), len(reader.config.labels)), dtype=np.float32)
+            pos_of = {int(r): i for i, r in enumerate(rows)}
+            for batch in chunk_sorted_by_length(np.asarray(rows), data.token_lens, token_budget, max_rows):
+                ids, mask, _ = collate_token_batch(
+                    [data.token_ids[int(r)] for r in batch], pad_id, device=reader.device)
+                out = reader.forward_single(ids, mask)
+                for j, r in enumerate(batch):
+                    i = pos_of[int(r)]
+                    h[i] = out["h"][j].float().cpu().numpy()
+                    style[i] = out["style_tokens"][j].float().cpu().numpy()
+                    logits[i] = out["logits_single"][j].float().cpu().numpy()
+            return h, style, logits
+    finally:
+        reader.train(was_training)
 
 
 def set_pad_token(tokenizer: Any) -> int:
     return ensure_pad_token(tokenizer)
 
 
-@torch.no_grad()
 def _single_passage_logits(reader: NextGenReader, data: PassageData, rows: np.ndarray, *,
                            pad_id: int, eos_id: int, sep_id: int,
                            token_budget: int, max_rows: int,
@@ -1367,39 +1745,68 @@ def _single_passage_logits(reader: NextGenReader, data: PassageData, rows: np.nd
     out_logits = np.empty((len(rows), len(reader.config.labels)), dtype=np.float32)
     if len(rows) == 0:
         return out_logits
+    was_training = bool(getattr(reader, "training", False))
     reader.eval()
-    pos_of = {int(r): i for i, r in enumerate(rows)}
-    forward_single = getattr(reader, "forward_single", None)
-    grouped_batches = chunk_sorted_by_length(rows, data.token_lens, token_budget, max_rows)
-    if callable(forward_single):
-        for batch in grouped_batches:
-            ids, mask, _ = collate_token_batch(
-                [data.token_ids[int(r)] for r in batch], pad_id, device=reader.device)
-            out = forward_single(ids, mask)
-            for j, r in enumerate(batch):
-                out_logits[pos_of[int(r)]] = out["logits_single"][j].float().cpu().numpy()
-        return out_logits
-    for batch in grouped_batches:
-        groups = [GroupExample(rows=(int(r),),
-                               prompts=(str(data.prompt_ids[int(r)]),),
-                               kind="pure", clean_blocks=(),
-                               w=np.ones((1, 1), dtype=np.float32))
-                  for r in batch]
-        ids, mask, spans, flat = pack_causal_batch(
-            groups, data, pad_id, eos_id, sep_id, max_packed_len, reader.device)
-        out = reader.forward_causal(ids, mask, spans)
-        for j, r in enumerate(flat):
-            out_logits[pos_of[int(r)]] = out["logits"][j].float().cpu().numpy()
-    return out_logits
+    try:
+        with torch.inference_mode():
+            pos_of = {int(r): i for i, r in enumerate(rows)}
+            forward_single = getattr(reader, "forward_single", None)
+            grouped_batches = chunk_sorted_by_length(rows, data.token_lens, token_budget, max_rows)
+            if callable(forward_single):
+                for batch in grouped_batches:
+                    ids, mask, _ = collate_token_batch(
+                        [data.token_ids[int(r)] for r in batch], pad_id, device=reader.device)
+                    out = forward_single(ids, mask)
+                    for j, r in enumerate(batch):
+                        out_logits[pos_of[int(r)]] = out["logits_single"][j].float().cpu().numpy()
+                return out_logits
+            for batch in grouped_batches:
+                groups = [GroupExample(rows=(int(r),),
+                                       prompts=(str(data.prompt_ids[int(r)]),),
+                                       kind="pure", clean_blocks=(),
+                                       w=np.ones((1, 1), dtype=np.float32))
+                          for r in batch]
+                ids, mask, spans, flat = pack_causal_batch(
+                    groups, data, pad_id, eos_id, sep_id, max_packed_len, reader.device,
+                    boundary_tokens=bool(reader.config.boundary_tokens),
+                    has_bos=bool(reader.config.has_bos))
+                out = reader.forward_causal(ids, mask, spans)
+                for j, r in enumerate(flat):
+                    out_logits[pos_of[int(r)]] = out["logits"][j].float().cpu().numpy()
+            return out_logits
+    finally:
+        reader.train(was_training)
 
 
-@torch.no_grad()
 def predict_rows(reader: NextGenReader, data: PassageData, rows: np.ndarray, *,
                  pad_id: int, eos_id: int, sep_id: int,
                  token_budget: int = 8192, max_rows: int = 32,
                  max_packed_len: int = 2048,
                  return_single: bool = False) -> tuple[Any, ...]:
-    """Mode-aware prediction returning (logits, embeds[, single_logits]) aligned to ``rows``."""
+    """Mode-aware prediction returning (logits, embeds[, single_logits]) aligned to ``rows``.
+
+    Every mode (``single`` / ``set_group`` / ``causal_group``) runs in
+    eval mode under ``torch.inference_mode()`` and restores the reader's
+    prior training flag in a ``finally`` block, so OOF/EMA validation
+    never runs with dropout active.
+    """
+    was_training = bool(getattr(reader, "training", False))
+    reader.eval()
+    try:
+        with torch.inference_mode():
+            return _predict_rows_inner(
+                reader, data, rows, pad_id=pad_id, eos_id=eos_id, sep_id=sep_id,
+                token_budget=token_budget, max_rows=max_rows,
+                max_packed_len=max_packed_len, return_single=return_single)
+    finally:
+        reader.train(was_training)
+
+
+def _predict_rows_inner(reader: NextGenReader, data: PassageData, rows: np.ndarray, *,
+                        pad_id: int, eos_id: int, sep_id: int,
+                        token_budget: int = 8192, max_rows: int = 32,
+                        max_packed_len: int = 2048,
+                        return_single: bool = False) -> tuple[Any, ...]:
     rows = np.asarray(rows)
     mode = reader.config.mode
     if mode == "single" or reader.set_head is None and mode != "causal_group":
@@ -1459,8 +1866,10 @@ def predict_rows(reader: NextGenReader, data: PassageData, rows: np.ndarray, *,
                     grow = grow[::-1]
                 ex = GroupExample(rows=tuple(grow), prompts=tuple(str(data.prompt_ids[r]) for r in grow),
                                   kind="pure", clean_blocks=(), w=np.ones((len(grow), len(grow)), np.float32))
-                ids, mask, spans, flat = pack_causal_batch([ex], data, pad_id, eos_id, sep_id,
-                                                           max_packed_len, reader.device)
+                ids, mask, spans, flat = pack_causal_batch(
+                    [ex], data, pad_id, eos_id, sep_id, max_packed_len, reader.device,
+                    boundary_tokens=bool(reader.config.boundary_tokens),
+                    has_bos=bool(reader.config.has_bos))
                 out = reader.forward_causal(ids, mask, spans)
                 pos_of_row = {int(rows[i]): i for i in range(len(rows))}
                 for j, r in enumerate(flat):
@@ -1517,6 +1926,12 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
     if _train_arr.size:
         loss_weight_by_row[_train_arr] = training_loss_weights(
             data, _train_arr, num_classes)
+        _w_mean = float(loss_weight_by_row[_train_arr].mean())
+        if _w_mean > 0:
+            loss_weight_by_row[_train_arr] = loss_weight_by_row[_train_arr] / _w_mean
+    effective_batch_size = int(getattr(args, "effective_batch_size", 0) or 0)
+    effective_single = args.mode == "single" and effective_batch_size > 0
+    kl_anchor = float(getattr(args, "kl_anchor", 0.0) or 0.0)
 
     lora_params = [p for n, p in reader.named_parameters()
                    if p.requires_grad and n.startswith("backbone")]
@@ -1525,15 +1940,29 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
     if init_tensors:
         loaded, missing = load_reader_tensors(reader, init_tensors)
         _log_line(run=run_label, init_loaded=loaded, init_missing=len(missing))
+    if bool(getattr(args, "freeze_backbone_s15", False)) and args.mode == "set_group":
+        # Stage-1.5: freeze backbone + pool head, train ONLY set_head.
+        for _name, _p in reader.named_parameters():
+            if _name.startswith("backbone.") or _name.startswith("pool."):
+                _p.requires_grad_(False)
+        _log_line(run=run_label, freeze_backbone_s15=True)
+        lora_params = [p for n, p in reader.named_parameters()
+                       if p.requires_grad and n.startswith("backbone")]
+        head_params = [p for n, p in reader.named_parameters()
+                       if p.requires_grad and not n.startswith("backbone")]
     groups = [{"params": lora_params, "lr": args.lr},
               {"params": head_params, "lr": args.head_lr}]
     optimizer = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.weight_decay,
                                   fused=(device.type == "cuda"))
     # LR schedule: cosine with warmup ratio over the planned optimizer steps.
     if args.mode == "single":
-        steps_per_epoch = max(1, len(chunk_sorted_by_length(
-            train_idx, data.token_lens, args.batch_token_budget, args.max_rows_per_batch)))
-        total_opt_steps = max(1, math.ceil(steps_per_epoch * args.epochs / max(1, args.grad_accum)))
+        if effective_single:
+            steps_per_epoch = max(1, math.ceil(len(train_idx) / effective_batch_size))
+            total_opt_steps = max(1, steps_per_epoch * int(args.epochs))
+        else:
+            steps_per_epoch = max(1, len(chunk_sorted_by_length(
+                train_idx, data.token_lens, args.batch_token_budget, args.max_rows_per_batch)))
+            total_opt_steps = max(1, math.ceil(steps_per_epoch * args.epochs / max(1, args.grad_accum)))
     else:
         steps_per_epoch = int(args.steps_per_epoch) or max(
             1, len(train_idx) // max(1, args.groups_per_batch * 4))
@@ -1601,14 +2030,29 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
     total_rows_seen = 0
     total_tokens_seen = 0
     accum_count = 0
+    anchor_logits_by_row: np.ndarray | None = None
+    if args.mode == "set_group" and kl_anchor > 0 and len(train_idx):
+        # Frozen snapshot of the init single-passage logits (KL anchor).
+        anchor_logits_by_row = np.zeros((len(data), num_classes), dtype=np.float32)
+        anchor_logits_by_row[_train_arr] = _single_passage_logits(
+            reader, data, _train_arr, pad_id=pad_id, eos_id=eos_id, sep_id=sep_id,
+            token_budget=args.batch_token_budget, max_rows=args.max_rows_per_batch,
+            max_packed_len=args.max_packed_len)
+        _log_line(run=run_label, kl_anchor=kl_anchor, anchor_rows=int(len(_train_arr)))
     reader.train()
     for epoch in range(int(state.get("epoch", 0)), int(args.epochs)):
         state["epoch"] = epoch
         state["batch_in_epoch"] = 0
         if args.mode == "single":
-            batches: list[Any] = make_single_batches(
-                data, train_idx, rng=rng, token_budget=args.batch_token_budget,
-                max_rows=args.max_rows_per_batch, num_classes=num_classes)
+            if effective_single:
+                batches = make_effective_single_batches(
+                    data, train_idx, rng=rng, token_budget=args.batch_token_budget,
+                    max_rows=args.max_rows_per_batch,
+                    effective_batch_size=effective_batch_size)
+            else:
+                batches = make_single_batches(
+                    data, train_idx, rng=rng, token_budget=args.batch_token_budget,
+                    max_rows=args.max_rows_per_batch, num_classes=num_classes)
             batch_iter: Iterable[Any] = batches
             n_batches = len(batches)
         else:
@@ -1621,7 +2065,34 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
             state["batch_in_epoch"] = batch_no
             step_tokens = step_rows = 0
             losses: dict[str, float] = {}
-            if args.mode == "single":
+            already_backward = False
+            if args.mode == "single" and effective_single:
+                # Fixed logical batch: microbatch losses normalised by the
+                # LOGICAL size B_cur (weights already mean-1 over train),
+                # each backpropped, ONE optimizer step per logical batch.
+                microbatches = batch
+                b_cur = int(sum(len(np.asarray(mb)) for mb in microbatches))
+                loss_value = 0.0
+                for mb in microbatches:
+                    mrows = np.asarray(mb)
+                    ids, mask, _ = collate_token_batch(
+                        [data.token_ids[int(r)] for r in mrows], pad_id, device=device)
+                    targets = torch.as_tensor(data.label_codes[mrows], device=device)
+                    weights = torch.as_tensor(loss_weight_by_row[mrows], device=device,
+                                              dtype=torch.float32)
+                    out = reader.forward_single(ids, mask)
+                    per_row_ce = F.cross_entropy(
+                        out["logits_single"].float(), targets.long(), reduction="none",
+                        label_smoothing=float(args.label_smoothing))
+                    micro_loss = (per_row_ce * weights).sum() / float(max(1, b_cur))
+                    scaler.scale(micro_loss).backward()
+                    loss_value += float(micro_loss.detach()) * len(mrows)
+                    step_rows += len(mrows)
+                    step_tokens += int(mask.sum())
+                loss = torch.as_tensor(loss_value / max(1, b_cur), device=device)
+                losses = {"ce": float(loss.detach())}
+                already_backward = True
+            elif args.mode == "single":
                 rows = np.asarray(batch)
                 ids, mask, _ = collate_token_batch(
                     [data.token_ids[int(r)] for r in rows], pad_id, device=device)
@@ -1663,6 +2134,18 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
                 loss = ce + SWAP_WEIGHT * swap + SET_WEIGHT * set_loss + PROMPT_WEIGHT * prompt_loss
                 losses = {"ce": float(ce.detach()), "swap": float(swap.detach()),
                           "set": float(set_loss.detach()), "prompt": float(prompt_loss.detach())}
+                if kl_anchor > 0 and anchor_logits_by_row is not None:
+                    logits_single = out["logits_single"]
+                    ce_single = weighted_ce_loss(
+                        logits_single, targets, sample_weight=weights,
+                        label_smoothing=args.label_smoothing)
+                    ref = torch.as_tensor(anchor_logits_by_row[flat_rows], device=device)
+                    kl_loss = F.kl_div(
+                        F.log_softmax(logits_single.float(), dim=-1),
+                        F.softmax(ref.float(), dim=-1), reduction="batchmean")
+                    loss = loss + kl_anchor * kl_loss + ce_single
+                    losses["ce_single"] = float(ce_single.detach())
+                    losses["kl"] = float(kl_loss.detach())
                 step_rows, step_tokens = len(flat_rows), int(mask.sum())
             else:  # causal_group
                 assert sampler is not None
@@ -1670,7 +2153,9 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
                            for _ in range(args.groups_per_batch)]
                 ids, mask, spans, flat_rows_list = pack_causal_batch(
                     samples, data, pad_id, eos_id, sep_id, args.max_packed_len, device,
-                    shuffle=True, rng=rng)
+                    shuffle=True, rng=rng,
+                    boundary_tokens=bool(reader.config.boundary_tokens),
+                    has_bos=bool(reader.config.has_bos))
                 flat_rows = np.asarray(flat_rows_list, dtype=np.int64)
                 out = reader.forward_causal(ids, mask, spans)
                 targets = torch.as_tensor(data.label_codes[flat_rows], device=device)
@@ -1683,11 +2168,13 @@ def train_one_run(reader: NextGenReader, data: PassageData, train_idx: np.ndarra
                 loss = ce + SWAP_WEIGHT * swap
                 losses = {"ce": float(ce.detach()), "swap": float(swap.detach())}
                 step_rows, step_tokens = len(flat_rows), int(mask.sum())
-            scaler.scale(loss / max(1, args.grad_accum)).backward()
+            if not already_backward:
+                scaler.scale(loss / max(1, args.grad_accum)).backward()
             total_rows_seen += step_rows
             total_tokens_seen += step_tokens
             accum_count += 1
-            if accum_count < args.grad_accum and batch_no < n_batches - 1:
+            grad_accum_eff = 1 if effective_single else max(1, int(args.grad_accum))
+            if accum_count < grad_accum_eff and batch_no < n_batches - 1:
                 continue
             accum_count = 0
             if scaler.is_enabled():
@@ -1795,6 +2282,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--batch-token-budget", type=int, default=16384)
     p.add_argument("--max-rows-per-batch", type=int, default=32)
     p.add_argument("--grad-accum", type=int, default=1)
+    p.add_argument("--effective-batch-size", type=int, default=16,
+                   help="logical batch size for single mode (0 = legacy grad-accum behaviour)")
+    p.add_argument("--boundary-tokens", dest="boundary_tokens", action="store_true",
+                   default=None, help="BOS/EOS boundary tokenisation (default: True fresh, inherited from checkpoint)")
+    p.add_argument("--no-boundary-tokens", dest="boundary_tokens", action="store_false",
+                   help="legacy tokenisation without boundary tokens")
+    p.add_argument("--head-type", choices=("legacy_mix", "per_layer_v2"), default=None,
+                   help="pooling head (default: per_layer_v2 fresh, inherited from checkpoint)")
+    p.add_argument("--freeze-backbone-s15", action="store_true",
+                   help="Stage-1.5 set_group: freeze backbone + pool head, train only set_head")
+    p.add_argument("--kl-anchor", type=float, default=None,
+                   help="KL anchor to frozen init single logits (default 0.5 for set/causal with --init-from, else 0)")
     p.add_argument("--groups-per-batch", type=int, default=4)
     p.add_argument("--steps-per-epoch", type=int, default=0, help="0 = auto for group modes")
     p.add_argument("--ema-decay", type=float, default=EMA_DECAY)
@@ -1813,7 +2312,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eval-only", action="store_true",
                    help="score --init-from checkpoint out-of-sample on --train-csv -> oof_s15_oos.npz")
     p.add_argument("--resume", default=None, help="checkpoint dir with latest/resume.pt")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if int(getattr(args, "effective_batch_size", 0)) < 0:
+        p.error("--effective-batch-size must be >= 0")
+    _from_checkpoint = bool(getattr(args, "init_from", None) or getattr(args, "eval_only", False))
+    if args.boundary_tokens is None and not _from_checkpoint:
+        args.boundary_tokens = True
+    if args.head_type is None and not _from_checkpoint:
+        args.head_type = "per_layer_v2"
+    if args.kl_anchor is None:
+        args.kl_anchor = 0.5 if (args.mode != "single" and args.init_from) else 0.0
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -1851,6 +2360,22 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     init_tensors = load_checkpoint_tensors(args.init_from) if args.init_from else None
 
+    # Inherit boundary/head config from the source checkpoint unless the
+    # CLI flags were given explicitly (None = inherit; fresh = defaults
+    # already resolved in parse_args).
+    _ckpt_cfg = None
+    for _src in (getattr(args, "init_from", None), getattr(args, "resume", None)):
+        if _src:
+            try:
+                _ckpt_cfg = read_checkpoint_config(_src)
+                break
+            except Exception:
+                _ckpt_cfg = None
+    if getattr(args, "boundary_tokens", None) is None:
+        args.boundary_tokens = bool(_ckpt_cfg.boundary_tokens) if _ckpt_cfg is not None else True
+    if getattr(args, "head_type", None) is None:
+        args.head_type = _ckpt_cfg.head_type if _ckpt_cfg is not None else "per_layer_v2"
+
     if args.eval_only:
         if not init_tensors:
             raise ValueError("--eval-only requires --init-from <checkpoint_dir>")
@@ -1861,12 +2386,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             lora_r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.0,
             lora_targets=targets, embed_dim=args.embed_dim, set_dim=args.set_dim,
             dropout=args.dropout, pool_fractions=fractions, labels=labels,
-            max_len=args.max_len, max_packed_len=args.max_packed_len)
+            max_len=args.max_len, max_packed_len=args.max_packed_len,
+            head_type=args.head_type, boundary_tokens=args.boundary_tokens)
         loaded, missing = load_reader_tensors(reader, init_tensors)
         _log_line(eval_only=True, loaded=loaded, missing=len(missing), mode=args.mode)
         pad_id = ensure_pad_token(tokenizer)
         eos_id, sep_id = separator_ids(tokenizer)
-        data = PassageData.from_frame(frame, tokenizer, labels, args.max_len)
+        data = PassageData.from_frame(frame, tokenizer, labels, args.max_len,
+                                      boundary_tokens=args.boundary_tokens,
+                                      backbone_name=args.base)
         folds = make_folds(data.prompt_ids, n_splits=args.folds)
         all_idx = np.arange(len(data), dtype=np.int64)
         logits, embeds, single_logits = predict_rows(
@@ -1910,14 +2438,17 @@ def main(argv: Sequence[str] | None = None) -> None:
             lora_r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
             lora_targets=targets, embed_dim=args.embed_dim, set_dim=args.set_dim,
             dropout=args.dropout, pool_fractions=fractions, labels=labels,
-            max_len=args.max_len, max_packed_len=args.max_packed_len)
+            max_len=args.max_len, max_packed_len=args.max_packed_len,
+            head_type=args.head_type, boundary_tokens=args.boundary_tokens)
 
     if args.stage2 and not args.full:
         # Encode once with a standalone tokenizer; fold backbones reuse it.
         tokenizer_tmp = load_tokenizer(args.base, local_files_only=args.local_files_only)
         pad_id = set_pad_token(tokenizer_tmp)
         eos_id, sep_id = separator_ids(tokenizer_tmp)
-        data = PassageData.from_frame(frame, tokenizer_tmp, labels, args.max_len)
+        data = PassageData.from_frame(frame, tokenizer_tmp, labels, args.max_len,
+                                      boundary_tokens=args.boundary_tokens,
+                                      backbone_name=args.base)
         del tokenizer_tmp
         folds = make_folds(data.prompt_ids, n_splits=args.folds)
         fold_list = [args.fold] if args.fold >= 0 else list(range(args.folds))
@@ -1982,7 +2513,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     reader, tokenizer = build()
     pad_id = set_pad_token(tokenizer)
     eos_id, sep_id = separator_ids(tokenizer)
-    data = PassageData.from_frame(frame, tokenizer, labels, args.max_len)
+    data = PassageData.from_frame(frame, tokenizer, labels, args.max_len,
+                                  boundary_tokens=args.boundary_tokens,
+                                  backbone_name=args.base)
     if args.full:
         train_idx, val_idx = np.arange(len(data)), None
         run_dir = out_dir / "full"

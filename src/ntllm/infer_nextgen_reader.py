@@ -14,7 +14,8 @@ on CUDA OOM, and guarded by a hard wall-clock ``--deadline_s``: rows not
 reached in time are emitted with uniform log-probs and zero embeds (with a
 warning) instead of missing output rows.  Outputs are ``.npz`` files with
 ``ids``, ``lp`` (log-softmax), ``embeds``, ``labels`` (+ ``logits``,
-``label_names``).
+``label_names``; group modes also save clean ``single_logits`` /
+``single_lp`` from the isolated forward_single pass).
 
 Group modes take ``--groups-csv`` with columns ``id,group_id[,w]`` (``w`` is
 the per-row mean co-prompt probability; pairs use ``sqrt(w_i w_j)``).
@@ -26,6 +27,7 @@ reverse passage orders.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import re
@@ -401,14 +403,71 @@ def _estimate_billions(base: str) -> float:
     return float(m.group(1)) if m else 0.0
 
 
+def _needs_split_layout(*texts: Any) -> bool:
+    """True for 27B/31B/32B backbones by config name OR model path.
+
+    Matches ``27b``/``31b``/``32b`` (not preceded/followed by a digit, so
+    ``127b``/``14b`` never match) and bare ``q27``/``q31``/``q32`` path
+    tokens such as ``q27_nf4``.
+    """
+    s = " ".join(str(t).lower() for t in texts if t)
+    return bool(re.search(r"(?<![0-9])(27|31|32)b(?![0-9])", s)
+                or re.search(r"(?<![A-Za-z0-9])q(27|31|32)(?![0-9])", s))
+
+
+def _cfg_get(cfg: Any, name: str, default: Any = None) -> Any:
+    """Defensive ReaderConfig field access (legacy v26 and v27 alike)."""
+    return getattr(cfg, name, default)
+
+
+def _reader_set_head(reader: Any) -> Any:
+    """Set-group head via legacy ``set_head`` or v27 ``head_type`` naming."""
+    head = getattr(reader, "set_head", None)
+    if head is not None:
+        return head
+    head_type = str(_cfg_get(getattr(reader, "config", None), "head_type", "") or "")
+    if "set" in head_type.lower():
+        for attr in ("head", "set_transformer", "group_head"):
+            head = getattr(reader, attr, None)
+            if head is not None:
+                return head
+    return None
+
+
+def _pack_causal_batch(reader: Any, groups: Any, data: Any, pad_id: int,
+                       eos_id: int, sep_id: int, max_len: int):
+    """pack_causal_batch passthrough; spans stay opaque to forward_causal.
+
+    Legacy spans are 3-tuples ``(b, start, end)``; v27 spans are explicit
+    4-tuples ``(b, body_start, body_end, eos_pos)``.  Both are passed
+    through untouched (pack and reader come from the same
+    train_nextgen_reader module); a ``boundary_tokens`` kwarg is forwarded
+    only when the loaded packer and reader config both support it.
+    """
+    kw: dict[str, Any] = {}
+    try:
+        params = inspect.signature(pack_causal_batch).parameters
+    except (TypeError, ValueError):
+        params = {}
+    boundary = _cfg_get(getattr(reader, "config", None), "boundary_tokens", None)
+    if boundary is not None and "boundary_tokens" in params:
+        kw["boundary_tokens"] = boundary
+    has_bos = _cfg_get(getattr(reader, "config", None), "has_bos", None)
+    if has_bos is not None and "has_bos" in params:
+        kw["has_bos"] = bool(has_bos)
+    return pack_causal_batch(groups, data, pad_id, eos_id, sep_id, max_len,
+                             reader.device, **kw)
+
+
 # --------------------------------------------------------------------------
 # Batched forward with OOM halving + deadline
 # --------------------------------------------------------------------------
-@torch.no_grad()
+@torch.inference_mode()
 def _encode_subset(reader: Any, token_ids: list[list[int]], token_lens: np.ndarray,
                    subset: np.ndarray, pad_id: int, *, token_budget: int,
                    max_rows: int, deadline_abs: float | None,
                    hit: dict[str, bool]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    reader.eval()
     n, hidden = len(subset), reader.config.hidden_size
     h = np.zeros((n, reader.config.embed_dim), dtype=np.float32)
     style = np.zeros((n, 4, hidden), dtype=np.float32)
@@ -445,11 +504,12 @@ def _encode_subset(reader: Any, token_ids: list[list[int]], token_lens: np.ndarr
     return h, style, logits
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _causal_predict(reader: Any, data: PassageData, units: list[list[int]],
                     subset_pos: dict[int, int], pad_id: int, eos_id: int, sep_id: int,
                     *, token_budget: int, max_len: int, deadline_abs: float | None,
                     hit: dict[str, bool]) -> tuple[np.ndarray, np.ndarray]:
+    reader.eval()
     n = len(subset_pos)
     logits = np.zeros((n, len(reader.config.labels)), dtype=np.float32)
     embeds = np.zeros((n, reader.config.embed_dim), dtype=np.float32)
@@ -488,8 +548,8 @@ def _causal_predict(reader: Any, data: PassageData, units: list[list[int]],
                         rows=tuple(grow), prompts=tuple(str(data.prompt_ids[r]) for r in grow),
                         kind="pure", clean_blocks=(),
                         w=np.ones((len(grow), len(grow)), np.float32)))
-                ids, mask, spans, flat = pack_causal_batch(
-                    groups, data, pad_id, eos_id, sep_id, max_len, reader.device)
+                ids, mask, spans, flat = _pack_causal_batch(
+                    reader, groups, data, pad_id, eos_id, sep_id, max_len)
                 out = reader.forward_causal(ids, mask, spans)
                 for j, r in enumerate(flat):
                     i = subset_pos[int(r)]
@@ -539,7 +599,8 @@ def run_checkpoints(*, args: argparse.Namespace, subset: np.ndarray,
                     input_ids: np.ndarray, texts: list[str],
                     true_labels: list[str] | None,
                     output_paths: list[Path], device_map: Any,
-                    deadline_abs: float | None, start: float) -> dict[str, Any]:
+                    deadline_abs: float | None, start: float,
+                    worker_device: str | None = None) -> dict[str, Any]:
     checkpoints = [Path(p) for p in args.checkpoints]
     configs = [read_checkpoint_config(p) for p in checkpoints]
     cfg0 = configs[0]
@@ -552,8 +613,10 @@ def run_checkpoints(*, args: argparse.Namespace, subset: np.ndarray,
     if args.mode and args.mode not in modes:
         raise ValueError(f"--mode {args.mode} but checkpoints are {modes}")
     for c in configs[1:]:
-        if (c.hidden_size, c.embed_dim, c.set_dim, c.labels, c.num_layers) != \
-                (cfg0.hidden_size, cfg0.embed_dim, cfg0.set_dim, cfg0.labels, cfg0.num_layers):
+        if (c.hidden_size, c.embed_dim, c.set_dim, c.labels, c.num_layers,
+                _cfg_get(c, "head_type", None), _cfg_get(c, "boundary_tokens", None)) != \
+                (cfg0.hidden_size, cfg0.embed_dim, cfg0.set_dim, cfg0.labels, cfg0.num_layers,
+                 _cfg_get(cfg0, "head_type", None), _cfg_get(cfg0, "boundary_tokens", None)):
             raise ValueError("checkpoints have incompatible architectures for one loaded base")
     base = args.base or cfg0.backbone
     quant = args.quant or cfg0.quant or "nf4"
@@ -572,12 +635,14 @@ def run_checkpoints(*, args: argparse.Namespace, subset: np.ndarray,
         # Pre-quantized NF4 shards: keep quant="nf4" (merged, never re-quantized).
         quant = "nf4"
     dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[args.dtype]
-    device = torch.device(args.device)
+    # Replicate workers: build/place everything on the assigned worker
+    # device (cuda:1 for worker 1), never the shared args.device (cuda:0).
+    device = torch.device(worker_device or args.device)
     if device.type == "cuda" and _is_qwen35_backbone(
             " ".join(str(x) for x in (getattr(args, "_nf4_config_dir", None),
                                       args.base, cfg0.backbone, base) if x)):
         install_t4_gated_delta_fallback(device)
-    reader, tokenizer = build_reader(
+    _build_kwargs: dict[str, Any] = dict(
         backbone_name=base, mode=mode, quant=quant, compute_dtype=dtype, device=device,
         device_map=device_map, local_files_only=args.local_files_only,
         attn_implementation=args.attn, gradient_checkpointing=False,
@@ -586,12 +651,32 @@ def run_checkpoints(*, args: argparse.Namespace, subset: np.ndarray,
         lora_targets=list(cfg0.lora_targets) or None, embed_dim=cfg0.embed_dim,
         set_dim=cfg0.set_dim, dropout=0.0, pool_fractions=cfg0.pool_fractions,
         labels=cfg0.labels, max_len=cfg0.max_len, max_packed_len=cfg0.max_packed_len)
+    try:
+        _build_params = inspect.signature(build_reader).parameters
+    except (TypeError, ValueError):
+        _build_params = {}
+    for _field in ("head_type", "boundary_tokens"):  # v27-only, when supported
+        _val = _cfg_get(cfg0, _field, None)
+        if _val is not None and _field in _build_params:
+            _build_kwargs[_field] = _val
+    reader, tokenizer = build_reader(**_build_kwargs)
+    reader.eval()
     pad_id = ensure_pad_token(tokenizer)
     eos_id, sep_id = separator_ids(tokenizer)
     max_len = args.max_len or cfg0.max_len
     # Encode only this worker's rows (global indexing preserved via PassageData).
     token_ids: list[list[int]] = [[] for _ in range(len(texts))]
-    encoded = encode_texts(tokenizer, [texts[int(r)] for r in subset.tolist()], max_len)
+    _enc_kw: dict[str, Any] = {}
+    try:
+        _enc_params = inspect.signature(encode_texts).parameters
+    except (TypeError, ValueError):
+        _enc_params = {}
+    if "boundary_tokens" in _enc_params:  # v27 boundary tokenization
+        _enc_kw["boundary_tokens"] = bool(_cfg_get(cfg0, "boundary_tokens", False))
+    if "backbone_name" in _enc_params:
+        _enc_kw["backbone_name"] = _cfg_get(cfg0, "backbone", None) or base
+    encoded = encode_texts(tokenizer, [texts[int(r)] for r in subset.tolist()], max_len,
+                           **_enc_kw)
     for r, toks in zip(subset.tolist(), encoded):
         token_ids[int(r)] = toks
     token_lens = np.array([len(t) for t in token_ids], dtype=np.int64)
@@ -627,6 +712,13 @@ def run_checkpoints(*, args: argparse.Namespace, subset: np.ndarray,
                     reader, data, subset_units, subset_pos, pad_id, eos_id, sep_id,
                     token_budget=token_budget, max_len=args.max_packed_len or cfg.max_packed_len,
                     deadline_abs=deadline_abs, hit=hit)
+                # Mirror train _single_passage_logits (forward_single,
+                # zero peer context): save single_logits/single_lp next
+                # to the grouped lp/logits for Stage-A/3b/3c routing.
+                _h_s, _style_s, single_logits_to_save = _encode_subset(
+                    reader, token_ids, token_lens, subset, pad_id,
+                    token_budget=token_budget, max_rows=max_rows,
+                    deadline_abs=deadline_abs, hit=hit)
             else:
                 h, style, single_logits = _encode_subset(
                     reader, token_ids, token_lens, subset, pad_id,
@@ -635,23 +727,25 @@ def run_checkpoints(*, args: argparse.Namespace, subset: np.ndarray,
                 logits, embeds = single_logits, h
                 if mode == "set_group":
                     single_logits_to_save = single_logits
-                if mode == "set_group" and reader.set_head is not None and not hit["deadline"]:
+                _set_head = _reader_set_head(reader)
+                if mode == "set_group" and _set_head is not None and not hit["deadline"]:
                     logits = single_logits.copy()
-                    for unit in subset_units:
-                        if len(unit) == 1:
-                            continue
-                        for s in range(0, len(unit), 8):
-                            chunk = unit[s:s + 8]
-                            if len(chunk) == 1:
+                    with torch.inference_mode():
+                        for unit in subset_units:
+                            if len(unit) == 1:
                                 continue
-                            pos = [subset_pos[int(r)] for r in chunk]
-                            out = reader.set_head(
-                                torch.as_tensor(h[pos], device=device),
-                                torch.as_tensor(style[pos], device=device),
-                                [int(token_lens[int(r)]) for r in chunk],
-                                [len(chunk)], [_w_matrix(chunk, w_of).to(device)],
-                                torch.as_tensor(single_logits[pos], device=device))
-                            logits[pos] = out["logits"].float().cpu().numpy()
+                            for s in range(0, len(unit), 8):
+                                chunk = unit[s:s + 8]
+                                if len(chunk) == 1:
+                                    continue
+                                pos = [subset_pos[int(r)] for r in chunk]
+                                out = _set_head(
+                                    torch.as_tensor(h[pos], device=device),
+                                    torch.as_tensor(style[pos], device=device),
+                                    [int(token_lens[int(r)]) for r in chunk],
+                                    [len(chunk)], [_w_matrix(chunk, w_of).to(device)],
+                                    torch.as_tensor(single_logits[pos], device=device))
+                                logits[pos] = out["logits"].float().cpu().numpy()
         if hit["deadline"]:
             _log(warn=f"deadline reached during {ckpt}; remaining rows uniform")
         if true_labels is not None:
@@ -674,6 +768,8 @@ def run_checkpoints(*, args: argparse.Namespace, subset: np.ndarray,
 # --------------------------------------------------------------------------
 def _worker_entry(payload: dict[str, Any]) -> None:
     args = argparse.Namespace(**payload["args"])
+    # Each replicate worker builds/places tensors on its OWN device.
+    args.device = payload["device"]
     ids, texts, true_labels, _ = _read_input(args.input)
     units, w_of, prompts = _load_groups(args.groups_csv, ids, true_labels)
     subset = np.array(sorted(payload["subset"]), dtype=np.int64)
@@ -683,7 +779,8 @@ def _worker_entry(payload: dict[str, Any]) -> None:
                     input_ids=ids, texts=texts, true_labels=true_labels,
                     output_paths=output_paths,
                     device_map={"": torch.device(payload["device"])},
-                    deadline_abs=payload["deadline_abs"], start=payload["start"])
+                    deadline_abs=payload["deadline_abs"], start=payload["start"],
+                    worker_device=payload["device"])
 
 
 def _output_paths(args: argparse.Namespace, checkpoints: list[Path]) -> list[Path]:
@@ -746,7 +843,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     n_gpu = torch.cuda.device_count() if torch.cuda.is_available() else 0
     layout = args.layout
     if layout == "auto":
-        layout = "split" if n_gpu >= 2 and _estimate_billions(base) >= 20 else \
+        # Check cfg.backbone AND the model path (e.g. q27_nf4) for 27/31/32B.
+        _large = (_needs_split_layout(cfg0.backbone, base, args.base)
+                  or _estimate_billions(base) >= 20
+                  or _estimate_billions(str(cfg0.backbone)) >= 20)
+        layout = "split" if n_gpu >= 2 and _large else \
             ("replicate" if n_gpu >= 2 else "single")
     _log(layout=layout, gpus=n_gpu, mode=args.mode or cfg0.mode, rows=len(ids),
          groups=len(units), deadline_s=args.deadline_s or None)

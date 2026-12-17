@@ -1729,6 +1729,10 @@ def _main(argv=None):
                         help="Also save <fold>/latest/ every N steps (0 = off)")
     parser.add_argument("--log-every", type=int, default=20,
                         help="Log training progress every N steps")
+    parser.add_argument("--attr-weight", type=float, default=0.15,
+                        help="Weight on contrastive attribution CE (0 disables)")
+    parser.add_argument("--swap-weight", type=float, default=0.10,
+                        help="Weight on same-prompt swap loss (0 disables extra swap forwards)")
     args = parser.parse_args(argv)
     device = resolve_device(args.device)
     args.output.mkdir(parents=True, exist_ok=True)
@@ -1803,6 +1807,7 @@ def _main(argv=None):
         candidate_families=families, use_family_adapter=use_family,
         r_shared=args.r_shared, r_author=args.r_author,
         attr_num_negatives=None if args.attr_negatives < 0 else args.attr_negatives,
+        attr_weight=float(args.attr_weight), swap_weight=float(args.swap_weight),
         score_alpha=args.score_alpha, temperature=args.temperature,
         hard_pair=hard_pair, hard_pairs=hard_pairs,
         hard_pair_bin_weight=args.hard_pair_bin_weight,

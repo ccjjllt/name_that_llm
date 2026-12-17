@@ -55,6 +55,17 @@ EXTRA_STAGES = ("harrier27b", "qwen3emb8b", "gemma4e4b")
 ALL_STAGE_CHOICES = (*STAGES, *EXTRA_STAGES)
 LARGE_VRAM_BYTES = 70 * 1024**3
 UPLOAD_TIMEOUT_S = 1800
+# NextGen v27 / Family-CLM defaults (CLI > env > these profile defaults).
+DEFAULT_CLM_BASE = "Qwen/Qwen3-8B-Base"
+CLM_EXT_TRAJ_ROWS_SMALL = 4000   # <70 GiB GPUs still pretrain the traj CNN
+CLM_EXT_TRAJ_ROWS_LARGE = 12000  # >=70 GiB GPUs
+S1_EPOCHS_LARGE = 2
+S1_EPOCHS_SMALL = 1
+S1_LR_DEFAULT = 1e-4
+HEAD_TYPE_DEFAULT = "per_layer_v2"
+EFFECTIVE_BS_DEFAULT = 16
+BOUNDARY_TOKENS_DEFAULT = 1
+FREEZE_S15_DEFAULT = True
 SRC_DIR = Path(__file__).resolve().parents[1]  # .../src
 REPO_ROOT = SRC_DIR.parent
 
@@ -85,6 +96,134 @@ FAMILY_HARD_PAIRS = {
 
 def log(message: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] [sprint] {message}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Env/CLI override resolution (explicit CLI > env var > profile/spec default;
+# an env var explicitly set to "0" is honoured, never treated as unset)
+# ---------------------------------------------------------------------------
+
+_FALSE_TOKENS = ("0", "false", "no", "off")
+_TRUE_TOKENS = ("1", "true", "yes", "on")
+
+
+def _env_present(name: str) -> bool:
+    return os.environ.get(name) is not None and os.environ.get(name) != ""
+
+
+def _env_int(name: str) -> int | None:
+    if not _env_present(name):
+        return None
+    return int(str(os.environ[name]).strip())
+
+
+def _env_float(name: str) -> float | None:
+    if not _env_present(name):
+        return None
+    return float(str(os.environ[name]).strip())
+
+
+def _env_str(name: str) -> str | None:
+    if not _env_present(name):
+        return None
+    return str(os.environ[name]).strip() or None
+
+
+def _parse_env_bool(name: str, default: bool) -> bool:
+    raw = _env_str(name)
+    if raw is None:
+        return bool(default)
+    token = raw.strip().lower()
+    if token in _FALSE_TOKENS:
+        return False
+    if token in _TRUE_TOKENS:
+        return True
+    return bool(default)
+
+
+def freeze_s15_enabled(ctx=None) -> bool:
+    """Stage-1.5 backbone freeze: ON by default; only an explicit
+    ``NTLLM_FREEZE_S15`` of 0/false/no/off (or ``--no-freeze-s15``,
+    already folded into ``ctx.freeze_s15``) turns it off."""
+    if _env_present("NTLLM_FREEZE_S15"):
+        return _parse_env_bool("NTLLM_FREEZE_S15", FREEZE_S15_DEFAULT)
+    ctx_value = getattr(ctx, "freeze_s15", None) if ctx is not None else None
+    if ctx_value is not None:
+        return bool(ctx_value)
+    return FREEZE_S15_DEFAULT
+
+
+def _profile_s1_epochs(profile) -> int:
+    value = getattr(profile, "s1_epochs", None)
+    if value is not None:
+        return int(value)
+    return S1_EPOCHS_LARGE if getattr(profile, "large", False) else S1_EPOCHS_SMALL
+
+
+def _clm_base_for(ctx=None) -> str:
+    """Family-CLM backbone: ``NTLLM_CLM_BASE`` env at run time wins, else
+    the context value (CLI/env resolved at construction), else default."""
+    env_val = _env_str("NTLLM_CLM_BASE")
+    if env_val:
+        return env_val
+    ctx_value = getattr(ctx, "clm_base", None) if ctx is not None else None
+    return str(ctx_value) if ctx_value else DEFAULT_CLM_BASE
+
+
+def _parse_pool_fractions(value) -> tuple[float, ...] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = [p.strip() for p in value.split(",") if p.strip()]
+        if not parts:
+            return None
+        return tuple(float(p) for p in parts)
+    fracs = tuple(float(f) for f in value)
+    return fracs or None
+
+
+def _format_pool_fractions(fracs) -> str:
+    parsed = _parse_pool_fractions(fracs)
+    if not parsed:
+        return ""
+    return ",".join(str(float(f)) for f in parsed)
+
+
+def resolve_clm_ext_traj_rows(profile, cli_value=-1) -> int:
+    """External traj rows for the Trajectory CNN.
+
+    Precedence: explicit CLI value (including ``0``) > ``NTLLM_CLM_EXT_TRAJ_ROWS``
+    (including ``"0"``) > GPU profile default (4000 on <70 GiB, 12000 on
+    >=70 GiB). The historical ``-1`` CLI sentinel means "unset"."""
+    if cli_value is not None and int(cli_value) >= 0:
+        return int(cli_value)
+    env_val = _env_int("NTLLM_CLM_EXT_TRAJ_ROWS")
+    if env_val is not None:
+        return int(env_val)
+    profile_val = getattr(profile, "clm_ext_traj_rows", None)
+    if profile_val is not None:
+        return int(profile_val)
+    return CLM_EXT_TRAJ_ROWS_LARGE if getattr(profile, "large", False) \
+        else CLM_EXT_TRAJ_ROWS_SMALL
+
+
+def _ctx_or_env_int(ctx, attr: str, env_name: str, default: int) -> int:
+    value = getattr(ctx, attr, None) if ctx is not None else None
+    if value is not None:
+        return int(value)
+    env_val = _env_int(env_name)
+    if env_val is not None:
+        return int(env_val)
+    return int(default)
+
+
+def _env_first_int(ctx, attr: str, env_name: str, default: int) -> int:
+    """Env var (read at command-build time) > ctx value > default."""
+    env_val = _env_int(env_name)
+    if env_val is not None:
+        return int(env_val)
+    value = getattr(ctx, attr, None) if ctx is not None else None
+    return int(value) if value is not None else int(default)
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +264,17 @@ class GpuProfile:
     def clm_max_rows(self) -> int:
         return 24000 if self.large else 12000
 
+    @property
+    def clm_ext_traj_rows(self) -> int:
+        """Default external rows for Trajectory-CNN pretraining (nonzero
+        on every GPU tier; still overridable, including explicit 0)."""
+        return CLM_EXT_TRAJ_ROWS_LARGE if self.large else CLM_EXT_TRAJ_ROWS_SMALL
+
+    @property
+    def s1_epochs(self) -> int:
+        """Default Stage-1 epochs: 2 on large GPUs, 1 on small ones."""
+        return S1_EPOCHS_LARGE if self.large else S1_EPOCHS_SMALL
+
     def summary(self) -> dict:
         return {"gpu": self.name, "total_gib": round(self.total_gib, 1),
                 "large_profile": self.large, "profile_source": self.source,
@@ -134,7 +284,9 @@ class GpuProfile:
                 "token_budget_12b14b": self.token_budget("12b14b"),
                 "token_budget_27b": self.token_budget("27b"),
                 "clm_batch_size": self.clm_batch_size,
-                "clm_max_rows": self.clm_max_rows}
+                "clm_max_rows": self.clm_max_rows,
+                "clm_ext_traj_rows": self.clm_ext_traj_rows,
+                "s1_epochs": self.s1_epochs}
 
 
 def detect_gpu_profile() -> GpuProfile:
@@ -164,7 +316,57 @@ class SprintContext:
     clm_max_rows: int = 0
     clm_max_len: int = 0
     clm_attr_negatives: int = -1
+    # -1 = unset (resolve from env/profile in __post_init__); explicit 0 honoured.
     clm_ext_traj_rows: int = -1
+    clm_base: str | None = None
+    # NextGen v27 controls; None = resolve from env/profile/spec defaults.
+    s1_epochs: int | None = None
+    s1_lr: float | None = None
+    head_type: str | None = None
+    effective_bs: int | None = None
+    boundary_tokens: int | None = None
+    keep_layers: int | None = None
+    pool_fractions: tuple[float, ...] | str | None = None
+    freeze_s15: bool | None = None
+
+    def __post_init__(self) -> None:
+        # Resolve unset (-1/None) values from env, then profile defaults.
+        # Explicitly passed values — including 0 — always win.
+        if self.clm_ext_traj_rows is None or int(self.clm_ext_traj_rows) < 0:
+            self.clm_ext_traj_rows = resolve_clm_ext_traj_rows(
+                self.profile, self.clm_ext_traj_rows)
+        if self.clm_base is None:
+            self.clm_base = _env_str("NTLLM_CLM_BASE") or DEFAULT_CLM_BASE
+        if self.s1_epochs is None:
+            env_val = _env_int("NTLLM_S1_EPOCHS")
+            self.s1_epochs = int(env_val) if env_val is not None \
+                else _profile_s1_epochs(self.profile)
+        if self.s1_lr is None:
+            env_lr = _env_float("NTLLM_S1_LR")
+            self.s1_lr = float(env_lr) if env_lr is not None else S1_LR_DEFAULT
+        if self.head_type is None:
+            self.head_type = _env_str("NTLLM_HEAD_TYPE") or HEAD_TYPE_DEFAULT
+        if self.effective_bs is None:
+            env_bs = _env_int("NTLLM_EFFECTIVE_BS")
+            self.effective_bs = int(env_bs) if env_bs is not None \
+                else EFFECTIVE_BS_DEFAULT
+        if self.boundary_tokens is None:
+            env_bt = _env_int("NTLLM_BOUNDARY_TOKENS")
+            self.boundary_tokens = int(env_bt) if env_bt is not None \
+                else BOUNDARY_TOKENS_DEFAULT
+        if self.keep_layers is None:
+            env_kl = _env_int("NTLLM_KEEP_LAYERS")
+            if env_kl is not None:
+                self.keep_layers = int(env_kl)
+            # else: left None -> per-spec default in resolve_nextgen_spec()
+        if self.pool_fractions is None and _env_present("NTLLM_POOL_FRACTIONS"):
+            self.pool_fractions = _parse_pool_fractions(
+                os.environ.get("NTLLM_POOL_FRACTIONS"))
+        elif isinstance(self.pool_fractions, str):
+            self.pool_fractions = _parse_pool_fractions(self.pool_fractions)
+        if self.freeze_s15 is None:
+            self.freeze_s15 = _parse_env_bool(
+                "NTLLM_FREEZE_S15", FREEZE_S15_DEFAULT)
 
     @property
     def sync_seconds(self) -> float:
@@ -643,15 +845,25 @@ class NextGenSpec:
     group_mode: str     # set_group | causal_group (stage-1.5 and stage-2)
     s15_steps: int
     s1_rows: int
+    # v27 layer pooling: keep_layers truncates the backbone, pool_fractions
+    # picks hidden states within it (reader --keep-layers/--pool-fractions).
+    keep_layers: int = 0
+    pool_fractions: tuple[float, ...] = (0.25, 0.40, 0.55, 0.70, 0.85, 1.0)
 
 
 NEXTGEN_SPECS = {
     "gemma4": NextGenSpec("gemma4", "ntl-gemma4-12b-dec2026",
-                          "google/gemma-4-12b", "12b", "set_group", 180, 96000),
+                          "google/gemma-4-12b", "12b", "set_group", 180, 96000,
+                          keep_layers=36,
+                          pool_fractions=(0.1667, 0.3333, 0.5, 0.6667, 0.8333, 1.0)),
     "qwen27b": NextGenSpec("qwen27b", "ntl-qwen38-27b-dec2026",
-                           "Qwen/Qwen3.8-27B", "27b", "set_group", 150, 72000),
+                           "Qwen/Qwen3.8-27B", "27b", "set_group", 150, 72000,
+                           keep_layers=32,
+                           pool_fractions=(0.125, 0.25, 0.375, 0.5, 0.75, 1.0)),
     "q14group": NextGenSpec("q14group", "ntl-q14-group-dec2026",
-                            "Qwen/Qwen3-14B-Base", "14b", "causal_group", 200, 72000),
+                            "Qwen/Qwen3-14B-Base", "14b", "causal_group", 200, 72000,
+                            keep_layers=36,
+                            pool_fractions=(0.1667, 0.3333, 0.5, 0.6667, 0.8333, 1.0)),
     "harrier27b": NextGenSpec("harrier27b", "ntl-harrier-27b-dec2026",
                               "microsoft/harrier-oss-v1-27b", "27b", "set_group", 150, 72000),
     "gemma4e4b": NextGenSpec("gemma4e4b", "ntl-gemma4-e4b-dec2026",
@@ -659,6 +871,47 @@ NEXTGEN_SPECS = {
     "qwen3emb8b": NextGenSpec("qwen3emb8b", "ntl-qwen3-emb8b-dec2026",
                               "Qwen/Qwen3-Embedding-8B", "12b", "set_group", 180, 96000),
 }
+
+
+def resolve_nextgen_spec(spec: NextGenSpec, ctx=None) -> NextGenSpec:
+    """Apply env/context overrides to a spec (slug, keep_layers, pool fractions).
+
+    Slug: ``NTLLM_<STAGE>_SLUG`` (e.g. ``NTLLM_GEMMA4_SLUG``). Keep-layers:
+    ``NTLLM_<STAGE>_KEEP_LAYERS`` > ``NTLLM_KEEP_LAYERS`` > ``ctx.keep_layers``
+    > spec. Pool fractions: ``NTLLM_POOL_FRACTIONS`` > ``ctx.pool_fractions``
+    > spec.
+    """
+    from dataclasses import replace
+    stage_env = f"NTLLM_{spec.stage.upper()}"
+    slug = _env_str(f"{stage_env}_SLUG") or spec.slug
+    keep_layers = _env_int(f"{stage_env}_KEEP_LAYERS")
+    if keep_layers is None:
+        keep_layers = _env_int("NTLLM_KEEP_LAYERS")
+    if keep_layers is None:
+        ctx_keep = getattr(ctx, "keep_layers", None) if ctx is not None else None
+        keep_layers = int(ctx_keep) if ctx_keep is not None else int(spec.keep_layers)
+    pool = _parse_pool_fractions(os.environ.get("NTLLM_POOL_FRACTIONS")) \
+        if _env_present("NTLLM_POOL_FRACTIONS") else None
+    if pool is None and ctx is not None:
+        pool = _parse_pool_fractions(getattr(ctx, "pool_fractions", None))
+    if pool is None:
+        pool = _parse_pool_fractions(spec.pool_fractions)
+    return replace(spec, slug=slug, keep_layers=int(keep_layers),
+                   pool_fractions=tuple(pool or ()))
+
+
+def resolved_layer_indices(spec: NextGenSpec) -> list[int]:
+    """Hidden-state layers implied by keep_layers + pool_fractions (1-based)."""
+    resolved = resolve_nextgen_spec(spec)
+    n_layers = int(resolved.keep_layers)
+    if n_layers <= 0:
+        return []
+    out: list[int] = []
+    for frac in resolved.pool_fractions:
+        idx = min(n_layers, max(1, round(float(frac) * n_layers)))
+        if idx not in out:
+            out.append(idx)
+    return out
 
 
 def _best_done(best_dir: Path) -> bool:
@@ -676,15 +929,34 @@ def _nextgen_cmd(ctx: SprintContext, spec: NextGenSpec, *, mode: str,
             dtype_ng = "fp16"
     except Exception:
         pass
+    # NextGen v27 architecture controls (must stay identical across
+    # stage-1/1.5/2/full so checkpoints remain loadable): env at build
+    # time, else ctx (CLI/env at construction), else spec/defaults.
+    resolved = resolve_nextgen_spec(spec, ctx)
+    head_type = _env_str("NTLLM_HEAD_TYPE") \
+        or getattr(ctx, "head_type", None) or HEAD_TYPE_DEFAULT
+    effective_bs = _env_first_int(ctx, "effective_bs", "NTLLM_EFFECTIVE_BS",
+                                  EFFECTIVE_BS_DEFAULT)
+    boundary_tokens = _env_first_int(ctx, "boundary_tokens",
+                                     "NTLLM_BOUNDARY_TOKENS",
+                                     BOUNDARY_TOKENS_DEFAULT)
+    v27_flags = ["--head-type", str(head_type),
+                 "--effective-batch-size", str(int(effective_bs)),
+                 "--boundary-tokens" if int(boundary_tokens) else "--no-boundary-tokens",
+                 "--keep-layers", str(int(resolved.keep_layers)),
+                 "--pool-fractions",
+                 _format_pool_fractions(resolved.pool_fractions)]
     return [sys.executable, "-m", "ntllm.train_nextgen_reader",
             "--base", base, "--mode", mode,
             "--quant", ctx.profile.quant_for(quant_kind),
             "--dtype", dtype_ng,
             "--batch-token-budget", str(ctx.profile.token_budget(quant_kind)),
+            *v27_flags,
             "--train-csv", str(train_csv), "--out", str(out_dir), *extra]
 
 
 def run_nextgen_stage(ctx: SprintContext, spec: NextGenSpec) -> None:
+    spec = resolve_nextgen_spec(spec, ctx)
     stage_out = ctx.work_dir / spec.stage
     stage_out.mkdir(parents=True, exist_ok=True)
     pkg_dir = stage_out / "kaggle_pkg"
@@ -718,9 +990,19 @@ def run_nextgen_stage(ctx: SprintContext, spec: NextGenSpec) -> None:
             d1 = require_data_file(D1_BALANCED_CANDIDATES, ctx.work_dir)
             s1_rows = int(os.environ.get("NTLLM_S1_ROWS") or spec.s1_rows)
             s1_csv = prepare_balanced_rows(d1, s1_rows, ctx.work_dir)
+            s1_epochs = _ctx_or_env_int(ctx, "s1_epochs", "NTLLM_S1_EPOCHS",
+                                        _profile_s1_epochs(ctx.profile))
+            env_lr = _env_float("NTLLM_S1_LR")
+            if env_lr is not None:
+                s1_lr = float(env_lr)
+            else:
+                ctx_lr = getattr(ctx, "s1_lr", None)
+                s1_lr = float(ctx_lr) if ctx_lr is not None else S1_LR_DEFAULT
             cmd = _nextgen_cmd(ctx, spec, mode="single", train_csv=s1_csv,
                                out_dir=s1_out,
-                               extra=["--epochs", "1", "--save-every-minutes", "8"])
+                               extra=["--epochs", str(int(s1_epochs)),
+                                      "--lr", str(float(s1_lr)),
+                                      "--save-every-minutes", "8"])
             if ctx.resume and restore_latest(pkg_dir, "s1", s1_out / "stage1" / "latest"):
                 cmd += ["--resume", str(s1_out / "stage1" / "latest")]
             syncer.set_watches([Watch(s1_out / "stage1",
@@ -735,11 +1017,15 @@ def run_nextgen_stage(ctx: SprintContext, spec: NextGenSpec) -> None:
             log(f"[s15] skipping (best exists: {s15_best})")
         else:
             panels = require_data_file(PANELS_CANDIDATES, ctx.work_dir)
+            s15_extra = ["--epochs", "1", "--val-frac", "0.0",
+                         "--steps-per-epoch", str(spec.s15_steps),
+                         "--init-from", str(s1_best)]
+            # Frozen backbone+single head for set_group stage-1.5 by default,
+            # so group warm-starting cannot corrupt the stage-1 reader.
+            if spec.group_mode == "set_group" and freeze_s15_enabled(ctx):
+                s15_extra.append("--freeze-backbone-s15")
             cmd = _nextgen_cmd(ctx, spec, mode=spec.group_mode, train_csv=panels,
-                               out_dir=s15_out,
-                               extra=["--epochs", "1", "--val-frac", "0.0",
-                                      "--steps-per-epoch", str(spec.s15_steps),
-                                      "--init-from", str(s1_best)])
+                               out_dir=s15_out, extra=s15_extra)
             if ctx.resume and restore_latest(pkg_dir, "s15", s15_out / "stage1" / "latest"):
                 cmd += ["--resume", str(s15_out / "stage1" / "latest")]
             syncer.set_watches([Watch(s15_out / "stage1",
@@ -804,6 +1090,13 @@ def run_nextgen_stage(ctx: SprintContext, spec: NextGenSpec) -> None:
         write_json(pkg_dir / "sprint_config.json",
                    {"stage_slug": spec.slug, "base": spec.base, "kind": spec.kind,
                     "group_mode": spec.group_mode, "profile": ctx.profile.summary(),
+                    "keep_layers": int(spec.keep_layers),
+                    "pool_fractions": list(spec.pool_fractions),
+                    "layers": resolved_layer_indices(spec),
+                    "head_type": getattr(ctx, "head_type", None),
+                    "effective_bs": getattr(ctx, "effective_bs", None),
+                    "boundary_tokens": getattr(ctx, "boundary_tokens", None),
+                    "freeze_s15": freeze_s15_enabled(ctx),
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")})
         syncer.push_now(f"{spec.stage} final (oof_logits, metrics, full_best)")
         if spec.stage in ("gemma4", "qwen27b", "harrier27b"):
@@ -1049,13 +1342,15 @@ def run_clm_stage(ctx: SprintContext, stage: str) -> None:
             except Exception:
                 pass
             clm_max_len = int(getattr(ctx, "clm_max_len", 0) or 384)
-            ext_traj_rows = int(getattr(ctx, "clm_ext_traj_rows", -1))
-            if ext_traj_rows < 0:
-                ext_traj_rows = 16000 if ctx.profile.large else 0
+            # Nonzero by default on every GPU tier (4000 <70 GiB / 12000
+            # >=70 GiB); explicit CLI/env 0 disables external traj rows.
+            ext_traj_rows = resolve_clm_ext_traj_rows(
+                ctx.profile, int(getattr(ctx, "clm_ext_traj_rows", -1)))
+            clm_base = _clm_base_for(ctx)
             ext_traj_npz = final_dir / "ext_traj_scores.npz"
             cmd = [sys.executable, "-m", "ntllm.train_family_clm",
                    "--train", str(parquet), "--family", family,
-                   "--backbone", "Qwen/Qwen3-8B-Base",
+                   "--backbone", str(clm_base),
                    "--output", str(clm_out),
                    "--fold", "final", "--skip-final-score",
                    "--eval-csv", str(train_csv),
@@ -1108,6 +1403,9 @@ def run_clm_stage(ctx: SprintContext, stage: str) -> None:
         if ran_anything:
             write_json(pkg_dir / "sprint_config.json",
                        {"stage_slug": slug, "family": family,
+                        "clm_base": _clm_base_for(ctx),
+                        "clm_ext_traj_rows": int(
+                            getattr(ctx, "clm_ext_traj_rows", -1)),
                         "profile": ctx.profile.summary(),
                         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")})
             syncer.push_now(f"clm-{family} final (adapter, eval_scores, traj_cnn)")
@@ -1151,8 +1449,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="CLM max-len override (0 = train_family_clm default)")
     parser.add_argument("--clm-attr-negatives", type=int, default=-1,
                         help="CLM attr-negatives override (-1 = all candidates)")
-    parser.add_argument("--clm-ext-traj-rows", type=int, default=-1,
-                        help="Prompt-disjoint external rows for Trajectory CNN pretraining (-1 = 16000 on large GPU, 0 on small)")
+    parser.add_argument("--clm-ext-traj-rows", type=int, default=None,
+                        help="Prompt-disjoint external rows for Trajectory CNN pretraining "
+                             "(unset = NTLLM_CLM_EXT_TRAJ_ROWS, else 4000 on <70 GiB GPU / "
+                             "12000 on >=70 GiB; explicit 0 disables)")
+    parser.add_argument("--clm-base", default=None,
+                        help="Family CLM backbone (unset = NTLLM_CLM_BASE, else "
+                             "Qwen/Qwen3-8B-Base; e.g. Qwen/Qwen3-4B-Base)")
+    parser.add_argument("--s1-epochs", type=int, default=None,
+                        help="NextGen Stage-1 epochs (unset = NTLLM_S1_EPOCHS, else "
+                             "2 on large GPU / 1 on small)")
+    parser.add_argument("--s1-lr", type=float, default=None,
+                        help="NextGen Stage-1 lr (unset = NTLLM_S1_LR, else 1e-4)")
+    parser.add_argument("--head-type", default=None,
+                        help="NextGen head type (unset = NTLLM_HEAD_TYPE, else per_layer_v2)")
+    parser.add_argument("--effective-bs", type=int, default=None,
+                        help="NextGen effective batch size (unset = NTLLM_EFFECTIVE_BS, else 16)")
+    parser.add_argument("--boundary-tokens", type=int, default=None,
+                        help="NextGen boundary tokens (unset = NTLLM_BOUNDARY_TOKENS, else 1)")
+    parser.add_argument("--keep-layers", type=int, default=None,
+                        help="NextGen backbone layers to keep (unset = NTLLM_KEEP_LAYERS, "
+                             "else per-stage spec; 0 = all)")
+    parser.add_argument("--pool-fractions", default=None,
+                        help="NextGen layer pool fractions, comma-separated "
+                             "(unset = NTLLM_POOL_FRACTIONS, else per-stage spec)")
+    parser.add_argument("--freeze-s15", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="freeze backbone+single head in Stage-1.5 set_group "
+                             "(default on; NTLLM_FREEZE_S15=0/false/no/off disables; "
+                             "--no-freeze-s15 disables)")
     args = parser.parse_args(argv)
     if args.sync_minutes < 0:
         parser.error("--sync-minutes must be >= 0")
@@ -1160,6 +1485,58 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--clm-epochs/--clm-max-rows/--clm-max-len must be >= 0")
     if args.clm_attr_negatives < -1:
         parser.error("--clm-attr-negatives must be >= -1")
+    if args.clm_ext_traj_rows is not None and args.clm_ext_traj_rows < -1:
+        parser.error("--clm-ext-traj-rows must be >= 0 (or -1 for GPU/env default)")
+    if args.s1_epochs is not None and args.s1_epochs < 0:
+        parser.error("--s1-epochs must be >= 0")
+    if args.effective_bs is not None and args.effective_bs < 0:
+        parser.error("--effective-bs must be >= 0")
+    if args.boundary_tokens is not None and args.boundary_tokens < 0:
+        parser.error("--boundary-tokens must be >= 0")
+    if args.keep_layers is not None and args.keep_layers < 0:
+        parser.error("--keep-layers must be >= 0")
+    # Resolve unset CLI values: env (explicit "0" honoured) > GPU-profile /
+    # per-spec defaults. CLI always wins over env.
+    try:
+        profile = detect_gpu_profile()
+        cli_ext = -1 if args.clm_ext_traj_rows is None else args.clm_ext_traj_rows
+        args.clm_ext_traj_rows = resolve_clm_ext_traj_rows(profile, cli_ext)
+        if args.clm_base is None:
+            args.clm_base = _env_str("NTLLM_CLM_BASE") or DEFAULT_CLM_BASE
+        if args.s1_epochs is None:
+            env_val = _env_int("NTLLM_S1_EPOCHS")
+            args.s1_epochs = int(env_val) if env_val is not None \
+                else int(profile.s1_epochs)
+        if args.s1_lr is None:
+            env_lr = _env_float("NTLLM_S1_LR")
+            args.s1_lr = float(env_lr) if env_lr is not None else S1_LR_DEFAULT
+        if args.head_type is None:
+            args.head_type = _env_str("NTLLM_HEAD_TYPE") or HEAD_TYPE_DEFAULT
+        if args.effective_bs is None:
+            env_bs = _env_int("NTLLM_EFFECTIVE_BS")
+            args.effective_bs = int(env_bs) if env_bs is not None \
+                else EFFECTIVE_BS_DEFAULT
+        if args.boundary_tokens is None:
+            env_bt = _env_int("NTLLM_BOUNDARY_TOKENS")
+            args.boundary_tokens = int(env_bt) if env_bt is not None \
+                else BOUNDARY_TOKENS_DEFAULT
+        if args.keep_layers is None:
+            env_kl = _env_int("NTLLM_KEEP_LAYERS")
+            if env_kl is not None:
+                args.keep_layers = int(env_kl)
+            elif args.stage in NEXTGEN_SPECS:
+                args.keep_layers = int(
+                    resolve_nextgen_spec(NEXTGEN_SPECS[args.stage]).keep_layers)
+        if args.pool_fractions is None and _env_present("NTLLM_POOL_FRACTIONS"):
+            args.pool_fractions = os.environ.get("NTLLM_POOL_FRACTIONS")
+        if args.pool_fractions is None and args.stage in NEXTGEN_SPECS:
+            args.pool_fractions = _format_pool_fractions(
+                resolve_nextgen_spec(NEXTGEN_SPECS[args.stage]).pool_fractions)
+        if args.freeze_s15 is None:
+            args.freeze_s15 = _parse_env_bool(
+                "NTLLM_FREEZE_S15", FREEZE_S15_DEFAULT)
+    except ValueError as exc:
+        parser.error(str(exc))
     return args
 
 
@@ -1174,7 +1551,14 @@ def main(argv: list[str] | None = None) -> None:
                         fresh=args.fresh, clm_epochs=args.clm_epochs,
                         clm_max_rows=args.clm_max_rows, clm_max_len=args.clm_max_len,
                         clm_attr_negatives=args.clm_attr_negatives,
-                        clm_ext_traj_rows=args.clm_ext_traj_rows)
+                        clm_ext_traj_rows=args.clm_ext_traj_rows,
+                        clm_base=args.clm_base, s1_epochs=args.s1_epochs,
+                        s1_lr=args.s1_lr, head_type=args.head_type,
+                        effective_bs=args.effective_bs,
+                        boundary_tokens=args.boundary_tokens,
+                        keep_layers=args.keep_layers,
+                        pool_fractions=args.pool_fractions,
+                        freeze_s15=args.freeze_s15)
     write_json(work_dir / "sprint_config.json",
                {"stage": args.stage, "work_dir": str(work_dir),
                 "kaggle_owner": args.kaggle_owner,
@@ -1183,6 +1567,16 @@ def main(argv: list[str] | None = None) -> None:
                 "clm_epochs": args.clm_epochs, "clm_max_rows": args.clm_max_rows,
                 "clm_max_len": args.clm_max_len,
                 "clm_attr_negatives": args.clm_attr_negatives,
+                "clm_ext_traj_rows": ctx.clm_ext_traj_rows,
+                "clm_base": ctx.clm_base,
+                "s1_epochs": ctx.s1_epochs, "s1_lr": ctx.s1_lr,
+                "head_type": ctx.head_type, "effective_bs": ctx.effective_bs,
+                "boundary_tokens": ctx.boundary_tokens,
+                "keep_layers": ctx.keep_layers,
+                "pool_fractions": (list(ctx.pool_fractions)
+                                   if isinstance(ctx.pool_fractions, tuple)
+                                   else ctx.pool_fractions),
+                "freeze_s15": ctx.freeze_s15,
                 "started_at": time.strftime("%Y-%m-%d %H:%M:%S")})
     log(f"stage={args.stage} work_dir={work_dir} owner={args.kaggle_owner} "
         f"sync={args.sync_minutes:g}min resume={args.resume} fresh={args.fresh}")

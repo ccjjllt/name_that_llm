@@ -1377,12 +1377,16 @@ def fit_clm_tagdiff_head(ext_npz, out_json, *, eval_npz=None,
 
     Uses only valid ``ok`` rows of ``ext_npz`` whose ``model`` label is one
     of the packed ``authors`` (never ``train.csv``); selects ``C`` from
-    ``c_grid`` by prompt-group ``GroupKFold`` OOF NLL on ``ext_npz`` alone
-    (``n_splits=min(5, n_unique_groups)``; a single-group file falls back
+    ``c_grid`` by prompt-group ``GroupKFold`` OOF class-balanced NLL on
+    ``ext_npz`` alone (equal weight per class present: mean NLL within
+    each class, averaged equally across present classes;
+    ``n_splits=min(5, n_unique_groups)``; a single-group file falls back
     to a deterministic row split, since group CV is then impossible).
     Saves a pickle-free JSON head (``authors``, ``mean``, ``scale``,
     normalized ``(K, D)`` ``coef`` aligned to ``authors`` order, ...) to
-    ``out_json`` and returns the summary dict. With ``eval_npz``, also
+    ``out_json`` and returns the summary dict. The summary/JSON carry
+    ``ext_oof_nll`` (unweighted), ``ext_oof_balanced_nll`` and its alias
+    ``balanced_nll`` for the selected ``C``. With ``eval_npz``, also
     writes the sibling ``tagdiff_zero_shot_eval.npz`` and records the
     zero-shot within-family balanced accuracy (file's own ``model``
     labels only) in the returned summary and JSON.
@@ -1422,6 +1426,17 @@ def fit_clm_tagdiff_head(ext_npz, out_json, *, eval_npz=None,
                    for c in np.unique(y_true)]
         return float(np.mean(recalls)) if recalls else float("nan")
 
+    def _class_balanced_nll(logprobs, y_true):
+        # Equal weight per class present in y_true: mean NLL within each
+        # class, then a plain average across those classes.
+        y_true = np.asarray(y_true)
+        if y_true.size == 0:
+            return float("nan")
+        per_row = -np.asarray(logprobs)[np.arange(len(y_true)), y_true]
+        per_class = [float(per_row[y_true == c].mean())
+                     for c in np.unique(y_true)]
+        return float(np.mean(per_class)) if per_class else float("nan")
+
     def _new_lr(C):
         # sklearn >=1.7: lbfgs defaults to multinomial loss for K>2; the
         # removed `multi_class` argument must not be passed.
@@ -1436,7 +1451,7 @@ def fit_clm_tagdiff_head(ext_npz, out_json, *, eval_npz=None,
         perm = np.random.default_rng(0).permutation(idx)
         splits = [(np.setdiff1d(idx, va), np.sort(va))
                   for va in np.array_split(perm, min(5, len(y)))]
-    best_C, best_nll, best_oof = None, None, None
+    best_C, best_balanced_nll, best_oof = None, None, None
     neg_log_k = -math.log(n_classes) if n_classes > 1 else 0.0
     for C in c_grid:
         oof_logp = np.full((len(y), n_classes), neg_log_k, dtype=np.float64)
@@ -1453,9 +1468,11 @@ def fit_clm_tagdiff_head(ext_npz, out_json, *, eval_npz=None,
             probs = np.clip(probs, 1e-15, None)
             probs /= probs.sum(axis=1, keepdims=True)
             oof_logp[va] = np.log(probs)
-        nll = float(-oof_logp[idx, y].mean())
-        if best_nll is None or nll < best_nll:
-            best_C, best_nll, best_oof = C, nll, oof_logp
+        balanced_nll = _class_balanced_nll(oof_logp, y)
+        if best_balanced_nll is None or balanced_nll < best_balanced_nll:
+            best_C, best_balanced_nll, best_oof = C, balanced_nll, oof_logp
+    ext_oof_nll = float(-best_oof[idx, y].mean())
+    ext_oof_balanced_nll = float(_class_balanced_nll(best_oof, y))
     ext_oof_ba = _balanced_accuracy(y, best_oof.argmax(axis=1))
     scaler = StandardScaler().fit(X)
     clf = _new_lr(best_C).fit(scaler.transform(X), y)
@@ -1469,13 +1486,16 @@ def fit_clm_tagdiff_head(ext_npz, out_json, *, eval_npz=None,
         "intercept": intercept.tolist(),
         "best_C": float(best_C),
         "ext_oof_ba": float(ext_oof_ba),
-        "ext_oof_nll": float(best_nll),
+        "ext_oof_nll": float(ext_oof_nll),
+        "ext_oof_balanced_nll": float(ext_oof_balanced_nll),
+        "balanced_nll": float(ext_oof_balanced_nll),
         "n_features": int(X.shape[1]),
         "n_rows_used": int(len(y)),
         "zero_official_train_exposure": True,
     }
     out_path = Path(out_json)
-    zero_shot_metrics, zero_shot_ba, eval_path = None, None, None
+    zero_shot_metrics, zero_shot_ba, zero_shot_balanced, eval_path = \
+        None, None, None, None
     if eval_npz is not None:
         logprobs, probs, ok_eval = predict_clm_tagdiff_head(eval_npz, payload)
         eval_packed = _coerce_clm_data(eval_npz)
@@ -1494,13 +1514,19 @@ def fit_clm_tagdiff_head(ext_npz, out_json, *, eval_npz=None,
                     y_eval[labelled_ok], probs[labelled_ok].argmax(axis=1))
                 zero_shot_nll = float(
                     -logprobs[labelled_ok, y_eval[labelled_ok]].mean())
+                zero_shot_balanced = _class_balanced_nll(
+                    logprobs[labelled_ok], y_eval[labelled_ok])
                 zero_shot_metrics = {
                     "balanced_accuracy": float(zero_shot_ba),
                     "nll": zero_shot_nll,
+                    "balanced_nll": float(zero_shot_balanced),
                     "n_eval": int(len(ok_eval)),
                     "n_labelled_ok": int(labelled_ok.sum()),
                 }
                 arrays["zero_shot_nll"] = np.asarray(zero_shot_nll)
+                arrays["zero_shot_balanced_nll"] = np.asarray(
+                    float(zero_shot_balanced))
+                arrays["balanced_nll"] = np.asarray(float(zero_shot_balanced))
             ba_value = float(zero_shot_ba) if zero_shot_ba is not None else float("nan")
             arrays["y"] = y_eval
             arrays["ba"] = np.asarray(ba_value)
@@ -1513,6 +1539,10 @@ def fit_clm_tagdiff_head(ext_npz, out_json, *, eval_npz=None,
         payload["zero_shot_metrics"] = zero_shot_metrics
         payload["zero_shot_ba"] = (
             float(zero_shot_ba) if zero_shot_ba is not None else None)
+        payload["zero_shot_balanced_nll"] = (
+            float(zero_shot_balanced) if zero_shot_balanced is not None else None)
+        payload["zero_shot_nll"] = (
+            float(zero_shot_metrics["nll"]) if zero_shot_metrics else None)
         payload["zero_shot_eval_path"] = str(eval_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2) + "\n")

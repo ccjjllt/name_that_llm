@@ -1289,8 +1289,9 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
             expect_outs.append(outd / f"{full_dir.name}.npz")
         if not all(p.exists() for p in expect_outs):
             bn_low = str(cfg_ng.get("backbone", key)).lower()
+            # Word-boundary size match: "14b" must never classify as small 4B.
             is_small_fp16 = (str(cfg_ng.get("quant", "")).lower() == "none"
-                             and any(t in bn_low for t in ("1.7b", "3b", "4b")))
+                             and re.search(r'(?<![0-9])(1\.7|3|4)b(?![0-9])', bn_low) is not None)
             ng_quant = "none" if is_small_fp16 else "nf4"
             ckpts = [str(ckpt_dir)] + ([str(full_dir)] if full_dir is not None else [])
             cmd = [sys.executable, "-m", "ntllm.infer_nextgen_reader", "--input", str(test_csv),
@@ -1298,6 +1299,10 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
                    "--quant", ng_quant, "--dtype", "fp16",
                    "--out-dir", str(outd), "--local-files-only",
                    "--deadline-s", str(max(60.0, remaining_s() - RESERVE_S))]
+            _large_hay = " ".join([bn_low, str(base_dir).lower(), str(ckpt_dir).lower()])
+            if re.search(r'(?<![0-9])(27|31|32)b(?![0-9])', _large_hay) \
+                    or re.search(r'(?<![A-Za-z0-9])q(27|31|32)(?![0-9])', _large_hay):
+                cmd += ["--layout", "split"]
             if cfg_ng.get("mode") in ("set_group", "causal_group") and (SCRATCH / "test_groups.csv").exists():
                 cmd += ["--groups-csv", str(SCRATCH / "test_groups.csv")]
             run_cmd(cmd, expect_outs, cap_s=5400)
@@ -1520,11 +1525,15 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
             or pb_train_path is None or segrun_src is None or not flash_segs \
             or tokenizer_json is None or not has_time(900):
         log("stage4", status="skipped-missing-assets", **missing); return cur_oof, cur_test
-    # Candidate rows: topk=3 covering GLM cols + Fable; Kimi col too if attached.
+    # Candidate rows: topk=3 covering GLM cols + Fable; Kimi topk=4 (or env) too if attached
+    # so every Kimi-routed row has matched GLM-5.3 likelihood features for the 4-feat fusion.
     cand_cols = [IDX["glm-5.3"], IDX["glm-5.3-flash"], IDX["claude-fable-5"]]
+    kimi_topk = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "4")))
+    cand_set = set(_topk_rows(cur_test, cand_cols, k=3).tolist())
     if kimi_attached:
         cand_cols.append(KIMI_COL)
-    cand = _topk_rows(cur_test, cand_cols, k=3)
+        cand_set.update(_topk_rows(cur_test, [KIMI_COL], k=kimi_topk).tolist())
+    cand = np.array(sorted(cand_set), dtype=np.int64)
     priority = cur_test[:, cand_cols].max(axis=1)
     tok, est = None, {}
     try:
@@ -1696,10 +1705,14 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
             cur_test = cur_test.copy()
             cur_test[m] = F["apply_hierarchical_cnn_gbw"](
                 cur_test[m], ctest, bt_t, family_cols=FAM_ALL, glm_cols=([9], [10]))
-            cur_oof = F["apply_hierarchical_cnn_gbw"](
-                cur_oof, coof, bt_t, family_cols=FAM_ALL, glm_cols=([9], [10]))
+            # Strict OOF (P0): train track takes the fitter's prompt-grouped
+            # cross-fitted log-probs (_boof), never the full-fit beta
+            # applied back to train rows. Test rows keep the exact
+            # full-fit bt_t application above.
+            cur_oof = np.asarray(_boof, dtype=np.float64)
             write_submission(test_ids, cur_test, f"stage4-cnn-{kind}")
-            log("stage4", cnn=kind, beta=round(float(beta[pos]), 4), matched=len(matched))
+            log("stage4", cnn=kind, beta=round(float(beta[pos]), 4), matched=len(matched),
+                strict_oof=True)
     except Exception as exc:
         log("stage4", status="cnn-failed", err=repr(exc)[:160])
 
@@ -1713,12 +1726,17 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
             if kimi_stage is None or kimi_prefix is None or fusion_path is None:
                 log("stage4", status="kimi-skipped-missing-assets")
             else:
-                cand_k = _topk_rows(cur_test, [KIMI_COL], k=3).tolist()
+                kimi_topk_use = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "4")))
+                # Cap at 136k tokens (< 2 GPUs x 70k group_tokens = 140k) so Kimi INT3
+                # ALWAYS finishes in 1 single pass over the 1.19 TB weights while expanding
+                # true Kimi-K3 coverage from 80.0% (top3) -> ~92% (top4).
+                kimi_tok_cap = int(os.environ.get("NTLLM_KIMI_TOK_CAP", "136000"))
+                cand_k = _topk_rows(cur_test, [KIMI_COL], k=kimi_topk_use).tolist()
                 prio_k = {i: float(cur_test[i, KIMI_COL]) for i in cand_k}
                 total_k, sel_k = 0, []
                 for i in sorted(cand_k, key=lambda i: -prio_k[i]):
                     e = est.get(i, max(1, min(512, len(texts[i]) // 4)))
-                    if total_k + e > 184_000:
+                    if total_k + e > kimi_tok_cap:
                         continue
                     sel_k.append(i); total_k += e
                 sel_k.sort()
@@ -2557,28 +2575,33 @@ def _discover_clm_packages() -> list[dict]:
     seen_dirs: set[str] = set()
     for fam in ("gemini", "claude", "gpt"):
         for prefix in ("ntl-clm", "ntl-clm17b"):
-            slug = f"{prefix}-{fam}-dec2026"
-            adapters = [p for p in index_files()
-                        if p.name == "clm_adapter.safetensors" and slug in str(p).lower()]
+            # Match ntl-clm-{fam}-dec2026, ntl-clm-{fam}-v2-dec2026, ntl-clm-{fam}-4b-dec2026, etc.
+            pat = re.compile(rf"{re.escape(prefix)}-{fam}(?:-[a-z0-9]+)?-dec2026")
+            adapters = sorted(
+                (p for p in index_files()
+                 if p.name == "clm_adapter.safetensors" and pat.search(str(p).lower())),
+                key=lambda p: (0 if "-v2-" in str(p).lower() else 1, str(p)),
+            )
             if not adapters:
                 continue
             adapter_dir = adapters[0].parent
             if str(adapter_dir) in seen_dirs:
                 continue
             seen_dirs.add(str(adapter_dir))
+            matched_slug = pat.search(str(adapter_dir).lower()).group(0)
             roots = [adapter_dir.parent, adapter_dir]
             eval_npz = next((r / "eval_scores.npz" for r in roots
                              if (r / "eval_scores.npz").is_file()), None)
             if eval_npz is None:
                 cand = [p for p in index_files()
-                        if p.name == "eval_scores.npz" and slug in str(p).lower()]
+                        if p.name == "eval_scores.npz" and matched_slug in str(p).lower()]
                 eval_npz = cand[0] if cand else None
             traj_dir = next((r / "traj_cnn" for r in roots
                              if (r / "traj_cnn" / "oof.npz").is_file()), None)
             if traj_dir is None:
                 cand = [p.parent for p in index_files()
                         if p.name == "oof.npz" and p.parent.name == "traj_cnn"
-                        and slug in str(p).lower()]
+                        and matched_slug in str(p).lower()]
                 traj_dir = cand[0] if cand else None
             backbone_name = ""
             cfg_p = adapter_dir / "clm_config.json"
@@ -2601,10 +2624,10 @@ def _resolve_clm_base_and_quant(backbone_name: str, tag: str) -> tuple[Path | No
                 or find_model_dir(["qwen3", "1.7b"])
                 or base_for(["1.7b-base"], ["1.7b"]))
         return base, "none"
-    if "4b" in bn:
-        return base_for(["4b-base"], ["qwen-3", "4b"], ["4b"]), "none"
-    if "14b" in bn:
+    if re.search(r"(?<![0-9])14b(?![0-9])", bn):
         return base_for(["14b-base"], ["qwen-3", "14b"], ["14b"]), "nf4"
+    if re.search(r"(?<![0-9])4b(?![0-9])", bn):
+        return base_for(["4b-base"], ["qwen-3", "4b"], ["4b"]), "none"
     base8 = (find_model_dir(["qwen3", "8b", "base"])
              or base_for(["8b-base"], ["qwen-3", "8b"], ["8b"]))
     return base8, "nf4"
