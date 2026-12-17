@@ -2777,7 +2777,7 @@ def _resolve_clm_base_and_quant(backbone_name: str, tag: str) -> tuple[Path | No
         base = (find_model_dir(["gemma-4", "e4b"])
                 or find_model_dir(["gemma-4-e4b"])
                 or base_for(["gemma-4-e4b"], ["gemma-4", "e4b"], ["gemma4", "e4b"]))
-        return base, "nf4"
+        return base, "none"
     if "gemma-4-e2b" in bn or "g4e2b" in bn or ("gemma" in bn and "e2b" in bn):
         base = (find_model_dir(["gemma-4", "e2b"])
                 or find_model_dir(["gemma-4-e2b"])

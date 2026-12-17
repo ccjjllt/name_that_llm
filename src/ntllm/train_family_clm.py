@@ -569,7 +569,13 @@ class FamilyCLM(nn.Module):
                 [torch.zeros((input_ids.shape[0], prefix.shape[1]),
                              device=input_ids.device, dtype=input_ids.dtype),
                  input_ids], dim=1)
-            ple = text_lm.get_per_layer_inputs(ple_ids)
+            ple_mod = getattr(text_lm, "embed_tokens_per_layer", None)
+            ple_w = getattr(ple_mod, "weight", None)
+            if ple_w is not None and ple_w.device.type == "cpu":
+                ple = text_lm.get_per_layer_inputs(ple_ids.to("cpu")).to(
+                    device=embeds.device, dtype=embeds.dtype, non_blocking=True)
+            else:
+                ple = text_lm.get_per_layer_inputs(ple_ids)
             if ple is not None:
                 ple = ple.clone()
                 ple[:, :prefix.shape[1]] = 0
@@ -662,7 +668,7 @@ class FamilyCLM(nn.Module):
                 if total_gib < 22.0:
                     tok_cap = 2048 if vocab_sz <= 180000 else 1024
                 else:
-                    tok_cap = 8192 if vocab_sz <= 180000 else 4096
+                    tok_cap = 8192 if vocab_sz <= 180000 else 2048
                 chunk = max(1, min(chunk, tok_cap // max(1, int(ids_e.shape[1]))))
             except Exception:
                 pass
@@ -1591,7 +1597,28 @@ def build_family_clm(backbone_name, candidates, *, device="auto", dtype_name="bf
         backbone.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False})
     if quant != "nf4":
-        model.to(dev)
+        ple_mode = os.environ.get("NTLLM_PLE_CPU", "auto").strip().lower()
+        ple_mod = getattr(text_lm, "embed_tokens_per_layer", None) if text_lm is not None else None
+        keep_ple_cpu = False
+        if ple_mod is not None and dev.type == "cuda":
+            if ple_mode in ("1", "true", "yes"):
+                keep_ple_cpu = True
+            elif ple_mode == "auto":
+                try:
+                    total_gib = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+                    keep_ple_cpu = total_gib < 24.0
+                except Exception:
+                    keep_ple_cpu = False
+        if keep_ple_cpu:
+            # Keep 5.8 GB Gemma-4 per-layer embedding lookup on CPU so unquantized FP16
+            # fits comfortably in ~10.8 GB on a single 15 GiB T4 with bit-exact outputs.
+            text_lm.embed_tokens_per_layer = nn.Identity()
+            model.to(dev)
+            text_lm.embed_tokens_per_layer = ple_mod.to("cpu")
+            print("[clm] Gemma-4 embed_tokens_per_layer kept on CPU (bit-exact FP16 T4 fit)",
+                  flush=True)
+        else:
+            model.to(dev)
     return model
 
 
