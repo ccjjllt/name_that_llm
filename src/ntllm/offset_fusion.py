@@ -2246,3 +2246,160 @@ def crossfit_joint_family_experts(base_lp, channels, y, prompts, family_cols,
             "beta": full["b"],
             "oof_nll": _multi_mean_nll(oof_lp, codes, w_full),
             "base_nll": float(base_nll)}
+
+
+# ----------------------------------------------------------------------
+# 1-DOF Binary-Branch Mass-Preserving Cross-Family Offset (Codex B*)
+# ----------------------------------------------------------------------
+def binary_branch_route_mask(base_lp, branch_a, branch_b, mode="narrow", topk=2):
+    """Deterministic frozen routing mask for binary-branch offset ``B*``.
+
+    ``branch_a`` and ``branch_b`` are disjoint class-column sequences (e.g.
+    ``[0]`` for Fable-5 vs ``[9, 10]`` for GLM-5.3/Flash).
+    - ``mode="narrow"`` (Codex preferred): True iff Top-``topk`` (stable
+      descending sort) contains at least one column from ``branch_a`` AND at
+      least one column from ``branch_b`` (for ``topk=2``, exact cross-branch
+      Top-2 collision).
+    - ``mode="wide"``: True iff Top-``topk`` intersects ``branch_a | branch_b``.
+    """
+    scores = np.asarray(base_lp, dtype=np.float64)
+    if scores.ndim != 2:
+        raise ValueError("base_lp must be a 2-D (n, C) array")
+    n, C = scores.shape
+    a_cols = np.asarray([int(c) for c in branch_a], dtype=np.int64)
+    b_cols = np.asarray([int(c) for c in branch_b], dtype=np.int64)
+    if a_cols.size == 0 or b_cols.size == 0:
+        raise ValueError("branch_a and branch_b must be non-empty")
+    if set(a_cols.tolist()) & set(b_cols.tolist()):
+        raise ValueError("branch_a and branch_b must be disjoint")
+    top = np.argsort(-scores, axis=1, kind="stable")[:, :int(topk)]
+    hit_a = np.isin(top, a_cols).any(axis=1)
+    hit_b = np.isin(top, b_cols).any(axis=1)
+    if mode == "narrow":
+        return hit_a & hit_b
+    if mode == "wide":
+        return hit_a | hit_b
+    raise ValueError(f"mode must be 'narrow' or 'wide', got {mode!r}")
+
+
+def _binary_branch_ratios(base_logp, expert_lp, a_cols, b_cols):
+    """Base log-odds ``r0``, expert log-odds ``re``, and finite expert mask."""
+    la_0 = logsumexp(base_logp[:, a_cols], axis=1)
+    lb_0 = logsumexp(base_logp[:, b_cols], axis=1)
+    r0 = la_0 - lb_0
+    sub_a = expert_lp[:, a_cols]
+    sub_b = expert_lp[:, b_cols]
+    fin = np.isfinite(sub_a).all(axis=1) & np.isfinite(sub_b).all(axis=1)
+    re = np.zeros_like(r0)
+    if fin.any():
+        re[fin] = logsumexp(sub_a[fin], axis=1) - logsumexp(sub_b[fin], axis=1)
+    return r0, re, fin
+
+
+def _binary_branch_apply(base_logp, r0, re, active, a_cols, b_cols, s0, se, beta):
+    """Exact branch-odds update preserving total branch mass and intra-branch ratios."""
+    out = np.array(base_logp, dtype=np.float64, copy=True)
+    beta_f = float(beta)
+    if beta_f == 0.0 or float(se) <= 1e-12 or not np.any(active):
+        return out
+    idx = np.flatnonzero(active)
+    la_0 = logsumexp(base_logp[np.ix_(idx, a_cols)], axis=1)
+    lb_0 = logsumexp(base_logp[np.ix_(idx, b_cols)], axis=1)
+    log_m = np.logaddexp(la_0, lb_0)
+    d = (float(s0) / float(se)) * re[idx] - r0[idx]
+    r_new = r0[idx] + beta_f * d
+    # log(sigmoid(r_new)) = -softplus(-r_new), log(1 - sigmoid(r_new)) = -softplus(r_new)
+    log_pa = log_m - np.logaddexp(0.0, -r_new)
+    log_pb = log_m - np.logaddexp(0.0, r_new)
+    out[np.ix_(idx, a_cols)] = (
+        base_logp[np.ix_(idx, a_cols)] - la_0[:, None] + log_pa[:, None])
+    out[np.ix_(idx, b_cols)] = (
+        base_logp[np.ix_(idx, b_cols)] - lb_0[:, None] + log_pb[:, None])
+    return out
+
+
+def _binary_branch_fit_core(base_logp, expert_lp, codes, w, a_cols, b_cols,
+                            route_mode, topk, l2):
+    mask = binary_branch_route_mask(base_logp, a_cols, b_cols,
+                                    mode=route_mode, topk=topk)
+    r0, re, fin = _binary_branch_ratios(base_logp, expert_lp, a_cols, b_cols)
+    active = mask & fin
+    if active.any() and float(w[active].sum()) > 0.0:
+        wv = w[active]
+        s0 = float(np.sqrt(float(np.sum(wv * (r0[active] ** 2))) / float(wv.sum())))
+        se = float(np.sqrt(float(np.sum(wv * (re[active] ** 2))) / float(wv.sum())))
+    else:
+        s0 = se = 0.0
+    beta = 0.0
+    rows = np.arange(codes.size)
+    if active.any() and se > 1e-12:
+        l2_f = float(l2)
+        def obj(x):
+            b = float(x[0])
+            lp = _binary_branch_apply(base_logp, r0, re, active, a_cols, b_cols, s0, se, b)
+            return float(-(w @ lp[rows, codes]) + l2_f * (b ** 2))
+        res = minimize(obj, np.array([0.0]), method="L-BFGS-B",
+                       bounds=[(0.0, 1.0)], options={"maxiter": 200, "ftol": 1e-12})
+        beta = float(np.clip(res.x[0], 0.0, 1.0))
+    oof_lp = _binary_branch_apply(base_logp, r0, re, active, a_cols, b_cols, s0, se, beta)
+    return {"beta": beta, "s0": s0, "se": se, "n_active": int(active.sum()),
+            "oof_lp": oof_lp}
+
+
+def apply_binary_branch_offset(base_lp, expert_lp, fit):
+    """Apply a fitted 1-DOF binary-branch ``B*`` offset to new rows."""
+    base_logp = _joint_parse_base(base_lp)
+    exp_arr = np.asarray(expert_lp, dtype=np.float64)
+    if exp_arr.shape != base_logp.shape:
+        raise ValueError(f"expert_lp shape {exp_arr.shape} != base_lp {base_logp.shape}")
+    a_cols = np.asarray(fit["branch_a"], dtype=np.int64)
+    b_cols = np.asarray(fit["branch_b"], dtype=np.int64)
+    mask = binary_branch_route_mask(base_logp, a_cols, b_cols,
+                                    mode=fit.get("route_mode", "narrow"),
+                                    topk=int(fit.get("topk", 2)))
+    r0, re, fin = _binary_branch_ratios(base_logp, exp_arr, a_cols, b_cols)
+    return _binary_branch_apply(base_logp, r0, re, mask & fin, a_cols, b_cols,
+                                float(fit["s0"]), float(fit["se"]), float(fit["beta"]))
+
+
+def crossfit_binary_branch_offset(base_lp, expert_lp, y, prompts,
+                                  branch_a, branch_b, *, route_mode="narrow",
+                                  topk=2, l2=5.0, n_splits=5,
+                                  class_balanced=True):
+    """Strict prompt-grouped 5-fold cross-fitting of Codex 1-DOF ``B*`` offset."""
+    base_logp = _joint_parse_base(base_lp)
+    n, C = base_logp.shape
+    exp_arr = np.asarray(expert_lp, dtype=np.float64)
+    if exp_arr.shape != (n, C):
+        raise ValueError(f"expert_lp shape {exp_arr.shape} != base_lp {(n, C)}")
+    codes = _encode_y(y, C)
+    a_cols = np.asarray([int(c) for c in branch_a], dtype=np.int64)
+    b_cols = np.asarray([int(c) for c in branch_b], dtype=np.int64)
+    w_full = _balanced_weights(codes, C, bool(class_balanced))
+    full = _binary_branch_fit_core(base_logp, exp_arr, codes, w_full,
+                                   a_cols, b_cols, route_mode, topk, l2)
+    full_fit = {"beta": float(full["beta"]), "s0": float(full["s0"]),
+                "se": float(full["se"]), "branch_a": a_cols.tolist(),
+                "branch_b": b_cols.tolist(), "route_mode": str(route_mode),
+                "topk": int(topk), "l2": float(l2),
+                "n_active": int(full["n_active"])}
+    base_nll = _multi_mean_nll(base_logp, codes, w_full)
+    folds = _group_folds(prompts, n, int(n_splits)) if prompts is not None else []
+    if not folds:
+        return {"oof_lp": full["oof_lp"], "fit": full_fit, "beta": full["beta"],
+                "fold_betas": [], "oof_nll": _multi_mean_nll(full["oof_lp"], codes, w_full),
+                "base_nll": float(base_nll)}
+    oof_lp = np.empty_like(full["oof_lp"])
+    fold_betas = []
+    for train_idx, test_idx in folds:
+        tr, te = np.asarray(train_idx), np.asarray(test_idx)
+        w_tr = _balanced_weights(codes[tr], C, bool(class_balanced))
+        core_tr = _binary_branch_fit_core(base_logp[tr], exp_arr[tr], codes[tr], w_tr,
+                                          a_cols, b_cols, route_mode, topk, l2)
+        fit_tr = dict(full_fit, beta=core_tr["beta"], s0=core_tr["s0"], se=core_tr["se"])
+        oof_lp[te] = apply_binary_branch_offset(base_logp[te], exp_arr[te], fit_tr)
+        fold_betas.append(float(core_tr["beta"]))
+    return {"oof_lp": oof_lp, "fit": full_fit, "beta": float(full["beta"]),
+            "fold_betas": fold_betas,
+            "oof_nll": _multi_mean_nll(oof_lp, codes, w_full),
+            "base_nll": float(base_nll)}

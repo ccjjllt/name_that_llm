@@ -652,6 +652,20 @@ class FamilyCLM(nn.Module):
         if not per_token:
             return self._score_chunk(ids_e, mask_e, len_e, auth_e, False)
         chunk = max(1, int(self.config.infer_chunk_rows))
+        if ids_e.is_cuda:
+            try:
+                cfg_obj = getattr(self.backbone, "config", None)
+                text_cfg = getattr(cfg_obj, "text_config", cfg_obj)
+                vocab_sz = int(getattr(text_cfg, "vocab_size", 0) or 152000)
+                total_gib = torch.cuda.get_device_properties(ids_e.device).total_memory / (1024 ** 3)
+                # Bound [chunk, T, vocab] fp16 logits safely on 15 GiB T4s (incl. 262k Gemma-4).
+                if total_gib < 22.0:
+                    tok_cap = 2048 if vocab_sz <= 180000 else 1024
+                else:
+                    tok_cap = 8192 if vocab_sz <= 180000 else 4096
+                chunk = max(1, min(chunk, tok_cap // max(1, int(ids_e.shape[1]))))
+            except Exception:
+                pass
         ell_parts, lp_all, ent_all, top1_all = [], [], [], []
         with torch.no_grad():
             for s in range(0, ids_e.shape[0], chunk):
