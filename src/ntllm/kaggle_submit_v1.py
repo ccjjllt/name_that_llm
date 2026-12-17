@@ -3042,6 +3042,151 @@ def _score_clm_rows(adapter_dir: Path, base_dir: Path, fam_cols, texts_rows, row
         return None, [], []
     return np.concatenate(ll_parts, axis=0), chunk_dicts, scored
 
+
+def _pack_clm_chunks_single(chunk_dicts, scored) -> dict:
+    """Concatenate chunk_dicts (identical author order) into one packed CLM dict."""
+    if not chunk_dicts:
+        raise ValueError("empty chunk_dicts")
+    ll = np.concatenate([np.asarray(d["ll"], dtype=np.float32) for d in chunk_dicts], axis=0)
+    ntok = np.concatenate([np.asarray(d["n_tok"], dtype=np.int32).ravel() for d in chunk_dicts], axis=0)
+    lp_parts, ent_parts, top_parts, off_parts = [], [], [], [np.zeros(1, dtype=np.int64)]
+    cur = 0
+    for d in chunk_dicts:
+        offs = np.asarray(d["traj_offsets"], dtype=np.int64).ravel()
+        off_parts.append(offs[1:] + cur)
+        cur = int(off_parts[-1][-1])
+        lp_parts.append(np.asarray(d["traj_lp"], dtype=np.float16).ravel())
+        ent_parts.append(np.asarray(d["traj_ent"], dtype=np.float16).ravel())
+        top_parts.append(np.asarray(d["traj_top1"], dtype=np.float16).ravel())
+    empty16 = np.empty(0, dtype=np.float16)
+    return {
+        "ll": ll,
+        "n_tok": ntok,
+        "traj_offsets": np.concatenate(off_parts).astype(np.int64),
+        "traj_lp": np.concatenate(lp_parts) if lp_parts else empty16,
+        "traj_ent": np.concatenate(ent_parts) if ent_parts else empty16,
+        "traj_top1": np.concatenate(top_parts) if top_parts else empty16,
+        "authors": np.asarray(chunk_dicts[0]["authors"]),
+        "scored": np.asarray(scored, dtype=np.int64).ravel(),
+    }
+
+
+def _run_clm_worker_from_spec(spec_path: Path, out_npz: Path) -> None:
+    """Isolated subprocess entry point for single-GPU CLM scoring (2xT4 parallel Stage-5b)."""
+    global START, HARD_BUDGET_S
+    spec = json.loads(Path(spec_path).read_text())
+    budget_s = float(spec.get("budget_s", 3600.0))
+    START = time.monotonic()
+    HARD_BUDGET_S = max(600.0, budget_s + RESERVE_S)
+    texts_rows = json.loads(Path(spec["texts_file"]).read_text())
+    ll_test, chunk_dicts, scored = _score_clm_rows(
+        Path(spec["adapter_dir"]), Path(spec["base_dir"]),
+        [int(c) for c in spec["fam_cols"]],
+        texts_rows, [int(r) for r in spec["row_order"]],
+        quant=str(spec.get("quant", "nf4")),
+    )
+    if ll_test is None or not chunk_dicts or not scored:
+        log("stage5b-worker", tag=spec.get("tag", "?"), status="no-scores")
+        return
+    packed = _pack_clm_chunks_single(chunk_dicts, scored)
+    out_npz = Path(out_npz)
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_npz.with_suffix(".tmp.npz")
+    np.savez(tmp, **packed)
+    os.replace(tmp, out_npz)
+    log("stage5b-worker", tag=spec.get("tag", "?"), status="ok",
+        scored=int(len(scored)), quant=spec.get("quant", "nf4"))
+
+
+def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str]) -> dict[int, tuple]:
+    """Score multiple single-T4 CLM jobs across 2 GPUs in isolated subprocesses.
+
+    Returns ``{job_idx: (ll_test, [packed_dict], scored_list)}`` for every job
+    that completes cleanly. Uses LPT ordering (slowest/NF4/largest first) so
+    both T4s finish together with 100% OS-level VRAM reclamation per job.
+    """
+    import concurrent.futures
+    import queue
+
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    texts_file = SCRATCH / "stage5b_parallel_texts.json"
+    texts_file.write_text(json.dumps(texts_rows))
+    gpu_q: queue.Queue[int] = queue.Queue()
+    gpu_q.put(0); gpu_q.put(1)
+
+    py_paths = []
+    src_dir = find_ntllm_src()
+    if src_dir is not None:
+        py_paths.append(str(src_dir))
+    for sp in sys.path:
+        if sp and sp not in py_paths:
+            py_paths.append(sp)
+    base_pypath = os.pathsep.join(py_paths)
+
+    def _job_cost(j: dict) -> tuple[int, int]:
+        is_heavy = 1 if ("gemma" in str(j["tag"]).lower() or j["clm_quant"] == "nf4") else 0
+        return (is_heavy, len(j["order"]) * len(j["fam_cols"]))
+
+    ordered = sorted(run_jobs, key=_job_cost, reverse=True)
+    results: dict[int, tuple] = {}
+
+    def _run_one(j: dict):
+        gid = gpu_q.get()
+        try:
+            if not has_time(300):
+                log("stage5b-par", tag=j["tag"], gpu=gid, status="budget-skip")
+                return j["idx"], None
+            jtag = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(j["tag"]))
+            spec_p = SCRATCH / f"clm_par_{j['idx']}_{jtag}.json"
+            out_p = SCRATCH / f"clm_par_{j['idx']}_{jtag}.npz"
+            rem_budget = max(300.0, remaining_s() - RESERVE_S - 180.0)
+            spec = {
+                "tag": j["tag"],
+                "adapter_dir": str(j["pkg"]["adapter_dir"]),
+                "base_dir": str(j["base_dir"]),
+                "fam_cols": [int(c) for c in j["fam_cols"]],
+                "texts_file": str(texts_file),
+                "row_order": [int(r) for r in j["order"].tolist()],
+                "quant": str(j["clm_quant"]),
+                "budget_s": rem_budget,
+            }
+            spec_p.write_text(json.dumps(spec))
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = str(gid)
+            env["PYTHONPATH"] = base_pypath
+            cmd = [sys.executable, "-u", "-m", "ntllm.kaggle_submit_v1",
+                   "--clm-worker-spec", str(spec_p), "--clm-worker-out", str(out_p)]
+            log("stage5b-par", tag=j["tag"], gpu=gid, status="launch",
+                rows=len(j["order"]), quant=j["clm_quant"])
+            t0 = time.monotonic()
+            proc = subprocess.run(cmd, env=env, timeout=max(360.0, rem_budget + 180.0))
+            el = time.monotonic() - t0
+            if proc.returncode != 0 or not out_p.is_file():
+                log("stage5b-par", tag=j["tag"], gpu=gid, status="worker-failed",
+                    rc=proc.returncode, elapsed_s=round(el, 1))
+                return j["idx"], None
+            with np.load(out_p, allow_pickle=True) as z:
+                packed = {k: z[k] for k in z.files if k != "scored"}
+                scored_l = [int(r) for r in np.asarray(z["scored"], dtype=np.int64).ravel().tolist()]
+            ll_arr = np.asarray(packed["ll"], dtype=np.float64)
+            log("stage5b-par", tag=j["tag"], gpu=gid, status="done",
+                scored=len(scored_l), elapsed_s=round(el, 1))
+            return j["idx"], (ll_arr, [packed], scored_l)
+        except Exception as exc:
+            log("stage5b-par", tag=j["tag"], gpu=gid, status="exception",
+                err=repr(exc)[:160])
+            return j["idx"], None
+        finally:
+            gpu_q.put(gid)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_run_one, j) for j in ordered]
+        for fut in concurrent.futures.as_completed(futs):
+            idx_k, res_v = fut.result()
+            if res_v is not None:
+                results[idx_k] = res_v
+    return results
+
 def _traj_cnn_test_block(F, traj_dir: Path | None, chunk_dicts, fam_cols):
     """Ensemble-mean Traj-CNN family log-probs [m,K] (cols 1..K) for scored rows."""
     if traj_dir is None or not chunk_dicts:
@@ -3474,7 +3619,8 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
         cur[fill] = blk[fill]
         dst[np.ix_(rows_arr, list(cols))] = cur
 
-    for pkg in pkgs:
+    prep_jobs: list[dict] = []
+    for pkg_idx, pkg in enumerate(pkgs):
         fam = pkg["family"]; fam_cols = CLM_FAM_COLS[fam]
         tag = pkg.get("tag", fam)
         base_dir, clm_quant = _resolve_clm_base_and_quant(pkg.get("backbone", ""), tag)
@@ -3508,17 +3654,48 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                     log("stage5b", family=tag, status="joint-train-collect-failed",
                         err=repr(exc)[:140])
             delta_oof = ll_oof - ll_oof.mean(axis=1, keepdims=True)
-            # Routing parity: when the joint fusion will run, route by
-            # the frozen pre-ATLAS joint bases so mask_oof, the scored
-            # test rows, and _joint_topk_mask(joint_base_*, topk=2)
-            # inside _apply_joint_family_fusion coincide exactly.  The
-            # sequential fallback still fits/applies on cur_oof (and
-            # cur_test below); only the routing-mask source changes.
-            # Without joint collection routing stays sequential.
             route_oof_src = joint_base_oof if collect_joint else cur_oof
             route_test_src = joint_base_test if collect_joint else cur_test
             mask_oof = np.zeros(len(train_ids), dtype=bool)
             mask_oof[_topk_rows(route_oof_src, fam_cols, k=2)] = True
+            routed_test = _topk_rows(route_test_src, fam_cols, k=2)
+            if len(routed_test) == 0 or base_dir is None or not has_time(600):
+                log("stage5b", family=tag, status="skipped-test-scoring",
+                    routed_test=int(len(routed_test)), base=bool(base_dir),
+                    backbone=pkg.get("backbone", ""))
+                continue
+            order = routed_test[np.argsort(-route_test_src[np.ix_(routed_test, fam_cols)].max(axis=1))]
+            prep_jobs.append({
+                "idx": pkg_idx, "pkg": pkg, "fam": fam, "fam_cols": fam_cols,
+                "tag": tag, "base_dir": base_dir, "clm_quant": clm_quant,
+                "eval_ids": eval_ids, "td_head": td_head, "delta_oof": delta_oof,
+                "mask_oof": mask_oof, "order": order,
+            })
+        except Exception as exc:
+            log("stage5b", family=tag, status="prep-failed", err=repr(exc)[:180])
+
+    n_gpu_clm = 0
+    try:
+        import torch as _t_clm
+        n_gpu_clm = int(_t_clm.cuda.device_count()) if _t_clm.cuda.is_available() else 0
+    except Exception:
+        n_gpu_clm = 0
+    use_par_2gpu = (
+        n_gpu_clm >= 2 and len(prep_jobs) >= 2
+        and os.environ.get("NTLLM_CLM_PARALLEL_2GPU", "1") == "1"
+    )
+    par_results: dict[int, tuple] = {}
+    if use_par_2gpu:
+        log("stage5b", status="parallel-2gpu-dispatch", jobs=[j["tag"] for j in prep_jobs],
+            n_gpu=n_gpu_clm)
+        par_results = _score_clm_jobs_parallel_2gpu(prep_jobs, texts_rows)
+
+    for j in prep_jobs:
+        pkg = j["pkg"]; fam = j["fam"]; fam_cols = j["fam_cols"]
+        tag = j["tag"]; base_dir = j["base_dir"]; clm_quant = j["clm_quant"]
+        eval_ids = j["eval_ids"]; td_head = j["td_head"]
+        delta_oof = j["delta_oof"]; mask_oof = j["mask_oof"]; order = j["order"]
+        try:
             w_clm, oof_after, improved = _fit_clm_scalar(
                 cur_oof, delta_oof, fam_cols, mask_oof, y, prompts)
             if not improved and not collect_joint:
@@ -3528,16 +3705,15 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
             if not improved:
                 log("stage5b", family=tag, status="clm-no-cv-gain-collecting-for-joint",
                     w=round(float(w_clm), 4), routed=int(mask_oof.sum()))
-            routed_test = _topk_rows(route_test_src, fam_cols, k=2)
-            if len(routed_test) == 0 or base_dir is None or not has_time(600):
-                log("stage5b", family=tag, status="skipped-test-scoring",
-                    routed_test=int(len(routed_test)), base=bool(base_dir),
-                    backbone=pkg.get("backbone", ""))
-                continue
-            order = routed_test[np.argsort(-route_test_src[np.ix_(routed_test, fam_cols)].max(axis=1))]
-            ll_test, chunk_dicts, scored = _score_clm_rows(
-                pkg["adapter_dir"], base_dir, fam_cols, texts_rows, order.tolist(),
-                quant=clm_quant)
+            if use_par_2gpu and j["idx"] in par_results:
+                ll_test, chunk_dicts, scored = par_results[j["idx"]]
+            else:
+                if not has_time(300):
+                    log("stage5b", family=tag, status="skipped-low-time-serial")
+                    continue
+                ll_test, chunk_dicts, scored = _score_clm_rows(
+                    pkg["adapter_dir"], base_dir, fam_cols, texts_rows, order.tolist(),
+                    quant=clm_quant)
             if ll_test is None or len(scored) == 0:
                 log("stage5b", family=tag, status="skipped-no-test-scores")
                 continue
@@ -4023,7 +4199,14 @@ def main(argv=None) -> None:
     ap.add_argument("--train-csv", default=None)
     ap.add_argument("--test-csv", default=None)
     ap.add_argument("--out-dir", default=None)
+    ap.add_argument("--clm-worker-spec", default=None)
+    ap.add_argument("--clm-worker-out", default=None)
     args = ap.parse_args(argv)
+    if args.clm_worker_spec:
+        if not args.clm_worker_out:
+            raise ValueError("--clm-worker-spec requires --clm-worker-out")
+        _run_clm_worker_from_spec(Path(args.clm_worker_spec), Path(args.clm_worker_out))
+        return
     global WORK, SCRATCH, OUT_PATH
     if args.out_dir:
         WORK = Path(args.out_dir); SCRATCH = WORK / "_ntllm_scratch"
