@@ -946,11 +946,15 @@ def _nextgen_cmd(ctx: SprintContext, spec: NextGenSpec, *, mode: str,
                  "--keep-layers", str(int(resolved.keep_layers)),
                  "--pool-fractions",
                  _format_pool_fractions(resolved.pool_fractions)]
+    quant_val = _env_str("NTLLM_QUANT_OVERRIDE") or ctx.profile.quant_for(quant_kind)
+    budget_val = _env_int("NTLLM_TOKEN_BUDGET_OVERRIDE")
+    if budget_val is None or budget_val <= 0:
+        budget_val = ctx.profile.token_budget(quant_kind)
     return [sys.executable, "-m", "ntllm.train_nextgen_reader",
             "--base", base, "--mode", mode,
-            "--quant", ctx.profile.quant_for(quant_kind),
+            "--quant", str(quant_val),
             "--dtype", dtype_ng,
-            "--batch-token-budget", str(ctx.profile.token_budget(quant_kind)),
+            "--batch-token-budget", str(int(budget_val)),
             *v27_flags,
             "--train-csv", str(train_csv), "--out", str(out_dir), *extra]
 

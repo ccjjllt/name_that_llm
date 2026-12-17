@@ -169,9 +169,13 @@ def ntllm_imports() -> dict:
         build_pair_channels, load_glm_cols4_tsv_pair, load_reader,
         multiclass_channels_from_clm, predict_logprobs)
     try:
-        from ntllm.trajectory_reader import predict_clm_tagdiff_head  # noqa: E402
+        from ntllm.trajectory_reader import predict_clm_tagdiff_head  # noqa: F401, E402
     except Exception:
         predict_clm_tagdiff_head = None  # noqa: F841
+    try:
+        from ntllm.trajectory_reader import predict_joint_clm_tagdiff_head  # noqa: F401, E402
+    except Exception:
+        predict_joint_clm_tagdiff_head = None  # noqa: F841
     from ntllm.injective_dp import em_injective_ba_decode  # noqa: E402
     try:
         from ntllm.injective_dp import soft_em_injective_ba_decode  # noqa: E402
@@ -1848,13 +1852,18 @@ def _center_family_delta(delta: np.ndarray, counts: np.ndarray) -> np.ndarray:
         out[:, cols] = np.where(has, block - mean, 0.0)
     return out
 
+def _atlas14_include_gemini() -> bool:
+    return os.environ.get("NTLLM_ATLAS14_GEMINI", "0") == "1"
+
 def _atlas_train_delta(train_ids) -> np.ndarray | None:
-    """Centered (N,18) train delta matching test routing (atl8: GPT+Claude; atl14: all 3)."""
+    """Centered (N,18) train delta matching test routing (default: GPT+Claude for both 8B and 14B)."""
     sum_delta = np.zeros((len(train_ids), C), dtype=np.float64)
     counts = np.zeros((len(train_ids), C), dtype=np.float64)
+    a14_fams = (("Claude", "claude"), ("Gemini", "gemini"), ("GPT", "gpt")) \
+        if _atlas14_include_gemini() else (("Claude", "claude"), ("GPT", "gpt"))
     specs = (
         ("train_atl8_oof.npz", (("Claude", "claude"), ("GPT", "gpt"))),
-        ("train_atl14_oof.npz", (("Claude", "claude"), ("Gemini", "gemini"), ("GPT", "gpt"))),
+        ("train_atl14_oof.npz", a14_fams),
     )
     for fname, fam_pairs in specs:
         path = find_file(fname)
@@ -1888,15 +1897,19 @@ def _atlas_train_delta(train_ids) -> np.ndarray | None:
 def _atlas_train_channels(train_ids) -> dict[str, np.ndarray]:
     """Per-sub-expert [N,18] train arrays (NaN = unscored) for joint fusion.
 
-    ``a8_gc``: Claude+GPT blocks from train_atl8_oof.npz (Gemini stays
-    NaN); ``a14``: all three families from train_atl14_oof.npz.  Raw
-    blocks (the joint fitter centres/scales per family internally).
+    ``a8_gc`` and (by default) ``a14_gc`` carry Claude+GPT blocks (Gemini
+    stays NaN so dedicated Gemini CLM tagdiff owns Gemini without dilution
+    and ATLAS-14B skips Gemini on Kaggle test). Set ``NTLLM_ATLAS14_GEMINI=1``
+    to include Gemini in ``a14``.
     """
     channels: dict[str, np.ndarray] = {}
+    inc_gem = _atlas14_include_gemini()
+    a14_key = "a14" if inc_gem else "a14_gc"
+    a14_fams = (("Claude", "claude"), ("Gemini", "gemini"), ("GPT", "gpt")) \
+        if inc_gem else (("Claude", "claude"), ("GPT", "gpt"))
     specs = (
         ("a8_gc", "train_atl8_oof.npz", (("Claude", "claude"), ("GPT", "gpt"))),
-        ("a14", "train_atl14_oof.npz",
-         (("Claude", "claude"), ("Gemini", "gemini"), ("GPT", "gpt"))),
+        (a14_key, "train_atl14_oof.npz", a14_fams),
     )
     for ch_name, fname, fam_pairs in specs:
         path = find_file(fname)
@@ -2038,14 +2051,17 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
                "--job", f"{rg}:11,12,13,14,15:{og}",
                "--job", f"{rc}:0,1,2,3,4:{oc}"]
         run_cmd(cmd, [og, oc], cap_s=bud + 300)
-    if not (om.exists() and og2.exists() and oc2.exists()) and has_time(120):
+    inc_gem = _atlas14_include_gemini()
+    a14_needed = [om, og2, oc2] if inc_gem else [og2, oc2]
+    if not all(p.exists() for p in a14_needed) and has_time(120):
         bud = int(max(120.0, remaining_s() - RESERVE_S - 300))
         cmd = [py, "-u", str(script), str(test_csv), str(base14), str(w14),
-               "--budget", str(bud), "--emb_cpu", "--bs", "8", "--lchunk", "16",
-               "--job", f"{rm}:5,6,7,8:{om}",
-               "--job", f"{rg}:11,12,13,14,15:{og2}",
-               "--job", f"{rc}:0,1,2,3,4:{oc2}"]
-        run_cmd(cmd, [om, og2, oc2], cap_s=bud + 300)
+               "--budget", str(bud), "--emb_cpu", "--bs", "8", "--lchunk", "16"]
+        if inc_gem:
+            cmd += ["--job", f"{rm}:5,6,7,8:{om}"]
+        cmd += ["--job", f"{rg}:11,12,13,14,15:{og2}",
+                "--job", f"{rc}:0,1,2,3,4:{oc2}"]
+        run_cmd(cmd, a14_needed, cap_s=bud + 300)
     def _collect(jobs):
         delta = np.zeros((len(test_ids), C)); counts = np.zeros((len(test_ids), C))
         for rows, out_path, cols in jobs:
@@ -2067,26 +2083,26 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
             counts[np.ix_(rows, cols)] += 1.0
         delta = np.where(counts > 0, delta / np.maximum(counts, 1.0), 0.0)
         return _center_family_delta(delta, counts), counts
+    a14_jobs = ([(rows_m, om, FAM_ATLAS["Gemini"])] if inc_gem else []) + [
+        (rows_g, og2, FAM_ATLAS["GPT"]), (rows_c, oc2, FAM_ATLAS["Claude"])]
     delta8, counts8 = _collect([(rows_g, og, FAM_ATLAS["GPT"]), (rows_c, oc, FAM_ATLAS["Claude"])])
-    delta14, counts14 = _collect([(rows_m, om, FAM_ATLAS["Gemini"]),
-                                  (rows_g, og2, FAM_ATLAS["GPT"]), (rows_c, oc2, FAM_ATLAS["Claude"])])
+    delta14, counts14 = _collect(a14_jobs)
     if not ((counts8 > 0).any() or (counts14 > 0).any()):
         log("stage6", status="skipped-no-outputs"); return oof_lp, test_lp
     if channels_sink is not None:
         train_atl = _atlas_train_channels(train_ids)
+        a14_key = "a14" if inc_gem else "a14_gc"
         test_atl = {
             "a8_gc": _atlas_test_channel(
                 [(rows_g, og, FAM_ATLAS["GPT"]), (rows_c, oc, FAM_ATLAS["Claude"])],
                 len(test_ids)),
-            "a14": _atlas_test_channel(
-                [(rows_m, om, FAM_ATLAS["Gemini"]),
-                 (rows_g, og2, FAM_ATLAS["GPT"]), (rows_c, oc2, FAM_ATLAS["Claude"])],
-                len(test_ids)),
+            a14_key: _atlas_test_channel(a14_jobs, len(test_ids)),
         }
-        _order = [k for k in ("a8_gc", "a14") if k in train_atl]
+        _order = [k for k in ("a8_gc", a14_key) if k in train_atl]
         channels_sink["train"] = [train_atl[k] for k in _order]
         channels_sink["test"] = [test_atl[k] for k in _order]
-        log("stage6", status="channels-collected", sub_experts=_order)
+        log("stage6", status="channels-collected", sub_experts=_order,
+            atlas14_gemini=inc_gem)
     # Averaged centered test delta (8B+14B where available), like train averaging.
     both = (counts8 > 0) & (counts14 > 0)
     delta_test = np.where(both, 0.5 * (delta8 + delta14), np.where(counts8 > 0, delta8, delta14))
@@ -2585,60 +2601,100 @@ CLM_FAM_COLS = {"gemini": [5, 6, 7, 8], "claude": [0, 1, 2, 3, 4],
                 "gpt": [11, 12, 13, 14, 15]}
 CLM_LAM = 1e-3  # L2 (mean-NLL scale) on the 1-DOF family scalars
 
+def _clm_variant_and_ver(slug: str, prefix: str, fam: str) -> tuple[str, int]:
+    """Split a matched CLM slug into (backbone_variant, version_int).
+
+    Examples:
+      ntl-clm-gemini-dec2026           -> ("", 0)
+      ntl-clm-gemini-v4-dec2026        -> ("", 4)
+      ntl-clm-gemini-g4e4b-dec2026     -> ("g4e4b", 0)
+      ntl-clm-gemini-g4e4b-v2-dec2026  -> ("g4e4b", 2)
+    """
+    mid = slug
+    head = f"{prefix}-{fam}"
+    if mid.startswith(head):
+        mid = mid[len(head):]
+    if mid.endswith("-dec2026"):
+        mid = mid[:-len("-dec2026")]
+    toks = [t for t in mid.strip("-").split("-") if t]
+    ver = 0
+    keep = []
+    for t in toks:
+        m = re.fullmatch(r"v([0-9]+)", t)
+        if m:
+            ver = max(ver, int(m.group(1)))
+        else:
+            keep.append(t)
+    return "-".join(keep), ver
+
+
 def _discover_clm_packages() -> list[dict]:
-    """Attached ntl-clm-{fam}-dec2026 (8B) & ntl-clm17b-{fam}-dec2026 (1.7B) packages."""
+    """Attached ntl-clm-{fam}* & ntl-clm17b-{fam}* packages (supports multi-backbone per family)."""
     pkgs = []
     seen_dirs: set[str] = set()
     for fam in ("gemini", "claude", "gpt"):
         for prefix in ("ntl-clm", "ntl-clm17b"):
-            # Match ntl-clm-{fam}-dec2026, ntl-clm-{fam}-v2-dec2026, ntl-clm-{fam}-4b-dec2026, etc.
-            pat = re.compile(rf"{re.escape(prefix)}-{fam}(?:-[a-z0-9]+)?-dec2026")
-            adapters = sorted(
-                (p for p in index_files()
-                 if p.name == "clm_adapter.safetensors" and pat.search(str(p).lower())),
-                key=lambda p: (
-                    -int((re.search(r"-v([0-9]+)-", str(p).lower()) or [None, "0"])[1]),
-                    str(p),
-                ),
-            )
-            if not adapters:
-                continue
-            adapter_dir = adapters[0].parent
-            if str(adapter_dir) in seen_dirs:
-                continue
-            seen_dirs.add(str(adapter_dir))
-            matched_slug = pat.search(str(adapter_dir).lower()).group(0)
-            roots = [adapter_dir.parent, adapter_dir]
-            eval_npz = next((r / "eval_scores.npz" for r in roots
-                             if (r / "eval_scores.npz").is_file()), None)
-            if eval_npz is None:
-                cand = [p for p in index_files()
-                        if p.name == "eval_scores.npz" and matched_slug in str(p).lower()]
-                eval_npz = cand[0] if cand else None
-            traj_dir = next((r / "traj_cnn" for r in roots
-                             if (r / "traj_cnn" / "oof.npz").is_file()), None)
-            if traj_dir is None:
-                cand = [p.parent for p in index_files()
-                        if p.name == "oof.npz" and p.parent.name == "traj_cnn"
-                        and matched_slug in str(p).lower()]
-                traj_dir = cand[0] if cand else None
-            backbone_name = ""
-            cfg_p = adapter_dir / "clm_config.json"
-            if cfg_p.is_file():
-                try:
-                    backbone_name = str(json.loads(cfg_p.read_text()).get("config", {}).get("backbone_name", ""))
-                except Exception:
-                    backbone_name = ""
-            pkgs.append({"family": fam, "tag": f"{prefix}-{fam}",
-                         "matched_slug": matched_slug,
-                         "adapter_dir": adapter_dir, "backbone": backbone_name,
-                         "eval_npz": eval_npz, "traj_dir": traj_dir})
+            # Match ntl-clm-{fam}[-<variant>][-vN]-dec2026
+            pat = re.compile(rf"{re.escape(prefix)}-{fam}(?:-[a-z0-9]+)*-dec2026")
+            by_variant: dict[str, list[tuple[int, str, Path]]] = {}
+            for p in index_files():
+                if p.name != "clm_adapter.safetensors":
+                    continue
+                m = pat.search(str(p).lower())
+                if not m:
+                    continue
+                slug = m.group(0)
+                variant, ver = _clm_variant_and_ver(slug, prefix, fam)
+                by_variant.setdefault(variant, []).append((-ver, str(p), p))
+            for variant in sorted(by_variant):
+                cands = sorted(by_variant[variant], key=lambda item: (item[0], item[1]))
+                adapter_dir = cands[0][2].parent
+                if str(adapter_dir) in seen_dirs:
+                    continue
+                seen_dirs.add(str(adapter_dir))
+                matched_slug = pat.search(str(adapter_dir).lower()).group(0)
+                roots = [adapter_dir.parent, adapter_dir]
+                eval_npz = next((r / "eval_scores.npz" for r in roots
+                                 if (r / "eval_scores.npz").is_file()), None)
+                if eval_npz is None:
+                    cand = [p for p in index_files()
+                            if p.name == "eval_scores.npz" and matched_slug in str(p).lower()]
+                    eval_npz = cand[0] if cand else None
+                traj_dir = next((r / "traj_cnn" for r in roots
+                                 if (r / "traj_cnn" / "oof.npz").is_file()), None)
+                if traj_dir is None:
+                    cand = [p.parent for p in index_files()
+                            if p.name == "oof.npz" and p.parent.name == "traj_cnn"
+                            and matched_slug in str(p).lower()]
+                    traj_dir = cand[0] if cand else None
+                backbone_name = ""
+                cfg_p = adapter_dir / "clm_config.json"
+                if cfg_p.is_file():
+                    try:
+                        backbone_name = str(json.loads(cfg_p.read_text()).get("config", {}).get("backbone_name", ""))
+                    except Exception:
+                        backbone_name = ""
+                tag = f"{prefix}-{fam}" + (f"-{variant}" if variant else "")
+                pkgs.append({"family": fam, "tag": tag, "variant": variant,
+                             "matched_slug": matched_slug,
+                             "adapter_dir": adapter_dir, "backbone": backbone_name,
+                             "eval_npz": eval_npz, "traj_dir": traj_dir})
     return pkgs
 
 
 def _resolve_clm_base_and_quant(backbone_name: str, tag: str) -> tuple[Path | None, str]:
     """Resolve local Kaggle base dir + quant ('none' for <=4B FP16, 'nf4' for >=8B)."""
     bn = f"{backbone_name} {tag}".lower()
+    if "gemma-4-e4b" in bn or "g4e4b" in bn or ("gemma" in bn and "e4b" in bn):
+        base = (find_model_dir(["gemma-4", "e4b"])
+                or find_model_dir(["gemma-4-e4b"])
+                or base_for(["gemma-4-e4b"], ["gemma-4", "e4b"], ["gemma4", "e4b"]))
+        return base, "none"
+    if "gemma-4-e2b" in bn or "g4e2b" in bn or ("gemma" in bn and "e2b" in bn):
+        base = (find_model_dir(["gemma-4", "e2b"])
+                or find_model_dir(["gemma-4-e2b"])
+                or base_for(["gemma-4-e2b"], ["gemma-4", "e2b"], ["gemma4", "e2b"]))
+        return base, "none"
     if "1.7b" in bn or "clm17b" in bn:
         base = (find_model_dir(["qwen-3", "1.7b"])
                 or find_model_dir(["qwen3", "1.7b"])
@@ -3137,6 +3193,129 @@ def _tagdiff_test_delta18(F, chunk_dicts, scored, head_path, fam_cols, n_test, t
     delta[np.ix_(scored, list(fam_cols))] = blk
     return delta, int(valid.sum())
 
+def _joint_tagdiff_assets_for_family(fam_pkgs: list[dict]):
+    """Find (joint_head_json, joint_eval_npz) pair inside a family's CLM packages."""
+    pairs = (
+        ("tagdiff_joint_head.json", "tagdiff_joint_zero_shot_eval.npz"),
+        ("joint_tagdiff_head.json", "joint_tagdiff_zero_shot_eval.npz"),
+    )
+    dirs: list[Path] = []
+    slugs: list[str] = []
+    def _add(p) -> None:
+        if p is not None:
+            pp = Path(p)
+            if pp not in dirs:
+                dirs.append(pp)
+    for pkg in fam_pkgs:
+        slug = str(pkg.get("matched_slug") or "").lower()
+        if slug and slug not in slugs:
+            slugs.append(slug)
+        traj_dir, adapter_dir = pkg.get("traj_dir"), pkg.get("adapter_dir")
+        if traj_dir is not None:
+            _add(traj_dir); _add(Path(traj_dir).parent)
+        if adapter_dir is not None:
+            _add(Path(adapter_dir).parent / "traj_cnn")
+            _add(Path(adapter_dir) / "traj_cnn")
+            _add(Path(adapter_dir).parent); _add(adapter_dir)
+    for d in dirs:
+        for hname, ename in pairs:
+            h, e = d / hname, d / ename
+            if h.is_file() and e.is_file():
+                return h, e
+    for slug in slugs:
+        for hname, ename in pairs:
+            heads = [p for p in index_files()
+                     if p.name == hname and slug in str(p).lower()]
+            for h in heads:
+                e = h.parent / ename
+                if e.is_file():
+                    return h, e
+    return None, None
+
+
+def _pack_clm_chunks_aligned(chunk_dicts, scored, target_rows, fam_labels, head_authors):
+    """Pack chunked CLM dicts for a subset of ``scored`` rows aligned to ``target_rows``."""
+    scored_list = [int(r) for r in np.asarray(scored, dtype=np.int64).ravel().tolist()]
+    n_auth = len(fam_labels)
+    row_map: dict[int, tuple] = {}
+    pos = 0
+    for d in chunk_dicts:
+        dd = _clm_reorder_authors(d, fam_labels, head_authors) \
+            if list(head_authors) != list(fam_labels) else d
+        ll = np.asarray(dd["ll"], dtype=np.float32)
+        ntok = np.asarray(dd["n_tok"], dtype=np.int32).ravel()
+        offs = np.asarray(dd["traj_offsets"], dtype=np.int64)
+        lp = np.asarray(dd["traj_lp"], dtype=np.float16)
+        ent = np.asarray(dd["traj_ent"], dtype=np.float16)
+        top1 = np.asarray(dd["traj_top1"], dtype=np.float16)
+        n_c = int(ll.shape[0])
+        starts = offs[:-1].reshape(n_c, n_auth)
+        ends = offs[1:].reshape(n_c, n_auth)
+        for j in range(n_c):
+            gid = scored_list[pos + j]
+            segs = [(lp[int(starts[j, c]):int(ends[j, c])],
+                     ent[int(starts[j, c]):int(ends[j, c])],
+                     top1[int(starts[j, c]):int(ends[j, c])])
+                    for c in range(n_auth)]
+            row_map[gid] = (ll[j], int(ntok[j]), segs)
+        pos += n_c
+    ll_out, ntok_out, lens, plp, pent, ptop = [], [], [], [], [], []
+    for gid in target_rows:
+        ll_r, nt_r, segs = row_map[int(gid)]
+        ll_out.append(ll_r); ntok_out.append(nt_r)
+        for s_lp, s_ent, s_top in segs:
+            lens.append(int(len(s_lp)))
+            plp.append(s_lp); pent.append(s_ent); ptop.append(s_top)
+    new_offs = np.zeros(len(target_rows) * n_auth + 1, dtype=np.int32)
+    if lens:
+        new_offs[1:] = np.cumsum(np.asarray(lens, dtype=np.int64))
+    empty16 = np.empty(0, dtype=np.float16)
+    return {
+        "ll": np.stack(ll_out, axis=0) if ll_out else np.empty((0, n_auth), np.float32),
+        "n_tok": np.asarray(ntok_out, dtype=np.int32),
+        "traj_offsets": new_offs,
+        "traj_lp": np.concatenate(plp) if plp else empty16,
+        "traj_ent": np.concatenate(pent) if pent else empty16,
+        "traj_top1": np.concatenate(ptop) if ptop else empty16,
+        "authors": np.array(list(head_authors)),
+    }
+
+
+def _match_joint_backbone_entries(fam_entries: list[dict], backbone_names: list[str]):
+    """Uniquely match each joint-head backbone name to one scored family CLM entry."""
+    used: set[int] = set()
+    matched: list[dict] = []
+    for bn in backbone_names:
+        b_low = str(bn).strip().lower()
+        best_idx = None
+        best_score = -1
+        for idx, entry in enumerate(fam_entries):
+            if idx in used:
+                continue
+            pkg = entry["pkg"]
+            slug = str(pkg.get("matched_slug") or "").lower()
+            tag = str(pkg.get("tag") or "").lower()
+            variant = str(pkg.get("variant") or "").lower()
+            bb = str(pkg.get("backbone") or "").lower()
+            hay = f"{slug} {tag} {variant} {bb}"
+            score = -1
+            if b_low in (slug, tag, bb) or (variant and b_low == variant):
+                score = 100
+            elif b_low and (b_low in slug or b_low in bb or b_low in tag):
+                score = 50
+            elif ("gemma" in b_low or "g4e4b" in b_low) and ("gemma" in hay or "g4e4b" in hay):
+                score = 30
+            elif ("qwen" in b_low or "q3" in b_low) and ("qwen" in hay and "gemma" not in hay):
+                score = 30
+            if score > best_score:
+                best_score = score; best_idx = idx
+        if best_idx is None or best_score < 0:
+            return None
+        used.add(best_idx)
+        matched.append(fam_entries[best_idx])
+    return matched
+
+
 def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
                      atlas_channels=None, base_oof=None, base_test=None):
     """Family CLM + trajectory 1D-CNN stage (after ATLAS, before DP decode).
@@ -3192,6 +3371,8 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
     train_tagdiff18 = np.full((len(train_ids), C), np.nan)
     test_tagdiff18 = np.full((len(test_ids), C), np.nan)
     td_available = callable(F.get("predict_clm_tagdiff_head")) if hasattr(F, "get") else False
+    jtd_available = callable(F.get("predict_joint_clm_tagdiff_head")) if hasattr(F, "get") else False
+    scored_by_fam: dict[str, list[dict]] = {}
 
     def _fill_block(dst, rows, cols, block):
         rows_arr = np.arange(dst.shape[0]) if rows is None else np.asarray(rows)
@@ -3269,6 +3450,8 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                 log("stage5b", family=tag, status="skipped-no-test-scores")
                 continue
             scored = np.asarray(scored, dtype=np.int64)
+            scored_by_fam.setdefault(fam, []).append(
+                {"pkg": pkg, "chunk_dicts": chunk_dicts, "scored": scored})
             traj_block = _align_traj_oof(pkg["traj_dir"], eval_ids, train_ids, fam_cols)
             cnn_test = _traj_cnn_test_block(F, pkg["traj_dir"], chunk_dicts, fam_cols) \
                 if traj_block is not None else None
@@ -3326,6 +3509,72 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                 quant=clm_quant, routed_oof=int(mask_oof.sum()), scored_test=int(len(scored)))
         except Exception as exc:
             log("stage5b", family=tag, status="failed", err=repr(exc)[:180])
+    # Dual-Backbone Joint Zero-Exposure tagdiff upgrade (0 extra official DOF,
+    # strict train/test parity: overwrites a family's tagdiff cols ONLY when
+    # BOTH joint train eval AND joint test scoring succeed across all backbones).
+    if collect_joint and jtd_available:
+        for fam, fam_entries in scored_by_fam.items():
+            if len(fam_entries) < 2:
+                continue
+            fam_cols = CLM_FAM_COLS[fam]
+            fam_labels = [LABELS[c] for c in fam_cols]
+            j_head, j_eval = _joint_tagdiff_assets_for_family(
+                [e["pkg"] for e in fam_entries])
+            if j_head is None or j_eval is None:
+                continue
+            try:
+                meta_j = json.loads(Path(j_head).read_text())
+                if str(meta_j.get("feature_version", "")).strip().lower() != "joint_v2":
+                    continue
+                head_authors = [str(a) for a in meta_j.get("authors", [])]
+                if len(head_authors) != len(fam_labels) or set(head_authors) != set(fam_labels):
+                    log("stage5b", family=fam, joint_tagdiff="authors-mismatch")
+                    continue
+                bb_names = [str(b) for b in (meta_j.get("backbones") or [])]
+                if len(bb_names) < 2:
+                    continue
+                matched = _match_joint_backbone_entries(fam_entries, bb_names)
+                if matched is None:
+                    log("stage5b", family=fam, joint_tagdiff="missing-required-backbone",
+                        want=bb_names, have=[e["pkg"].get("matched_slug") for e in fam_entries])
+                    continue
+                common_set = set(int(r) for r in matched[0]["scored"].tolist())
+                for e in matched[1:]:
+                    common_set &= set(int(r) for r in e["scored"].tolist())
+                common_rows = [int(r) for r in matched[0]["scored"].tolist() if int(r) in common_set]
+                if not common_rows:
+                    continue
+                j_train = _tagdiff_train_delta18(j_eval, train_ids, fam_cols, f"joint-{fam}")
+                if j_train is None:
+                    continue
+                packed_list = [
+                    _pack_clm_chunks_aligned(e["chunk_dicts"], e["scored"], common_rows,
+                                             fam_labels, head_authors)
+                    for e in matched
+                ]
+                lp_j, _p_j, ok_j = F["predict_joint_clm_tagdiff_head"](packed_list, j_head)
+                lp_j = np.asarray(lp_j, dtype=np.float64)
+                ok_j = np.asarray(ok_j, dtype=bool).ravel()
+                if lp_j.shape != (len(common_rows), len(fam_labels)) or ok_j.size != len(common_rows):
+                    log("stage5b", family=fam, joint_tagdiff="bad-predict-shape")
+                    continue
+                if head_authors != fam_labels:
+                    lp_j = lp_j[:, [head_authors.index(s) for s in fam_labels]]
+                valid_j = ok_j & np.isfinite(lp_j).all(axis=1)
+                if not valid_j.any():
+                    continue
+                blk_j = np.zeros((len(common_rows), len(fam_labels)), dtype=np.float64)
+                vj = lp_j[valid_j]
+                blk_j[valid_j] = vj - vj.mean(axis=1, keepdims=True)
+                # Strict parity overwrite of BOTH train and test for this family.
+                train_tagdiff18[:, list(fam_cols)] = j_train[:, list(fam_cols)]
+                test_tagdiff18[:, list(fam_cols)] = np.nan
+                test_tagdiff18[np.ix_(np.asarray(common_rows, dtype=np.int64), list(fam_cols))] = blk_j
+                log("stage5b", family=fam, joint_tagdiff="applied",
+                    backbones=bb_names, rows_ok=int(valid_j.sum()), common=len(common_rows))
+            except Exception as exc:
+                log("stage5b", family=fam, joint_tagdiff="failed-keep-single",
+                    err=repr(exc)[:160])
     if collect_joint:
         train_channels: dict[str, list] = {}
         test_channels: dict[str, list] = {}

@@ -409,14 +409,16 @@ class RoutedLoRALinear(nn.Module):
         self.dropout = nn.Dropout(config.lora_dropout)
         self._routed_author = None  # sticky context, managed by FamilyCLM
 
-    def _routed_delta(self, proj, b_stack, idx_flat, n_rows):
-        out = proj.new_zeros((n_rows, b_stack.shape[1]))
-        for group in torch.unique(idx_flat).tolist():
-            sel = (idx_flat == group).nonzero(as_tuple=True)[0]
-            vals = F.linear(proj.index_select(0, sel),
-                            b_stack[int(group)].to(proj.dtype))
-            out = out.index_copy(0, sel, vals)
-        return out
+    def _routed_delta(self, proj, b_stack, idx, x_shape):
+        """Zero-sync batched routed LoRA up-projection (exact match to per-author linear)."""
+        if idx.numel() == 1:
+            return F.linear(proj, b_stack[idx[0]].to(proj.dtype))
+        if len(x_shape) == 3 and idx.numel() == x_shape[0]:
+            B, T = int(x_shape[0]), int(x_shape[1])
+            b_sel = b_stack.index_select(0, idx).to(proj.dtype)  # [B, out, r]
+            return torch.bmm(proj.view(B, T, -1), b_sel.transpose(1, 2)).reshape(B * T, -1)
+        b_sel = b_stack.index_select(0, idx).to(proj.dtype)  # [N, out, r]
+        return torch.einsum("nr,nor->no", proj, b_sel)
 
     def forward(self, x, author_idx=None):
         dtype = getattr(self, "compute_dtype", None)
@@ -434,23 +436,19 @@ class RoutedLoRALinear(nn.Module):
                          self.lora_B_shared.to(x.dtype)) * self.scale_shared
         if idx is not None:
             idx = idx.reshape(-1).to(x.device)
-            if idx.numel() == 1:
-                idx_flat = idx.expand(flat.shape[0])
-            elif x.dim() == 3 and idx.numel() == x.shape[0]:
-                idx_flat = idx.repeat_interleave(x.shape[1])
-            elif idx.numel() == flat.shape[0]:
-                idx_flat = idx
-            else:
+            if not (idx.numel() == 1
+                    or (x.dim() == 3 and idx.numel() == x.shape[0])
+                    or idx.numel() == flat.shape[0]):
                 raise ValueError(
                     f"author_idx has {idx.numel()} entries for input shape {tuple(x.shape)}.")
             proj = F.linear(dropped, self.lora_A_author.to(x.dtype))
             delta = delta + self._routed_delta(
-                proj, self.lora_B_author, idx_flat, flat.shape[0]) * self.scale_author
+                proj, self.lora_B_author, idx, x.shape) * self.scale_author
             if self.lora_B_family is not None:
-                fam_flat = self.author_to_family.to(x.device)[idx_flat]
+                fam_idx = self.author_to_family.to(x.device)[idx]
                 proj_f = F.linear(dropped, self.lora_A_family.to(x.dtype))
                 delta = delta + self._routed_delta(
-                    proj_f, self.lora_B_family, fam_flat, flat.shape[0]) * self.scale_family
+                    proj_f, self.lora_B_family, fam_idx, x.shape) * self.scale_family
         # Projections need not be square (e.g. q_proj preserves hidden size
         # only when heads*head_dim == hidden; k/v/down_proj do not).
         return out + delta.view(*x.shape[:-1], self.out_features)
@@ -469,10 +467,15 @@ def inject_routed_lora(backbone, config: FamilyCLMConfig, compute_dtype=None):
         author_to_family = [index[f] for f in families]
         num_families = len(uniq)
     targets = set(config.target_modules)
+    skip_multimodal = {"vision_tower", "audio_tower", "multi_modal_projector",
+                       "visual", "vision_model", "embed_vision", "embed_audio",
+                       "audio_projector"}
     routed = []
 
     def walk(module):
         for name, child in list(module.named_children()):
+            if name in skip_multimodal:
+                continue
             if _is_linear_module(child) and name in targets:
                 wrapped = RoutedLoRALinear(child, config, author_to_family, num_families,
                                            compute_dtype=compute_dtype)
@@ -511,7 +514,11 @@ class FamilyCLM(nn.Module):
         embed_weight = getattr(embed_module, "weight", None)
         embed_device = (embed_weight.device if embed_weight is not None
                         else torch.device("cpu"))
-        hidden = getattr(getattr(backbone, "config", None), "hidden_size", None)
+        cfg_obj = getattr(backbone, "config", None)
+        text_cfg = getattr(cfg_obj, "text_config", cfg_obj)
+        hidden = getattr(text_cfg, "hidden_size", None)
+        if hidden is None:
+            hidden = getattr(cfg_obj, "hidden_size", None)
         if hidden is None:
             hidden = embed_module.embedding_dim
         self.hidden_size = int(hidden)
@@ -561,26 +568,46 @@ class FamilyCLM(nn.Module):
         logits = self.forward_logits(ids_e, mask_e, auth_e)
         rows, total, vocab = logits.shape
         valid = torch.arange(total, device=logits.device)[None, :] < len_e[:, None]
-        budget = 1 << 24
-        slice_rows = max(1, budget // max(1, total * vocab))
-        ell_parts, lp_all, ent_all, top1_all = [], [], [], []
-        for s in range(0, rows, slice_rows):
-            chunk_logits = logits[s:s + slice_rows].float()
-            logp = F.log_softmax(chunk_logits, dim=-1)
-            lp = logp.gather(-1, ids_e[s:s + slice_rows].unsqueeze(-1)).squeeze(-1)
-            keep = valid[s:s + slice_rows]
-            ell_parts.append((lp * keep).sum(dim=1) / len_e[s:s + slice_rows].float())
-            if per_token:
-                ent = -(logp.exp() * logp).sum(dim=-1)
-                top1 = logp.amax(dim=-1).exp()
-                for j in range(lp.shape[0]):
-                    length = int(len_e[s + j])
-                    lp_all.append(lp[j, :length].detach().cpu().numpy())
-                    ent_all.append(ent[j, :length].detach().cpu().numpy())
-                    top1_all.append(top1[j, :length].detach().cpu().numpy())
-        ell = torch.cat(ell_parts) if len(ell_parts) > 1 else ell_parts[0]
-        traj = (lp_all, ent_all, top1_all) if per_token else None
-        return ell, traj
+        v_logits = logits[valid]
+        v_targets = ids_e[valid]
+        n_valid = int(v_targets.shape[0])
+        chunk_tok = max(128, min(2048, (1 << 27) // max(1, vocab)))
+        if not per_token:
+            lp_parts = []
+            for s in range(0, n_valid, chunk_tok):
+                c_log = v_logits[s:s + chunk_tok].float()
+                lp_parts.append(-F.cross_entropy(c_log, v_targets[s:s + chunk_tok], reduction="none"))
+            lp_valid = torch.cat(lp_parts) if len(lp_parts) > 1 else lp_parts[0]
+            row_ids = torch.arange(rows, device=logits.device)[:, None].expand(rows, total)[valid]
+            ell_sum = torch.zeros(rows, device=logits.device, dtype=torch.float32).index_add(
+                0, row_ids, lp_valid)
+            return ell_sum / len_e.float(), None
+        lp_parts, ent_parts, top1_parts = [], [], []
+        for s in range(0, n_valid, chunk_tok):
+            c_logp = F.log_softmax(v_logits[s:s + chunk_tok].float(), dim=-1)
+            lp_parts.append(c_logp.gather(-1, v_targets[s:s + chunk_tok].unsqueeze(-1)).squeeze(-1))
+            ent_parts.append(-(c_logp.exp() * c_logp).sum(dim=-1))
+            top1_parts.append(c_logp.amax(dim=-1).exp())
+        lp_all_t = torch.cat(lp_parts) if len(lp_parts) > 1 else lp_parts[0]
+        ent_all_t = torch.cat(ent_parts) if len(ent_parts) > 1 else ent_parts[0]
+        top1_all_t = torch.cat(top1_parts) if len(top1_parts) > 1 else top1_parts[0]
+        row_ids = torch.arange(rows, device=logits.device)[:, None].expand(rows, total)[valid]
+        ell_sum = torch.zeros(rows, device=logits.device, dtype=torch.float32).index_add(
+            0, row_ids, lp_all_t)
+        ell = ell_sum / len_e.float()
+        lp_np = lp_all_t.detach().cpu().numpy()
+        ent_np = ent_all_t.detach().cpu().numpy()
+        top1_np = top1_all_t.detach().cpu().numpy()
+        lens_list = len_e.detach().cpu().tolist()
+        lp_all, ent_all, top1_all = [], [], []
+        off = 0
+        for L in lens_list:
+            L = int(L)
+            lp_all.append(lp_np[off:off + L])
+            ent_all.append(ent_np[off:off + L])
+            top1_all.append(top1_np[off:off + L])
+            off += L
+        return ell, (lp_all, ent_all, top1_all)
 
     def score_pairs(self, input_ids, attention_mask, lengths, pair_row, pair_author,
                     per_token=False):
@@ -1187,9 +1214,23 @@ def train_fold(model, token_lists, labels_idx, prompt_keys, train_idx,
     hp_specs = [(list(config.candidates).index(a),
                  list(config.candidates).index(b), float(w))
                 for a, b, w in config.resolved_hard_pairs()]
-    batches_by_epoch = [
-        make_batches(list(train_idx), prompt_keys, labels_idx,
-                     config.batch_size, rng, hard_pairs=hp_specs) for _ in range(epochs)]
+    pure_lm = (float(config.swap_weight) == 0.0 and not hp_specs
+               and (config.attr_num_negatives == 0 or float(config.attr_weight) == 0.0))
+    if pure_lm:
+        batches_by_epoch = []
+        bs = max(1, int(config.batch_size))
+        for _ in range(epochs):
+            idx_arr = np.asarray(list(train_idx), dtype=np.int64)
+            lens_arr = np.array([len(token_lists[int(i)]) for i in idx_arr], dtype=np.float64)
+            noisy_lens = lens_arr + rng.uniform(-16.0, 16.0, size=len(idx_arr))
+            ordered = idx_arr[np.argsort(noisy_lens, kind="mergesort")].tolist()
+            ep_batches = [ordered[s:s + bs] for s in range(0, len(ordered), bs)]
+            rng.shuffle(ep_batches)
+            batches_by_epoch.append(ep_batches)
+    else:
+        batches_by_epoch = [
+            make_batches(list(train_idx), prompt_keys, labels_idx,
+                         config.batch_size, rng, hard_pairs=hp_specs) for _ in range(epochs)]
     accum = max(1, int(config.grad_accum))
     groups = []
     for epoch_batches in batches_by_epoch:
@@ -1477,7 +1518,29 @@ def build_family_clm(backbone_name, candidates, *, device="auto", dtype_name="bf
         load_kwargs["device_map"] = {"": dev}
     else:
         load_kwargs["dtype"] = dtype
-    backbone = AutoModelForCausalLM.from_pretrained(backbone_name, **load_kwargs)
+    try:
+        backbone = AutoModelForCausalLM.from_pretrained(backbone_name, **load_kwargs)
+    except (ValueError, TypeError):
+        try:
+            from transformers import AutoModelForImageTextToText
+            backbone = AutoModelForImageTextToText.from_pretrained(backbone_name, **load_kwargs)
+        except Exception:
+            from transformers import AutoModel
+            backbone = AutoModel.from_pretrained(backbone_name, **load_kwargs)
+    # Drop unused multimodal towers (e.g. Gemma-4 vision/audio) before LoRA injection.
+    dropped_mm = []
+    for attr in ("vision_tower", "audio_tower", "multi_modal_projector",
+                 "visual", "vision_model", "embed_vision", "embed_audio",
+                 "audio_projector"):
+        for container in (backbone, getattr(backbone, "model", None)):
+            if container is not None and attr in getattr(container, "_modules", {}):
+                try:
+                    setattr(container, attr, nn.Identity())
+                    dropped_mm.append(attr)
+                except Exception:
+                    pass
+    if dropped_mm and torch.cuda.is_available():
+        torch.cuda.empty_cache()
     model = FamilyCLM(backbone, config, compute_dtype=compute_dtype)
     if gradient_checkpointing:
         backbone.gradient_checkpointing_enable(
