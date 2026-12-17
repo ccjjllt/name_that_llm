@@ -559,7 +559,22 @@ class FamilyCLM(nn.Module):
                           device=input_ids.device, dtype=attention_mask.dtype)
         full_mask = torch.cat([ones, attention_mask], dim=1)
         self.set_routed_author(author_idx)
-        out = self.backbone(inputs_embeds=full, attention_mask=full_mask, use_cache=False)
+        fwd_kwargs = {"inputs_embeds": full, "attention_mask": full_mask,
+                      "use_cache": False}
+        text_lm = getattr(getattr(self.backbone, "model", None), "language_model", None) \
+            or getattr(self.backbone, "language_model", None)
+        if text_lm is not None and hasattr(text_lm, "get_per_layer_inputs") \
+                and getattr(getattr(text_lm, "config", None), "hidden_size_per_layer_input", 0):
+            ple_ids = torch.cat(
+                [torch.zeros((input_ids.shape[0], prefix.shape[1]),
+                             device=input_ids.device, dtype=input_ids.dtype),
+                 input_ids], dim=1)
+            ple = text_lm.get_per_layer_inputs(ple_ids)
+            if ple is not None:
+                ple = ple.clone()
+                ple[:, :prefix.shape[1]] = 0
+                fwd_kwargs["per_layer_inputs"] = ple
+        out = self.backbone(**fwd_kwargs)
         logits = out.logits if hasattr(out, "logits") else out[0]
         start = prefix.shape[1] - 1
         return logits[:, start:start + input_ids.shape[1], :]
@@ -1520,13 +1535,21 @@ def build_family_clm(backbone_name, candidates, *, device="auto", dtype_name="bf
         load_kwargs["dtype"] = dtype
     try:
         backbone = AutoModelForCausalLM.from_pretrained(backbone_name, **load_kwargs)
-    except (ValueError, TypeError):
-        try:
-            from transformers import AutoModelForImageTextToText
-            backbone = AutoModelForImageTextToText.from_pretrained(backbone_name, **load_kwargs)
-        except Exception:
-            from transformers import AutoModel
-            backbone = AutoModel.from_pretrained(backbone_name, **load_kwargs)
+    except ValueError as exc:
+        if "does not support an attention implementation" in str(exc) \
+                and load_kwargs.get("attn_implementation") != "eager":
+            backbone = AutoModelForCausalLM.from_pretrained(
+                backbone_name, **dict(load_kwargs, attn_implementation="eager"))
+        else:
+            try:
+                from transformers import AutoModelForImageTextToText
+                backbone = AutoModelForImageTextToText.from_pretrained(backbone_name, **load_kwargs)
+            except Exception:
+                from transformers import AutoModel
+                backbone = AutoModel.from_pretrained(backbone_name, **load_kwargs)
+    except TypeError:
+        from transformers import AutoModel
+        backbone = AutoModel.from_pretrained(backbone_name, **load_kwargs)
     # Drop unused multimodal towers (e.g. Gemma-4 vision/audio) before LoRA injection.
     dropped_mm = []
     for attr in ("vision_tower", "audio_tower", "multi_modal_projector",
@@ -1539,6 +1562,14 @@ def build_family_clm(backbone_name, candidates, *, device="auto", dtype_name="bf
                     dropped_mm.append(attr)
                 except Exception:
                     pass
+    # Restore fast SDPA on the text language model after dropping audio/vision towers.
+    text_lm = getattr(getattr(backbone, "model", None), "language_model", None) \
+        or getattr(backbone, "language_model", None)
+    if text_lm is not None and hasattr(text_lm, "config"):
+        try:
+            text_lm.config._attn_implementation = "sdpa"
+        except Exception:
+            pass
     if dropped_mm and torch.cuda.is_available():
         torch.cuda.empty_cache()
     model = FamilyCLM(backbone, config, compute_dtype=compute_dtype)
