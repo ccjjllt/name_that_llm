@@ -1706,8 +1706,11 @@ def _tagdiff_cv_select(components_list, y, groups, n_classes, *, c_grid,
                 else:
                     aug_tr = np.hstack([z_tr, len_scale * z_tr * log_tr])
                     aug_va = np.hstack([z_va, len_scale * z_va * log_va])
-                for C in c_grid:
-                    clf = _tagdiff_logistic(C).fit(aug_tr, y[tr])
+                clf = _tagdiff_logistic(min(c_grid))
+                clf.set_params(warm_start=True)
+                for C in sorted(c_grid):
+                    clf.set_params(C=float(C))
+                    clf.fit(aug_tr, y[tr])
                     oofs[(C, nu, len_scale)][va] = _tagdiff_clf_logprobs(
                         clf, aug_va, n_classes)
     best_combo, best_nll, best_oof = None, None, None

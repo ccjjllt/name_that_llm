@@ -299,6 +299,8 @@ def train_one_run(reader: EncoderReader, data: PassageData, train_idx: np.ndarra
                      lr=round(float(scheduler.get_last_lr()[0]), 8),
                      tok_s=round(tokens_seen / elapsed, 1), rows_s=round(rows_seen / elapsed, 2),
                      gpu_mb=round(gpu_memory_mb(device), 1), eta_s=round(eta, 1))
+            if getattr(args, "save_every", 0) > 0 and step % int(args.save_every) == 0:
+                save_checkpoint(reader, out_dir / "latest", shadow=ema.shadow, extra={"step": step, "epoch": epoch})
         ba = None
         if val_idx is not None and len(val_idx):
             logits, _ = predict_ema(); ba = balanced_accuracy(data.label_codes[val_idx], logits.argmax(1), num_classes)
@@ -315,15 +317,16 @@ def run_inference(args: argparse.Namespace, device: torch.device, dtype: torch.d
     _, cfg_path = _checkpoint_file(args.ckpt)
     config = EncoderConfig.from_dict(json.loads(cfg_path.read_text())) if cfg_path else EncoderConfig(base=args.base, labels=LABELS, max_len=args.max_len)
     base = args.base if getattr(args, "_base_explicit", False) else (config.base or args.base)
+    max_len_use = int(args.max_len) if getattr(args, "_max_len_explicit", False) else int(config.max_len or args.max_len)
     reader, tokenizer = build_reader(base, device=device, compute_dtype=dtype, load_dtype=dtype,
-                                     labels=config.labels, max_len=args.max_len,
+                                     labels=config.labels, max_len=max_len_use,
                                      pool_layers=config.pool_layers)
     pad_id = ensure_pad_token(tokenizer); loaded, missing = load_reader_tensors(reader, load_checkpoint_tensors(args.ckpt))
     if missing: _log(warn=f"{len(missing)} checkpoint params missing; kept pretrained values")
-    _log(ckpt=str(args.ckpt), loaded=loaded, base=base)
+    _log(ckpt=str(args.ckpt), loaded=loaded, base=base, max_len=max_len_use)
     frame = _read_frame(args.infer_csv)
     if "text" not in frame: raise ValueError("infer csv needs a 'text' column")
-    token_lists = encode_texts(tokenizer, frame["text"].astype(str).tolist(), args.max_len); ids = frame["id"].astype(str).to_numpy()
+    token_lists = encode_texts(tokenizer, frame["text"].astype(str).tolist(), max_len_use); ids = frame["id"].astype(str).to_numpy()
     start = time.monotonic(); logits, embeds = predict_rows(reader, token_lists, pad_id, args.batch_size); elapsed = max(time.monotonic() - start, 1e-9)
     lp = torch.log_softmax(torch.as_tensor(logits), dim=1).numpy().astype(np.float32)
     out_path = Path(args.infer_out) if args.infer_out else Path("infer_out")
@@ -344,12 +347,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("--grad-accum", dict(type=int, default=1)), ("--lr", dict(type=float, default=2e-5, help="backbone LR")), ("--head-lr", dict(type=float, default=2e-4)),
         ("--weight-decay", dict(type=float, default=0.01)), ("--label-smoothing", dict(type=float, default=0.03)), ("--ema-decay", dict(type=float, default=0.995)),
         ("--dtype", dict(choices=("bf16", "fp16", "fp32"), default="bf16")), ("--val-frac", dict(type=float, default=0.02, help="prompt-grouped val frac when neither --stage2 nor --full")),
-        ("--max-rows", dict(type=int, default=0, help="debug cap on rows (0 = all)")), ("--log-every", dict(type=int, default=50)), ("--seed", dict(type=int, default=42)),
+        ("--max-rows", dict(type=int, default=0, help="debug cap on rows (0 = all)")), ("--log-every", dict(type=int, default=50)),
+        ("--save-every", dict(type=int, default=0, help="save periodic EMA checkpoint to out/latest every N steps")),
+        ("--grad-checkpoint", dict(action="store_true", help="enable backbone gradient checkpointing")),
+        ("--seed", dict(type=int, default=42)),
         ("--device", dict(default="cuda:0" if torch.cuda.is_available() else "cpu")), ("--infer-csv", dict(default=None, help=".csv or .parquet; enables inference")),
         ("--ckpt", dict(default=None, help="checkpoint dir/file for inference")), ("--infer-out", dict(default="infer_out", help="output dir for probs.parquet + logits.npz"))]
     for name, kw in opts: p.add_argument(name, **kw)
     args = p.parse_args(argv); raw = list(argv) if argv is not None else sys.argv[1:]
-    args._base_explicit = any(a == "--base" or a.startswith("--base=") for a in raw); return args
+    args._base_explicit = any(a == "--base" or a.startswith("--base=") for a in raw)
+    args._max_len_explicit = any(a == "--max-len" or a.startswith("--max-len=") for a in raw); return args
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv); set_seed(args.seed); device = torch.device(args.device)
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
@@ -362,8 +369,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     out_dir = Path(args.out); out_dir.mkdir(parents=True, exist_ok=True)
     init_tensors = load_checkpoint_tensors(args.init_from) if args.init_from else None
     def build() -> tuple[EncoderReader, Any]:
-        return build_reader(args.base, device=device, compute_dtype=dtype,
+        r, t = build_reader(args.base, device=device, compute_dtype=dtype,
                             load_dtype=torch.float32, labels=LABELS, max_len=args.max_len)
+        if getattr(args, "grad_checkpoint", False) and hasattr(r.backbone, "gradient_checkpointing_enable"):
+            r.backbone.gradient_checkpointing_enable()
+        return r, t
     if args.stage2 and not args.full:
         folds = make_folds(data.prompt_ids, n_splits=5)
         oof_logits = np.full((len(data.ids), len(LABELS)), np.nan, dtype=np.float32); oof_embeds = np.full((len(data.ids), EMBED_DIM), np.nan, dtype=np.float32); per_fold: dict[str, Any] = {}
