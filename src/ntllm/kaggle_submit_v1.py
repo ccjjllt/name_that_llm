@@ -1215,6 +1215,61 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
                 if oof is not None else None
             if oof is not None and lp is not None:
                 oof_d[f"enc_{key}"], test_d[f"enc_{key}"] = oof, lp
+    # Zero-exposure public ModernBERT-large (lightningv08 document-modernbert-07nov,
+    # 235k x 2 ep external-only; standard HF AutoModelForSequenceClassification).
+    if has_time(180) and os.environ.get("NTLLM_SKIP_PUB_MB", "0") != "1":
+        pub_mb_oofs = [p for p in index_files()
+                       if p.name == "external-epoch2-official.npz"
+                       and "modernbert" in str(p).lower()]
+        for pm_oof_p in pub_mb_oofs[:1]:
+            pm_dir = pm_oof_p.parent / "final"
+            if not ((pm_dir / "config.json").is_file()
+                    and (pm_dir / "model.safetensors").is_file()):
+                continue
+            pm_oof = align_scores(pm_oof_p, train_ids)
+            if pm_oof is None:
+                log("stage2", reader="pub_mb", status="skipped-unaligned-oof")
+                continue
+            pm_out = SCRATCH / "pub_mb_out" / "logits.npz"
+            if not pm_out.is_file():
+                pm_out.parent.mkdir(parents=True, exist_ok=True)
+                pm_script = SCRATCH / "pub_mb_worker.py"
+                pm_script.write_text(
+                    "import json, sys\n"
+                    "from pathlib import Path\n"
+                    "import numpy as np, pandas as pd, torch\n"
+                    "from transformers import AutoModelForSequenceClassification, AutoTokenizer\n"
+                    "ckpt, csv_p, out_p = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                    "df = pd.read_csv(csv_p, dtype={'id': str}, keep_default_na=False)\n"
+                    "texts = df['text'].astype(str).tolist(); ids = df['id'].astype(str).tolist()\n"
+                    "tok = AutoTokenizer.from_pretrained(ckpt, local_files_only=True)\n"
+                    "dev = 'cuda:0' if torch.cuda.is_available() else 'cpu'\n"
+                    "dtype = torch.float16 if dev.startswith('cuda') else torch.float32\n"
+                    "model = AutoModelForSequenceClassification.from_pretrained(\n"
+                    "    ckpt, local_files_only=True, dtype=dtype).to(dev).eval()\n"
+                    "id2l = getattr(model.config, 'id2label', None) or {}\n"
+                    "labels = [str(id2l.get(i, id2l.get(str(i), i))) for i in range(int(model.config.num_labels))]\n"
+                    "order = sorted(range(len(texts)), key=lambda i: len(texts[i]))\n"
+                    "logits = np.empty((len(texts), len(labels)), dtype=np.float32)\n"
+                    "bs = 32\n"
+                    "with torch.no_grad():\n"
+                    "    for s in range(0, len(order), bs):\n"
+                    "        idx = order[s:s + bs]\n"
+                    "        enc = tok([texts[i] for i in idx], padding=True, truncation=True,\n"
+                    "                  max_length=1024, return_tensors='pt')\n"
+                    "        enc = {k: v.to(dev) for k, v in enc.items()}\n"
+                    "        out = model(**enc).logits.float().cpu().numpy()\n"
+                    "        logits[idx] = out\n"
+                    "np.savez(out_p, ids=np.array(ids), logits=logits, labels=np.array(labels))\n"
+                )
+                run_cmd([sys.executable, "-u", str(pm_script), str(pm_dir),
+                         str(test_csv), str(pm_out)], [pm_out], cap_s=1800)
+            pm_test = align_scores(pm_out, test_ids) if pm_out.is_file() else None
+            if pm_test is not None:
+                oof_d["pub_mb"], test_d["pub_mb"] = pm_oof, pm_test
+                log("stage2", reader="pub_mb", status="ok", rows=len(test_ids))
+            else:
+                log("stage2", reader="pub_mb", status="failed-test-score")
     # Any attached Dec-2026 nextgen readers. Under NTLLM_PREFER_OOS=1
     # (default) only oof_s15_oos.npz + stage15_best may enter Stage-A
     # (full_best, when present, is scored jointly for Stage-3c); an
