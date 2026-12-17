@@ -61,6 +61,7 @@ import copy
 import json
 import math
 import re
+from fractions import Fraction
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -1359,6 +1360,565 @@ def extract_clm_tagdiff_features(data):
     return X, ok, authors
 
 
+# Short alias for the v1 extractor above.
+clm_tagdiff_features = extract_clm_tagdiff_features
+
+# --------------------------------------------------------------------------
+# Tagdiff head v2: HAC studentized-t, tail means, length interaction
+# --------------------------------------------------------------------------
+
+_TAGDIFF_TAIL_QS = (0.05, 0.10)
+
+
+def _tagdiff_balanced_accuracy(y_true, y_pred):
+    recalls = [float((np.asarray(y_pred)[np.asarray(y_true) == c] == c).mean())
+               for c in np.unique(y_true)]
+    return float(np.mean(recalls)) if recalls else float("nan")
+
+
+def _tagdiff_class_balanced_nll(logprobs, y_true):
+    # Equal weight per class present: mean NLL within class, averaged equally.
+    y_true = np.asarray(y_true)
+    if y_true.size == 0:
+        return float("nan")
+    per_row = -np.asarray(logprobs)[np.arange(len(y_true)), y_true]
+    per_class = [float(per_row[y_true == c].mean()) for c in np.unique(y_true)]
+    return float(np.mean(per_class)) if per_class else float("nan")
+
+
+def _tagdiff_logistic(C):
+    from sklearn.linear_model import LogisticRegression
+    # sklearn >=1.7: lbfgs defaults to multinomial loss for K>2; the removed
+    # `multi_class` argument must not be passed.
+    return LogisticRegression(C=float(C), class_weight="balanced",
+                              solver="lbfgs", max_iter=1000)
+
+
+def _tagdiff_group_splits(y, groups, n_splits=5):
+    from sklearn.model_selection import GroupKFold
+    y = np.asarray(y)
+    groups = np.asarray(groups).astype(str)
+    idx = np.arange(len(y))
+    n_groups = len(np.unique(groups)) if len(y) else 0
+    if n_groups >= 2:
+        return list(GroupKFold(min(int(n_splits), n_groups)).split(idx, y, groups))
+    perm = np.random.default_rng(0).permutation(idx)
+    return [(np.setdiff1d(idx, va), np.sort(va))
+            for va in np.array_split(perm, min(int(n_splits), len(y)))]
+
+
+def _tagdiff_clf_logprobs(clf, X, n_classes):
+    raw = clf.predict_proba(X)
+    probs = np.zeros((len(X), n_classes), dtype=np.float64)
+    for col, cls in enumerate(clf.classes_):
+        if 0 <= int(cls) < n_classes:
+            probs[:, int(cls)] = raw[:, col]
+    probs = np.clip(probs, 1e-15, None)
+    probs /= probs.sum(axis=1, keepdims=True)
+    return np.log(probs)
+
+
+def _tagdiff_top_mean(values, m):
+    values = np.asarray(values, dtype=np.float64)
+    if values.size == 0:
+        return 0.0
+    m = int(m)
+    if m >= values.size:
+        return float(values.mean())
+    return float(np.partition(values, values.size - m)[values.size - m:].mean())
+
+
+def _tagdiff_tail_count(q, length):
+    # ceil(q * L) computed exactly for decimal q (e.g. 0.05 = 1/20), so a
+    # mathematical integer such as 0.05*20 is not rounded up by float error.
+    frac = Fraction(str(q))
+    return max(1, (int(length) * frac.numerator + frac.denominator - 1)
+               // frac.denominator) if length else 1
+
+
+def _tagdiff_hac_variance(centered, hac_lag):
+    """Newey-West HAC variance of a centered difference series (floored)."""
+    centered = np.asarray(centered, dtype=np.float64)
+    length = len(centered)
+    if length == 0:
+        return 1e-8
+    gamma0 = float(np.dot(centered, centered) / length)
+    total = gamma0
+    for h in range(1, min(int(hac_lag), length - 1) + 1):
+        gamma_h = float(np.dot(centered[:-h], centered[h:]) / length)
+        total += 2.0 * (1.0 - h / (int(hac_lag) + 1)) * gamma_h
+    return float(max(total, 0.1 * gamma0, 1e-8))
+
+
+def _extract_clm_tagdiff_components(data, hac_lag=4):
+    """V1 tagdiff features plus the raw pieces needed for v2 t* features.
+
+    Returns a dict with ``X_pre`` (v2 layout ``13K + 8P`` whose t* columns
+    are still zero placeholders), ``ok``, ``authors``, per-row common token
+    ``lengths``, per-pair ``pair_num = sqrt(L) * mean(d)`` and per-pair
+    ``pair_v_hac`` (Newey-West variance). Per-pair v2 layout, for each
+    unordered pair ``(a, b)`` with ``d_t = lp[a, t] - lp[b, t]``:
+    ``[v1 naive-t, v1 high-entropy-t, v1 half-diff, t*, S+_0.05, S-_0.05,
+    S+_0.10, S-_0.10]``. The first three entries are computed exactly as in
+    ``extract_clm_tagdiff_features``.
+    """
+    hac_lag = int(hac_lag)
+    if hac_lag < 0:
+        raise ValueError("hac_lag must be >= 0.")
+    packed = _coerce_clm_data(data)
+    authors = [str(a) for a in np.asarray(packed["authors"]).tolist()]
+    ll = np.asarray(packed["ll"])
+    if ll.ndim != 2:
+        raise ValueError(f"CLM 'll' must be [N, K], got shape {ll.shape}.")
+    n_rows, n_authors = ll.shape
+    if len(authors) != n_authors:
+        raise ValueError(
+            f"CLM authors ({len(authors)}) do not match 'll' width ({n_authors}).")
+    flat_offsets = np.asarray(packed["traj_offsets"]).astype(np.int64).ravel()
+    if flat_offsets.size != n_rows * n_authors + 1:
+        raise ValueError("CLM 'traj_offsets' size does not match [N, K] in 'll'.")
+    lp_flat = np.asarray(packed["traj_lp"])
+    ent_flat = np.asarray(packed["traj_ent"])
+    if lp_flat.ndim != 1 or ent_flat.ndim != 1:
+        raise ValueError("CLM 'traj_lp'/'traj_ent' must be flat 1-D arrays.")
+    starts = flat_offsets[:-1].reshape(n_rows, n_authors)
+    ends = flat_offsets[1:].reshape(n_rows, n_authors)
+    if n_rows and (starts.min() < 0 or ends.max() > min(len(lp_flat), len(ent_flat))):
+        raise ValueError("CLM 'traj_offsets' exceed the flat trajectory arrays.")
+    n_pairs = n_authors * (n_authors - 1) // 2
+    n_features = 13 * n_authors + 8 * n_pairs
+    X = np.zeros((n_rows, n_features), dtype=np.float64)
+    ok = np.zeros(n_rows, dtype=bool)
+    lengths = np.zeros(n_rows, dtype=np.int64)
+    pair_num = np.zeros((n_rows, n_pairs), dtype=np.float64)
+    pair_v_hac = np.zeros((n_rows, n_pairs), dtype=np.float64)
+    for i in range(n_rows):
+        L = int((ends[i] - starts[i]).min()) if n_authors else 0
+        if L < 4:
+            continue
+        lp = np.empty((n_authors, L), dtype=np.float64)
+        ent = np.empty((n_authors, L), dtype=np.float64)
+        for c in range(n_authors):
+            s = int(starts[i, c])
+            lp[c] = np.asarray(lp_flat[s:s + L], dtype=np.float64)
+            ent[c] = np.asarray(ent_flat[s:s + L], dtype=np.float64)
+        if not (np.isfinite(lp).all() and np.isfinite(ent).all()):
+            continue
+        D = lp - lp.mean(axis=0, keepdims=True)
+        best = D.argmax(axis=0)
+        feats = []
+        for c in range(n_authors):
+            d = D[c]
+            feats.extend([
+                float(d.mean()), float(d.std()),
+                float(np.percentile(d, 10)), float(np.percentile(d, 25)),
+                float(np.percentile(d, 50)), float(np.percentile(d, 75)),
+                float(np.percentile(d, 90)),
+                float(d[:16].mean()), float(d[:32].mean()),
+                float(d[:64].mean()), float(d[L // 2:].mean()),
+                float((best == c).mean()), float(ent[c].mean()),
+            ])
+        ent_mean = ent.mean(axis=0)
+        hi = ent_mean >= np.percentile(ent_mean, 75)
+        half = L // 2
+        pair_idx = 0
+        for a in range(n_authors):
+            for b in range(a + 1, n_authors):
+                e = lp[a] - lp[b]
+                eh = e[hi]
+                feats.extend([
+                    float(e.mean() / (e.std() / math.sqrt(L) + 1e-6)),
+                    float(eh.mean() / (eh.std() / math.sqrt(len(eh)) + 1e-6))
+                    if len(eh) else 0.0,
+                    float(e[:half].mean() - e[half:].mean()),
+                ])
+                dbar = float(e.mean())
+                pair_num[i, pair_idx] = math.sqrt(L) * dbar
+                pair_v_hac[i, pair_idx] = _tagdiff_hac_variance(e - dbar, hac_lag)
+                tail_vals = []
+                for q in _TAGDIFF_TAIL_QS:
+                    m = _tagdiff_tail_count(q, L)
+                    tail_vals.append(_tagdiff_top_mean(e, m))
+                    tail_vals.append(_tagdiff_top_mean(-e, m))
+                # Placeholder 0.0 is the t* column, filled in later once the
+                # fold-train pooled variance v_ext and nu are known.
+                feats.extend([0.0] + tail_vals)
+                pair_idx += 1
+        row = np.where(np.isfinite(feats), np.asarray(feats, dtype=np.float64), 0.0)
+        X[i] = row
+        ok[i] = True
+        lengths[i] = L
+    tstar_cols = [13 * n_authors + p * 8 + 3 for p in range(n_pairs)]
+    return {"X_pre": X, "ok": ok, "authors": authors, "lengths": lengths,
+            "pair_num": pair_num, "pair_v_hac": pair_v_hac,
+            "tstar_cols": tstar_cols, "n_pairs": int(n_pairs),
+            "hac_lag": int(hac_lag)}
+
+
+def _subset_tagdiff_components(comp, idx):
+    idx = np.asarray(idx, dtype=np.int64)
+    return {"X_pre": comp["X_pre"][idx], "ok": comp["ok"][idx],
+            "authors": list(comp["authors"]), "lengths": comp["lengths"][idx],
+            "pair_num": comp["pair_num"][idx],
+            "pair_v_hac": comp["pair_v_hac"][idx],
+            "tstar_cols": list(comp["tstar_cols"]),
+            "n_pairs": int(comp["n_pairs"]), "hac_lag": int(comp["hac_lag"])}
+
+
+def _tagdiff_tstar_for_rows(comp, idx, v_ext, nu):
+    """EB variance-shrunk HAC studentized t* for rows ``idx`` of ``comp``."""
+    idx = np.asarray(idx, dtype=np.int64)
+    n_pairs = int(comp["n_pairs"])
+    if n_pairs == 0:
+        return np.zeros((len(idx), 0), dtype=np.float64)
+    v_ext = np.asarray(v_ext, dtype=np.float64).ravel()
+    if v_ext.size != n_pairs:
+        raise ValueError(
+            f"Tagdiff v_ext has {v_ext.size} entries, expected {n_pairs} pairs.")
+    nu = float(nu)
+    len_f = comp["lengths"][idx].astype(np.float64)[:, None]
+    v_hac = comp["pair_v_hac"][idx]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        var = (len_f * v_hac + nu * v_ext[None, :]) / (len_f + nu) + 1e-8
+        t_star = comp["pair_num"][idx] / np.sqrt(var)
+    return np.where(np.isfinite(t_star), t_star, 0.0)
+
+
+def _tagdiff_pooled_v_ext(comp, idx):
+    """Median HAC variance over rows ``idx`` (one value per pair)."""
+    n_pairs = int(comp["n_pairs"])
+    if n_pairs == 0:
+        return np.zeros(0, dtype=np.float64)
+    idx = np.asarray(idx, dtype=np.int64)
+    if len(idx) == 0:
+        return np.full(n_pairs, 1e-8, dtype=np.float64)
+    vals = comp["pair_v_hac"][idx]
+    vals = np.where(np.isfinite(vals), vals, 1e-8)
+    return np.maximum(np.median(vals, axis=0), 1e-8)
+
+
+def _tagdiff_median_length(comp, idx):
+    idx = np.asarray(idx, dtype=np.int64)
+    if len(idx) == 0:
+        return 1.0
+    med = float(np.median(comp["lengths"][idx].astype(np.float64)))
+    return med if np.isfinite(med) and med > 0 else 1.0
+
+
+def _build_tagdiff_raw(components_list, idx, v_ext_list, L0_list, nu):
+    """Raw (pre-standardization) v2 features for one or more backbones.
+
+    Single backbone: the v2 base features (t* filled from ``v_ext``/``nu``).
+    Multiple backbones: ``[x_0, x_1, ..., t*_0 - t*_1, t*_0 - t*_2, ...]``
+    with each backbone's t* using its own pooled variance. Also returns the
+    per-column ``log(max(L, 1) / L0)`` expansion used for the length
+    interaction (diff columns use the mean of the two backbones' log-lengths).
+    """
+    idx = np.asarray(idx, dtype=np.int64)
+    if not components_list:
+        raise ValueError("Tagdiff feature builder needs at least one backbone.")
+    if len(v_ext_list) != len(components_list) or len(L0_list) != len(components_list):
+        raise ValueError(
+            "Tagdiff feature builder needs one v_ext and one L0 per backbone.")
+    blocks, log_blocks, tstars, log_vecs = [], [], [], []
+    for comp, v_ext, L0 in zip(components_list, v_ext_list, L0_list):
+        Xb = np.array(comp["X_pre"][idx], dtype=np.float64)
+        t_star = _tagdiff_tstar_for_rows(comp, idx, v_ext, nu)
+        if t_star.shape[1]:
+            Xb[:, comp["tstar_cols"]] = t_star
+        tstars.append(t_star)
+        L0_f = float(L0)
+        if not np.isfinite(L0_f) or L0_f <= 0:
+            L0_f = 1.0
+        log_l = np.log(np.maximum(comp["lengths"][idx].astype(np.float64), 1.0) / L0_f)
+        log_vecs.append(log_l)
+        blocks.append(Xb)
+        log_blocks.append(np.repeat(log_l[:, None], Xb.shape[1], axis=1)
+                          if Xb.shape[1] else np.zeros((len(idx), 0)))
+    if len(components_list) > 1:
+        diffs, diff_logs = [], []
+        for b in range(1, len(components_list)):
+            diff = tstars[0] - tstars[b]
+            diffs.append(diff)
+            dlog = 0.5 * (log_vecs[0] + log_vecs[b])
+            diff_logs.append(np.repeat(dlog[:, None], diff.shape[1], axis=1)
+                             if diff.shape[1] else np.zeros((len(idx), 0)))
+        blocks.append(np.hstack(diffs))
+        log_blocks.append(np.hstack(diff_logs))
+    X_raw = np.hstack(blocks) if blocks else np.zeros((len(idx), 0))
+    log_exp = np.hstack(log_blocks) if log_blocks else np.zeros((len(idx), 0))
+    X_raw = np.where(np.isfinite(X_raw), X_raw, 0.0)
+    log_exp = np.where(np.isfinite(log_exp), log_exp, 0.0)
+    return X_raw, log_exp
+
+
+def _validate_tagdiff_grids(c_grid, nu_grid, len_scale_grid, hac_lag):
+    c_grid = tuple(float(c) for c in c_grid)
+    nu_grid = tuple(float(v) for v in nu_grid)
+    len_scale_grid = tuple(float(v) for v in len_scale_grid)
+    if not c_grid or any(not np.isfinite(c) or c <= 0 for c in c_grid):
+        raise ValueError("c_grid must contain positive finite C values.")
+    if not nu_grid or any(not np.isfinite(v) or v < 0 for v in nu_grid):
+        raise ValueError("nu_grid must contain nonnegative finite values.")
+    if not len_scale_grid or any(not np.isfinite(v) or v < 0
+                                  for v in len_scale_grid):
+        raise ValueError("len_scale_grid must contain nonnegative finite values.")
+    hac_lag = int(hac_lag)
+    if hac_lag < 0:
+        raise ValueError("hac_lag must be >= 0.")
+    return c_grid, nu_grid, len_scale_grid, hac_lag
+
+
+def _tagdiff_cv_select(components_list, y, groups, n_classes, *, c_grid,
+                       nu_grid, len_scale_grid):
+    """Joint (C, nu, len_scale) selection by prompt-grouped balanced NLL.
+
+    ``v_ext`` (median HAC variance) and ``L0`` (median length) are recomputed
+    strictly inside each fold's training rows. Ties keep the earliest combo
+    in (len_scale, nu, C) grid order, preferring ``len_scale=0``.
+    """
+    from sklearn.preprocessing import StandardScaler
+    y = np.asarray(y, dtype=np.int64)
+    groups = np.asarray(groups).astype(str)
+    splits = _tagdiff_group_splits(y, groups)
+    neg_log_k = -math.log(n_classes) if n_classes > 1 else 0.0
+    combos = [(C, nu, ls) for ls in len_scale_grid for nu in nu_grid for C in c_grid]
+    oofs = {combo: np.full((len(y), n_classes), neg_log_k, dtype=np.float64)
+            for combo in combos}
+    for tr, va in splits:
+        if not len(va) or not len(tr) or len(np.unique(y[tr])) < 2:
+            continue
+        v_ext_list = [_tagdiff_pooled_v_ext(comp, tr) for comp in components_list]
+        L0_list = [_tagdiff_median_length(comp, tr) for comp in components_list]
+        for nu in nu_grid:
+            X_tr, log_tr = _build_tagdiff_raw(components_list, tr, v_ext_list,
+                                              L0_list, nu)
+            X_va, log_va = _build_tagdiff_raw(components_list, va, v_ext_list,
+                                              L0_list, nu)
+            scaler = StandardScaler().fit(X_tr)
+            z_tr = scaler.transform(X_tr)
+            z_va = scaler.transform(X_va)
+            for len_scale in len_scale_grid:
+                if len_scale == 0.0:
+                    # Zero interaction columns cannot change the fit; fitting
+                    # z alone is exactly equivalent and half the width.
+                    aug_tr, aug_va = z_tr, z_va
+                else:
+                    aug_tr = np.hstack([z_tr, len_scale * z_tr * log_tr])
+                    aug_va = np.hstack([z_va, len_scale * z_va * log_va])
+                for C in c_grid:
+                    clf = _tagdiff_logistic(C).fit(aug_tr, y[tr])
+                    oofs[(C, nu, len_scale)][va] = _tagdiff_clf_logprobs(
+                        clf, aug_va, n_classes)
+    best_combo, best_nll, best_oof = None, None, None
+    for len_scale in len_scale_grid:
+        for nu in nu_grid:
+            for C in c_grid:
+                combo = (C, nu, len_scale)
+                balanced = _tagdiff_class_balanced_nll(oofs[combo], y)
+                if best_nll is None or balanced < best_nll:
+                    best_combo, best_nll, best_oof = combo, balanced, oofs[combo]
+    best_C, best_nu, best_len_scale = best_combo
+    return {"best_C": float(best_C), "best_nu": float(best_nu),
+            "best_len_scale": float(best_len_scale),
+            "best_balanced_nll": float(best_nll), "best_oof": best_oof}
+
+
+def _fit_tagdiff_from_components(components_list, y, groups, n_classes, *,
+                                 c_grid, nu_grid, len_scale_grid):
+    """CV-select hyperparameters, then refit on all (filtered) rows."""
+    from sklearn.preprocessing import StandardScaler
+    y = np.asarray(y, dtype=np.int64)
+    groups = np.asarray(groups).astype(str)
+    cv = _tagdiff_cv_select(components_list, y, groups, n_classes,
+                            c_grid=c_grid, nu_grid=nu_grid,
+                            len_scale_grid=len_scale_grid)
+    all_idx = np.arange(len(y))
+    v_ext_list = [_tagdiff_pooled_v_ext(comp, all_idx) for comp in components_list]
+    L0_list = [_tagdiff_median_length(comp, all_idx) for comp in components_list]
+    X_all, log_all = _build_tagdiff_raw(components_list, all_idx, v_ext_list,
+                                        L0_list, cv["best_nu"])
+    scaler = StandardScaler().fit(X_all)
+    z_all = scaler.transform(X_all)
+    if cv["best_len_scale"] == 0.0:
+        clf = _tagdiff_logistic(cv["best_C"]).fit(z_all, y)
+        coef_z, intercept = _tagdiff_full_coef(
+            clf.coef_, clf.intercept_, n_classes, classes=clf.classes_)
+        # Pad the (identically zero) interaction block so stored coef width
+        # is always 2 * D for v2/joint heads.
+        coef = (np.hstack([coef_z, np.zeros_like(coef_z)])
+                if coef_z.shape[1] else coef_z)
+    else:
+        aug_all = np.hstack([z_all, cv["best_len_scale"] * z_all * log_all])
+        clf = _tagdiff_logistic(cv["best_C"]).fit(aug_all, y)
+        coef, intercept = _tagdiff_full_coef(
+            clf.coef_, clf.intercept_, n_classes, classes=clf.classes_)
+    best_oof = cv["best_oof"]
+    return {"mean": scaler.mean_.astype(np.float64),
+            "scale": scaler.scale_.astype(np.float64),
+            "coef": coef, "intercept": intercept,
+            "best_C": cv["best_C"], "best_nu": cv["best_nu"],
+            "best_len_scale": cv["best_len_scale"],
+            "ext_oof_nll": float(-best_oof[all_idx, y].mean()),
+            "ext_oof_balanced_nll": float(cv["best_balanced_nll"]),
+            "ext_oof_ba": float(_tagdiff_balanced_accuracy(
+                y, best_oof.argmax(axis=1))),
+            "v_ext_list": v_ext_list, "L0_list": L0_list,
+            "n_features": int(X_all.shape[1])}
+
+
+def _tagdiff_probs_from_raw(head, X_raw, log_exp, ok, n_classes):
+    """Standardize + length-interact + apply a v2/joint head (pure NumPy)."""
+    try:
+        mean = np.asarray(head["mean"], dtype=np.float64).ravel()
+        scale = np.asarray(head["scale"], dtype=np.float64).ravel()
+        coef_raw, intercept_raw = head["coef"], head["intercept"]
+    except KeyError as exc:
+        raise ValueError(f"Tagdiff head is missing '{exc.args[0]}'.") from exc
+    coef, intercept = _tagdiff_full_coef(coef_raw, intercept_raw, n_classes)
+    if mean.shape != scale.shape or X_raw.shape[1] != mean.size:
+        raise ValueError(
+            f"Tagdiff head feature size {mean.size} does not match data "
+            f"features {X_raw.shape[1]}.")
+    if coef.shape[1] not in (mean.size, 2 * mean.size):
+        raise ValueError(
+            f"Tagdiff head coef width {coef.shape[1]} matches neither the "
+            f"raw feature size {mean.size} nor its length-augmented double.")
+    mean_safe = np.where(np.isfinite(mean), mean, 0.0)
+    scale_safe = np.where(np.isfinite(scale) & (scale != 0.0), scale, 1.0)
+    coef_safe = np.where(np.isfinite(coef), coef, 0.0)
+    intercept_safe = np.where(np.isfinite(intercept), intercept, 0.0)
+    z = (X_raw - mean_safe) / scale_safe
+    len_scale = float(head.get("best_len_scale", head.get("len_scale", 0.0)))
+    if coef_safe.shape[1] == 2 * X_raw.shape[1] and X_raw.shape[1]:
+        aug = np.hstack([z, len_scale * z * log_exp])
+    elif coef_safe.shape[1] == X_raw.shape[1]:
+        aug = z
+    else:
+        raise ValueError(
+            f"Tagdiff coef width {coef_safe.shape[1]} matches neither the "
+            f"raw feature size {X_raw.shape[1]} nor its length-augmented "
+            f"double.")
+    logits = aug @ coef_safe.T + intercept_safe
+    logits = np.nan_to_num(logits, nan=0.0, posinf=1e6, neginf=-1e6)
+    shifted = logits - logits.max(axis=1, keepdims=True)
+    logprobs = shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True))
+    probs = np.exp(logprobs)
+    logprobs = np.nan_to_num(logprobs, nan=0.0, posinf=0.0, neginf=-1e6)
+    probs = np.nan_to_num(probs, nan=0.0, posinf=1.0, neginf=0.0)
+    ok = np.asarray(ok, dtype=bool)
+    if (~ok).any():
+        probs[~ok] = 1.0 / n_classes
+        logprobs[~ok] = -math.log(n_classes) if n_classes > 1 else 0.0
+    return (logprobs.astype(np.float64), probs.astype(np.float64), ok)
+
+
+def _tagdiff_labels_groups(packed_list, authors):
+    """``(y, groups)`` from packed ``model``/``prompt_id`` (first source wins).
+
+    Every other source carrying the same fields must agree exactly, which
+    enforces the aligned-rows contract of the joint head.
+    """
+    labels = None
+    for packed in packed_list:
+        if "model" not in packed:
+            continue
+        cur = [str(x).strip() for x in np.asarray(packed["model"]).tolist()]
+        if labels is None:
+            labels = cur
+        elif cur != labels:
+            raise ValueError("CLM sources disagree on 'model' labels "
+                             "(joint backbones must be row-aligned).")
+    if labels is None:
+        raise ValueError("CLM data needs a 'model' label column for tagdiff fitting.")
+    lookup = {c: i for i, c in enumerate(authors)}
+    y = np.array([lookup.get(m, -1) for m in labels], dtype=np.int64)
+    groups = None
+    for packed in packed_list:
+        if "prompt_id" not in packed:
+            continue
+        cur = np.asarray([str(x).strip()
+                          for x in np.asarray(packed["prompt_id"]).tolist()])
+        if groups is None:
+            groups = cur
+        elif not np.array_equal(cur, groups):
+            raise ValueError("CLM sources disagree on 'prompt_id' "
+                             "(joint backbones must be row-aligned).")
+    if groups is None:
+        for packed in packed_list:
+            if "ids" not in packed:
+                continue
+            cur = np.asarray([str(x) for x in np.asarray(packed["ids"]).tolist()])
+            if groups is None:
+                groups = cur
+            elif not np.array_equal(cur, groups):
+                raise ValueError("CLM sources disagree on 'ids' "
+                                 "(joint backbones must be row-aligned).")
+    if groups is None:
+        groups = np.asarray([str(i) for i in range(len(labels))])
+    return y, np.asarray(groups).astype(str)
+
+
+def _tagdiff_source_list(sources):
+    from collections.abc import Mapping
+    if isinstance(sources, (str, Path, Mapping)) or (
+            hasattr(sources, "files") and hasattr(sources, "__getitem__")):
+        return [sources]
+    return list(sources)
+
+
+def _add_tagdiff_zero_shot(payload, out_path, *, predict_data, predict_fn,
+                           labels_packed, authors, eval_filename):
+    """Zero-shot eval block shared by v2/joint fits (labels from eval file)."""
+    lookup = {c: i for i, c in enumerate(authors)}
+    logprobs, probs, ok_eval = predict_fn(predict_data, payload)
+    ids_eval = ([str(i) for i in np.asarray(labels_packed["ids"]).tolist()]
+                if "ids" in labels_packed
+                else [str(i) for i in range(len(ok_eval))])
+    arrays = {}
+    zero_shot_metrics, zero_shot_ba, zero_shot_balanced = None, None, None
+    if "model" in labels_packed:
+        eval_labels = [str(m).strip()
+                       for m in np.asarray(labels_packed["model"]).tolist()]
+        y_eval = np.array([lookup.get(m, -1) for m in eval_labels],
+                          dtype=np.int64)
+        labelled_ok = ok_eval & (y_eval >= 0)
+        if labelled_ok.any() and len(np.unique(y_eval[labelled_ok])) >= 1:
+            zero_shot_ba = _tagdiff_balanced_accuracy(
+                y_eval[labelled_ok], probs[labelled_ok].argmax(axis=1))
+            zero_shot_nll = float(-logprobs[labelled_ok, y_eval[labelled_ok]].mean())
+            zero_shot_balanced = _tagdiff_class_balanced_nll(
+                logprobs[labelled_ok], y_eval[labelled_ok])
+            zero_shot_metrics = {
+                "balanced_accuracy": float(zero_shot_ba),
+                "nll": zero_shot_nll,
+                "balanced_nll": float(zero_shot_balanced),
+                "n_eval": int(len(ok_eval)),
+                "n_labelled_ok": int(labelled_ok.sum()),
+            }
+            arrays["zero_shot_nll"] = np.asarray(zero_shot_nll)
+            arrays["zero_shot_balanced_nll"] = np.asarray(float(zero_shot_balanced))
+            arrays["balanced_nll"] = np.asarray(float(zero_shot_balanced))
+        ba_value = float(zero_shot_ba) if zero_shot_ba is not None else float("nan")
+        arrays["y"] = y_eval
+        arrays["ba"] = np.asarray(ba_value)
+        arrays["balanced_accuracy"] = np.asarray(ba_value)
+        arrays["zero_shot_ba"] = np.asarray(ba_value)
+    eval_path = Path(out_path).parent / eval_filename
+    eval_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(eval_path, ids=np.asarray(ids_eval), authors=np.asarray(authors),
+             ok=ok_eval, probs=probs, logprobs=logprobs, **arrays)
+    payload["zero_shot_metrics"] = zero_shot_metrics
+    payload["zero_shot_ba"] = (
+        float(zero_shot_ba) if zero_shot_ba is not None else None)
+    payload["zero_shot_balanced_nll"] = (
+        float(zero_shot_balanced) if zero_shot_balanced is not None else None)
+    payload["zero_shot_nll"] = (
+        float(zero_shot_metrics["nll"]) if zero_shot_metrics else None)
+    payload["zero_shot_eval_path"] = str(eval_path)
+    return payload
+
+
 def _load_tagdiff_head(head_json_or_dict):
     """Load a tagdiff head from a JSON path or an in-memory mapping."""
     if isinstance(head_json_or_dict, (str, Path)):
@@ -1372,25 +1932,46 @@ def _load_tagdiff_head(head_json_or_dict):
 
 
 def fit_clm_tagdiff_head(ext_npz, out_json, *, eval_npz=None,
-                         c_grid=(0.03, 0.1, 0.3, 1.0)):
+                         c_grid=(0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0),
+                         feature_version="v2", nu_grid=(16.0, 32.0, 64.0),
+                         len_scale_grid=(0.0, 0.25, 0.5), hac_lag=4):
     """Fit a zero-official-exposure tagdiff logistic head on external rows.
 
     Uses only valid ``ok`` rows of ``ext_npz`` whose ``model`` label is one
-    of the packed ``authors`` (never ``train.csv``); selects ``C`` from
-    ``c_grid`` by prompt-group ``GroupKFold`` OOF class-balanced NLL on
-    ``ext_npz`` alone (equal weight per class present: mean NLL within
-    each class, averaged equally across present classes;
+    of the packed ``authors`` (never ``train.csv``); selects hyperparameters
+    by prompt-group ``GroupKFold`` OOF class-balanced NLL on ``ext_npz``
+    alone (equal weight per class present: mean NLL within each class,
+    averaged equally across present classes;
     ``n_splits=min(5, n_unique_groups)``; a single-group file falls back
     to a deterministic row split, since group CV is then impossible).
     Saves a pickle-free JSON head (``authors``, ``mean``, ``scale``,
     normalized ``(K, D)`` ``coef`` aligned to ``authors`` order, ...) to
     ``out_json`` and returns the summary dict. The summary/JSON carry
     ``ext_oof_nll`` (unweighted), ``ext_oof_balanced_nll`` and its alias
-    ``balanced_nll`` for the selected ``C``. With ``eval_npz``, also
-    writes the sibling ``tagdiff_zero_shot_eval.npz`` and records the
+    ``balanced_nll`` for the selected hyperparameters. With ``eval_npz``,
+    also writes the sibling ``tagdiff_zero_shot_eval.npz`` and records the
     zero-shot within-family balanced accuracy (file's own ``model``
     labels only) in the returned summary and JSON.
+
+    ``feature_version="v2"`` (default) adds, per author pair, an
+    empirical-Bayes-shrunk Newey-West HAC studentized t* (``hac_lag``,
+    shrinkage ``nu`` toward the fold-train pooled HAC variance ``v_ext``,
+    median over valid training rows), two-sided trimmed tail means at
+    ``q in (0.05, 0.10)``, and a standardized length interaction
+    ``[z, len_scale * z * log(L / L0)]`` (``L0`` = fold-train median token
+    length). ``best_C``, ``best_nu`` and ``best_len_scale`` jointly minimize
+    the external prompt-grouped OOF balanced NLL, with ``v_ext``/``L0``
+    recomputed strictly inside each fold train. ``feature_version="v1"``
+    reproduces the original head exactly (only ``C`` is selected).
     """
+    feature_version = str(feature_version).strip().lower()
+    if feature_version not in ("v1", "v2"):
+        raise ValueError(
+            f"feature_version must be 'v1' or 'v2', got {feature_version!r}.")
+    if feature_version == "v2":
+        return _fit_clm_tagdiff_head_v2(
+            ext_npz, out_json, eval_npz=eval_npz, c_grid=c_grid,
+            nu_grid=nu_grid, len_scale_grid=len_scale_grid, hac_lag=hac_lag)
     from sklearn.linear_model import LogisticRegression
     from sklearn.model_selection import GroupKFold
     from sklearn.preprocessing import StandardScaler
@@ -1479,6 +2060,7 @@ def fit_clm_tagdiff_head(ext_npz, out_json, *, eval_npz=None,
     coef, intercept = _tagdiff_full_coef(clf.coef_, clf.intercept_, n_classes,
                                          classes=clf.classes_)
     payload = {
+        "feature_version": "v1",
         "authors": list(authors),
         "mean": scaler.mean_.astype(np.float64).tolist(),
         "scale": scaler.scale_.astype(np.float64).tolist(),
@@ -1560,8 +2142,47 @@ def predict_clm_tagdiff_head(data, head_json_or_dict):
     head with ``coef`` of shape ``(1, D)`` is accepted alongside the
     normalized ``(K, D)`` layout. Numerically stable log-softmax;
     ``ok=False`` rows get uniform probs and ``-log(K)`` logprobs.
+
+    Dispatch is on ``head.get("feature_version", "v1")``: heads without the
+    field (all legacy v1 JSONs) take the original v1 path below unchanged,
+    so they predict bit-identically; ``"v2"`` heads use the HAC/tail/length
+    features stored in the head (``v_ext``, ``L0``, ``best_nu``,
+    ``best_len_scale``, ``hac_lag``).
     """
     head = _load_tagdiff_head(head_json_or_dict)
+    feature_version = str(head.get("feature_version", "v1") or "v1").strip().lower()
+    if feature_version == "joint_v2":
+        raise ValueError(
+            "Joint tagdiff heads must be evaluated with "
+            "predict_joint_clm_tagdiff_head.")
+    if feature_version == "v2":
+        comp = _extract_clm_tagdiff_components(
+            data, hac_lag=int(head.get("hac_lag", 4)))
+        authors_data = list(comp["authors"])
+        authors_head = ([str(a) for a in head["authors"]]
+                        if "authors" in head else list(authors_data))
+        if authors_head != authors_data:
+            raise ValueError(
+                f"Tagdiff head authors {authors_head} do not match data "
+                f"authors {authors_data}.")
+        n_classes_v2 = len(authors_head)
+        if head.get("v_ext") is None:
+            v_ext_v2 = np.zeros(comp["n_pairs"], dtype=np.float64)
+        else:
+            v_ext_v2 = np.asarray(head["v_ext"], dtype=np.float64).ravel()
+        if v_ext_v2.size != comp["n_pairs"]:
+            raise ValueError(
+                f"Tagdiff v2 head v_ext has {v_ext_v2.size} entries, "
+                f"expected {comp['n_pairs']} pairs.")
+        nu_v2 = float(head.get("best_nu", head.get("nu", 32.0)))
+        L0_v2 = float(head.get("L0", 1.0))
+        X_raw, log_exp = _build_tagdiff_raw(
+            [comp], np.arange(comp["X_pre"].shape[0]), [v_ext_v2], [L0_v2], nu_v2)
+        return _tagdiff_probs_from_raw(head, X_raw, log_exp, comp["ok"],
+                                       n_classes_v2)
+    if feature_version != "v1":
+        raise ValueError(
+            f"Unknown tagdiff feature_version {feature_version!r}.")
     X, ok, authors_data = extract_clm_tagdiff_features(data)
     authors_head = ([str(a) for a in head["authors"]]
                     if "authors" in head else list(authors_data))
@@ -1597,6 +2218,292 @@ def predict_clm_tagdiff_head(data, head_json_or_dict):
         probs[~ok] = 1.0 / n_classes
         logprobs[~ok] = -math.log(n_classes) if n_classes > 1 else 0.0
     return (logprobs.astype(np.float64), probs.astype(np.float64), ok)
+
+
+def _fit_clm_tagdiff_head_v2(ext_npz, out_json, *, eval_npz=None, c_grid,
+                             nu_grid, len_scale_grid, hac_lag):
+    """``feature_version="v2"`` implementation of ``fit_clm_tagdiff_head``."""
+    c_grid, nu_grid, len_scale_grid, hac_lag = _validate_tagdiff_grids(
+        c_grid, nu_grid, len_scale_grid, hac_lag)
+    packed = _coerce_clm_data(ext_npz)
+    comp = _extract_clm_tagdiff_components(packed, hac_lag=hac_lag)
+    authors = list(comp["authors"])
+    n_classes = len(authors)
+    y_all, groups_all = _tagdiff_labels_groups([packed], authors)
+    if len(y_all) != comp["X_pre"].shape[0]:
+        raise ValueError("CLM 'model' labels do not match the trajectory rows.")
+    keep = comp["ok"] & (y_all >= 0)
+    filt = _subset_tagdiff_components(comp, np.flatnonzero(keep))
+    y, groups = y_all[keep], groups_all[keep]
+    if len(y) < 4 or len(np.unique(y)) < 2:
+        raise ValueError(
+            f"Tagdiff fitting needs >=2 labelled classes over several valid "
+            f"rows; got {len(y)} usable rows, "
+            f"counts={np.bincount(y, minlength=n_classes).tolist() if len(y) else []}.")
+    fitted = _fit_tagdiff_from_components(
+        [filt], y, groups, n_classes, c_grid=c_grid, nu_grid=nu_grid,
+        len_scale_grid=len_scale_grid)
+    pairs = [[authors[a], authors[b]]
+             for a in range(n_classes) for b in range(a + 1, n_classes)]
+    payload = {
+        "feature_version": "v2",
+        "authors": list(authors),
+        "mean": fitted["mean"].tolist(),
+        "scale": fitted["scale"].tolist(),
+        "coef": fitted["coef"].tolist(),
+        "intercept": fitted["intercept"].tolist(),
+        "best_C": float(fitted["best_C"]),
+        "best_nu": float(fitted["best_nu"]),
+        "nu": float(fitted["best_nu"]),
+        "best_len_scale": float(fitted["best_len_scale"]),
+        "len_scale": float(fitted["best_len_scale"]),
+        "hac_lag": int(hac_lag),
+        "tail_qs": list(_TAGDIFF_TAIL_QS),
+        "v_ext": fitted["v_ext_list"][0].astype(np.float64).tolist(),
+        "L0": float(fitted["L0_list"][0]),
+        "pairs": pairs,
+        "ext_oof_ba": float(fitted["ext_oof_ba"]),
+        "ext_oof_nll": float(fitted["ext_oof_nll"]),
+        "ext_oof_balanced_nll": float(fitted["ext_oof_balanced_nll"]),
+        "balanced_nll": float(fitted["ext_oof_balanced_nll"]),
+        "n_features": int(fitted["n_features"]),
+        "n_coef_features": int(fitted["coef"].shape[1]),
+        "n_rows_used": int(len(y)),
+        "zero_official_train_exposure": True,
+    }
+    out_path = Path(out_json)
+    if eval_npz is not None:
+        _add_tagdiff_zero_shot(
+            payload, out_path, predict_data=eval_npz,
+            predict_fn=predict_clm_tagdiff_head,
+            labels_packed=_coerce_clm_data(eval_npz), authors=authors,
+            eval_filename="tagdiff_zero_shot_eval.npz")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2) + "\n")
+    summary = dict(payload)
+    summary["out_json"] = str(out_path)
+    return summary
+
+
+def _joint_backbone_names(head, fallback_count):
+    raw = head.get("backbones")
+    if isinstance(raw, (list, tuple)) and raw:
+        names = []
+        for i, item in enumerate(raw):
+            if isinstance(item, dict):
+                names.append(str(item.get("name", f"backbone_{i}")))
+            else:
+                names.append(str(item))
+        return names
+    details = head.get("backbone_details")
+    if isinstance(details, (list, tuple)) and details:
+        return [str(d.get("name", f"backbone_{i}")) if isinstance(d, dict)
+                else f"backbone_{i}" for i, d in enumerate(details)]
+    v_ext = head.get("v_ext")
+    if isinstance(v_ext, (list, tuple)):
+        count = len(v_ext)
+    elif isinstance(v_ext, dict):
+        count = len(v_ext)
+    else:
+        count = int(fallback_count)
+    return [f"backbone_{i}" for i in range(count)]
+
+
+def _joint_per_backbone(head, key, names):
+    value = head.get(key)
+    if isinstance(value, dict):
+        try:
+            return [value[name] for name in names]
+        except KeyError as exc:
+            raise ValueError(
+                f"Joint tagdiff head {key} is missing backbone {exc.args[0]!r}.") from exc
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value] * len(names)
+
+
+def fit_joint_clm_tagdiff_head(ext_sources, out_json, *, eval_sources=None,
+                               c_grid=(0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0),
+                               nu_grid=(16.0, 32.0, 64.0),
+                               len_scale_grid=(0.0, 0.25, 0.5), hac_lag=4,
+                               backbone_names=None, backbones=None):
+    """Fit a dual-backbone joint zero-exposure tagdiff head (``joint_v2``).
+
+    ``ext_sources`` is a list of packed CLM score dicts/paths
+    ``[scores_A, scores_B, ...]`` sharing the same author order, the same
+    external rows, ``prompt_id``s and ``model`` labels (sources carrying
+    those fields must agree exactly), but possibly different tokenizers
+    (hence different per-backbone token lengths). V2 features are extracted
+    per backbone and concatenated as ``[x_0, x_1, ..., t*_0 - t*_1, ...]``;
+    the joint vector is standardized, augmented with the per-backbone
+    length interaction ``len_scale * z * log(L_b / L0_b)``, and a balanced
+    L2 logistic head is fitted. ``best_C``/``best_nu``/``best_len_scale``
+    jointly minimize prompt-grouped external OOF class-balanced NLL, with
+    each backbone's ``v_ext``/``L0`` recomputed strictly inside each fold
+    train. The JSON head stores ``backbones`` metadata plus per-backbone
+    ``v_ext``/``L0`` and ``feature_version="joint_v2"``. With
+    ``eval_sources`` (aligned test dicts), also writes the sibling
+    ``tagdiff_joint_zero_shot_eval.npz`` from the eval files' own labels.
+    """
+    c_grid, nu_grid, len_scale_grid, hac_lag = _validate_tagdiff_grids(
+        c_grid, nu_grid, len_scale_grid, hac_lag)
+    sources = _tagdiff_source_list(ext_sources)
+    if not sources:
+        raise ValueError("fit_joint_clm_tagdiff_head needs at least one source.")
+    names_in = backbone_names if backbone_names is not None else backbones
+    if names_in is None:
+        names = [f"backbone_{i}" for i in range(len(sources))]
+    elif isinstance(names_in, str):
+        names = [names_in]
+    else:
+        names = [str(n) for n in names_in]
+    if len(names) != len(sources):
+        raise ValueError(
+            f"Got {len(names)} backbone names for {len(sources)} sources.")
+    if len(set(names)) != len(names):
+        raise ValueError("Joint backbone names must be unique.")
+    packed_list = [_coerce_clm_data(s) for s in sources]
+    components = [_extract_clm_tagdiff_components(p, hac_lag=hac_lag)
+                  for p in packed_list]
+    authors = list(components[0]["authors"])
+    for name, comp in zip(names[1:], components[1:]):
+        if list(comp["authors"]) != authors:
+            raise ValueError(
+                f"Joint backbone {name!r} authors {comp['authors']} do not "
+                f"match the first backbone authors {authors}.")
+    n_rows = components[0]["X_pre"].shape[0]
+    for name, comp in zip(names[1:], components[1:]):
+        if comp["X_pre"].shape[0] != n_rows:
+            raise ValueError(
+                f"Joint backbone {name!r} has {comp['X_pre'].shape[0]} rows, "
+                f"expected {n_rows} (sources must be row-aligned).")
+    n_classes = len(authors)
+    y_all, groups_all = _tagdiff_labels_groups(packed_list, authors)
+    if len(y_all) != n_rows:
+        raise ValueError("CLM 'model' labels do not match the trajectory rows.")
+    ok_joint = components[0]["ok"].copy()
+    for comp in components[1:]:
+        ok_joint &= comp["ok"]
+    keep = ok_joint & (y_all >= 0)
+    filt = [_subset_tagdiff_components(c, np.flatnonzero(keep))
+            for c in components]
+    y, groups = y_all[keep], groups_all[keep]
+    if len(y) < 4 or len(np.unique(y)) < 2:
+        raise ValueError(
+            f"Joint tagdiff fitting needs >=2 labelled classes over several "
+            f"valid rows; got {len(y)} usable rows, "
+            f"counts={np.bincount(y, minlength=n_classes).tolist() if len(y) else []}.")
+    fitted = _fit_tagdiff_from_components(
+        filt, y, groups, n_classes, c_grid=c_grid, nu_grid=nu_grid,
+        len_scale_grid=len_scale_grid)
+    v_ext_list = [v.astype(np.float64).tolist() for v in fitted["v_ext_list"]]
+    L0_list = [float(v) for v in fitted["L0_list"]]
+    pairs = [[authors[a], authors[b]]
+             for a in range(n_classes) for b in range(a + 1, n_classes)]
+    payload = {
+        "feature_version": "joint_v2",
+        "authors": list(authors),
+        "backbones": list(names),
+        "backbone_details": [
+            {"name": name, "authors": list(authors),
+             "v_ext": v_ext_list[i], "L0": L0_list[i]}
+            for i, name in enumerate(names)],
+        "n_backbones": int(len(names)),
+        "mean": fitted["mean"].tolist(),
+        "scale": fitted["scale"].tolist(),
+        "coef": fitted["coef"].tolist(),
+        "intercept": fitted["intercept"].tolist(),
+        "best_C": float(fitted["best_C"]),
+        "best_nu": float(fitted["best_nu"]),
+        "nu": float(fitted["best_nu"]),
+        "best_len_scale": float(fitted["best_len_scale"]),
+        "len_scale": float(fitted["best_len_scale"]),
+        "hac_lag": int(hac_lag),
+        "tail_qs": list(_TAGDIFF_TAIL_QS),
+        "v_ext": v_ext_list,
+        "v_ext_per_backbone": v_ext_list,
+        "L0": L0_list,
+        "L0_per_backbone": L0_list,
+        "pairs": pairs,
+        "tstar_diff": "t_star_0 - t_star_b for each backbone b >= 1",
+        "ext_oof_ba": float(fitted["ext_oof_ba"]),
+        "ext_oof_nll": float(fitted["ext_oof_nll"]),
+        "ext_oof_balanced_nll": float(fitted["ext_oof_balanced_nll"]),
+        "balanced_nll": float(fitted["ext_oof_balanced_nll"]),
+        "n_features": int(fitted["n_features"]),
+        "n_coef_features": int(fitted["coef"].shape[1]),
+        "n_rows_used": int(len(y)),
+        "zero_official_train_exposure": True,
+    }
+    out_path = Path(out_json)
+    if eval_sources is not None:
+        eval_list = _tagdiff_source_list(eval_sources)
+        if len(eval_list) != len(sources):
+            raise ValueError(
+                f"Got {len(eval_list)} eval sources for {len(sources)} backbones.")
+        packed_eval = [_coerce_clm_data(s) for s in eval_list]
+        labels_packed = next((p for p in packed_eval if "model" in p),
+                             packed_eval[0])
+        _add_tagdiff_zero_shot(
+            payload, out_path, predict_data=eval_list,
+            predict_fn=predict_joint_clm_tagdiff_head,
+            labels_packed=labels_packed, authors=authors,
+            eval_filename="tagdiff_joint_zero_shot_eval.npz")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2) + "\n")
+    summary = dict(payload)
+    summary["out_json"] = str(out_path)
+    return summary
+
+
+def predict_joint_clm_tagdiff_head(data_sources, head_json_or_dict):
+    """Pure-NumPy joint tagdiff inference on aligned per-backbone CLMs.
+
+    ``data_sources`` is ``[test_A, test_B, ...]`` (packed dicts/paths, one
+    per backbone, same author order and row alignment as in fitting; token
+    lengths may differ per backbone). Returns ``(logprobs [N, K], probs
+    [N, K], ok [N])`` where ``ok`` requires every backbone to be valid;
+    ``ok=False`` rows get uniform probs and ``-log(K)`` logprobs.
+    """
+    head = _load_tagdiff_head(head_json_or_dict)
+    feature_version = str(head.get("feature_version", "v1") or "v1").strip().lower()
+    if feature_version != "joint_v2":
+        raise ValueError(
+            "predict_joint_clm_tagdiff_head requires a "
+            f"feature_version='joint_v2' head, got {feature_version!r}.")
+    sources = _tagdiff_source_list(data_sources)
+    names = _joint_backbone_names(head, len(sources))
+    if len(sources) != len(names):
+        raise ValueError(
+            f"Joint tagdiff head has {len(names)} backbones {names}, but "
+            f"{len(sources)} test sources were given.")
+    hac_lag = int(head.get("hac_lag", 4))
+    components = [_extract_clm_tagdiff_components(s, hac_lag=hac_lag)
+                  for s in sources]
+    authors_head = ([str(a) for a in head["authors"]]
+                    if "authors" in head else list(components[0]["authors"]))
+    for name, comp in zip(names, components):
+        if list(comp["authors"]) != authors_head:
+            raise ValueError(
+                f"Joint backbone {name!r} authors {comp['authors']} do not "
+                f"match head authors {authors_head}.")
+    n_rows = components[0]["X_pre"].shape[0]
+    for name, comp in zip(names[1:], components[1:]):
+        if comp["X_pre"].shape[0] != n_rows:
+            raise ValueError(
+                f"Joint backbone {name!r} has {comp['X_pre'].shape[0]} test "
+                f"rows, expected {n_rows}.")
+    v_ext_list = [np.asarray(v, dtype=np.float64).ravel()
+                  for v in _joint_per_backbone(head, "v_ext", names)]
+    L0_list = [float(v) for v in _joint_per_backbone(head, "L0", names)]
+    nu = float(head.get("best_nu", head.get("nu", 32.0)))
+    X_raw, log_exp = _build_tagdiff_raw(
+        components, np.arange(n_rows), v_ext_list, L0_list, nu)
+    ok_joint = components[0]["ok"].copy()
+    for comp in components[1:]:
+        ok_joint &= comp["ok"]
+    return _tagdiff_probs_from_raw(head, X_raw, log_exp, ok_joint,
+                                   len(authors_head))
 
 
 # --------------------------------------------------------------------------

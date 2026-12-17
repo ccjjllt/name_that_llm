@@ -971,8 +971,9 @@ def _validate_gbw_lambdas(lambdas, lam_g, lam_b, lam_w):
         vals = (float(lam_g), float(lam_b), float(lam_w))
     if any(np.isnan(v) or v < 0 for v in vals):
         raise ValueError("lambdas must be >= 0 (inf disables a channel)")
-    if not (vals[0] <= vals[1] <= vals[2]):
-        raise ValueError("lambdas must be ordered: lambda_G <= lambda_B <= lambda_W")
+    finite = [v for v in vals if np.isfinite(v)]
+    if any(a > b for a, b in zip(finite, finite[1:])):
+        raise ValueError("finite lambdas must be ordered: lambda_G <= lambda_B <= lambda_W")
     return vals
 
 

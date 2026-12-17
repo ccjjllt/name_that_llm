@@ -23,7 +23,9 @@ Marginals are exact reverse-mode derivatives
 from __future__ import annotations
 
 import math
+import os
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from scipy.special import expit, gammaln, log_softmax, logsumexp
@@ -787,8 +789,10 @@ def _row_softmax(scores):
     return np.where(s > 0, e / np.where(s > 0, s, 1.0), 1.0 / C if C else e)
 
 
-def soft_exact_marginals(u, b, rho):
-    """Exact soft-collision marginals for one block (FP64, author sweep).
+def _soft_exact_marginals_h(u_arr, b_arr, rho_f):
+    """Original (Dprev, H) form; used for ``rho < _SOFT_A_MIN_RHO``.
+
+    Assumes validated ``u_arr``/``b_arr``/``rho_f`` with ``k >= 1``.
 
     An assignment ``y`` of the ``k`` rows to authors has weight
 
@@ -806,6 +810,520 @@ def soft_exact_marginals(u, b, rho):
     gradient: per-author layers ``D_prev`` are saved and ``H`` is
     recomputed in the backward sweep, keeping memory ``O(C * 2^k)``.
 
+    Implementation note (exact, zero approximation): bit-``i`` updates
+    use zero-copy stride views ``A.reshape(-1, 2, 1 << i)`` (``[:, 0]``
+    is the ``src`` set, ``[:, 1]`` the ``dst`` set) with pre-allocated
+    scratch buffers, so the ``C x k`` loops perform no large
+    allocations and no fancy-index gathers.  Backward ``H`` snapshots
+    go into one pre-allocated ``(k+1, 2^k)`` buffer (skipped entirely
+    for ``rho = 0``, where the ``H`` term vanishes), and the ``q`` dot
+    products run on contiguous pre-allocated copies, keeping the
+    arithmetic identical to the reference fancy-index implementation.
+    Only ``v == 0.0`` entries are skipped.
+
+    Returns ``(log_Z, q)``.  If the model is infeasible (``rho = 0`` and
+    ``k > C``) returns ``(-inf, independent softmax(b + u))``.
+    """
+    k, C = u_arr.shape
+    scores = u_arr + b_arr[None, :]
+    row_shift = scores.max(axis=1)
+    if not np.isfinite(row_shift).all():
+        raise ValueError("each row of b + u must have at least one finite entry")
+    with np.errstate(under="ignore"):
+        v = np.exp(scores - row_shift[:, None])
+
+    size = 1 << k
+    full = size - 1
+    # Pre-allocated buffers: per-author D layers (read-only in backward),
+    # one H scratch, one Dnext scratch, two half-size temporaries and
+    # ping-pong adjoint buffers.  Bit-i slices via reshape views:
+    # A.reshape(-1, 2, step)[:, 0] is bit i == 0 (src), [:, 1] is dst.
+    layers_buf = np.zeros((C + 1, size), dtype=np.float64)
+    layers_buf[0, 0] = 1.0
+    Hbuf = np.zeros(size, dtype=np.float64)
+    Dnext = np.empty(size, dtype=np.float64)
+    tmp_half = np.empty(size // 2, dtype=np.float64)
+    tmp2_half = np.empty(size // 2, dtype=np.float64)
+    taus: list[float] = []
+    cumlog = 0.0
+    for c in range(C):
+        Dprev = layers_buf[c]
+        Hbuf.fill(0.0)
+        vc = v[:, c]
+        for i in range(k):
+            vi = vc[i]
+            if vi == 0.0:
+                continue
+            step = 1 << i
+            H0 = Hbuf.reshape(-1, 2, step)[:, 0, :]
+            if rho_f == 0.0:
+                # Same products as copy-then-scale, one pass fewer.
+                np.multiply(Dprev.reshape(-1, 2, step)[:, 0, :], vi,
+                            out=tmp_half.reshape(H0.shape))
+            else:
+                if rho_f == 1.0:
+                    np.add(Dprev.reshape(-1, 2, step)[:, 0, :], H0, out=tmp_half.reshape(H0.shape))
+                else:
+                    np.multiply(H0, rho_f, out=tmp_half.reshape(H0.shape))
+                    tmp_half.reshape(H0.shape)[:] += Dprev.reshape(-1, 2, step)[:, 0, :]
+                tmp_half *= vi
+            Hbuf.reshape(-1, 2, step)[:, 1, :] += tmp_half.reshape(H0.shape)
+        np.add(Dprev, Hbuf, out=Dnext)
+        tau = float(Dnext.max()) if size else 0.0
+        if not np.isfinite(tau) or tau <= 0.0:
+            raise FloatingPointError("soft DP forward pass underflowed to zero")
+        Dnext /= tau
+        np.copyto(layers_buf[c + 1], Dnext)
+        taus.append(tau)
+        cumlog += math.log(tau)
+
+    D_final = layers_buf[C]
+    if D_final[full] <= 0.0 or not np.isfinite(D_final[full]):
+        return -np.inf, _row_softmax(scores)
+    log_Z = float(row_shift.sum() + cumlog + math.log(float(D_final[full])))
+
+    # Exact reverse mode.  Treating every tau_c as a fixed constant is
+    # exact: with constants tau_c* the scaled recursion computes the
+    # unscaled value divided by prod tau_c*, and the +log tau_c* terms
+    # in log Z cancel that divisor.  lam is rescaled per layer for
+    # stability; q_scale tracks the product of those rescalings so every
+    # author layer is recorded on one common scale (rescaling lam alone
+    # would otherwise scale each author column differently).
+    q = np.zeros((k, C), dtype=np.float64)
+    lam_src = np.zeros(size, dtype=np.float64)
+    lam_src[full] = 1.0
+    adj_D = np.empty(size, dtype=np.float64)
+    adj_H = np.empty(size, dtype=np.float64)
+    # Pre-allocated H snapshots (rho > 0 only) and a contiguous g_dst
+    # copy buffer so q uses the same BLAS dot as the reference code.
+    Hs_buf = np.empty((k + 1, size), dtype=np.float64) if rho_f != 0.0 else None
+    g_buf = np.empty(size // 2, dtype=np.float64)
+    q_scale = 1.0
+    for c in range(C - 1, -1, -1):
+        Dprev = layers_buf[c]
+        tau = taus[c]
+        vc = v[:, c]
+        if rho_f != 0.0:
+            # Recompute H snapshots H^(0..k) into the pre-allocated
+            # buffer (same values/arithmetic as the forward pass).
+            assert Hs_buf is not None
+            Hs_buf[0].fill(0.0)
+            for i in range(k):
+                np.copyto(Hs_buf[i + 1], Hs_buf[i])
+                vi = vc[i]
+                if vi == 0.0:
+                    continue
+                step = 1 << i
+                Hcur0 = Hs_buf[i].reshape(-1, 2, step)[:, 0, :]
+                D0 = Dprev.reshape(-1, 2, step)[:, 0, :]
+                if rho_f == 1.0:
+                    np.add(D0, Hcur0, out=tmp_half.reshape(Hcur0.shape))
+                else:
+                    np.multiply(Hcur0, rho_f, out=tmp_half.reshape(Hcur0.shape))
+                    tmp_half.reshape(Hcur0.shape)[:] += D0
+                tmp_half *= vi
+                Hs_buf[i + 1].reshape(-1, 2, step)[:, 1, :] += tmp_half.reshape(Hcur0.shape)
+        np.divide(lam_src, tau, out=adj_H)
+        np.copyto(adj_D, adj_H)
+        for i in range(k - 1, -1, -1):
+            vi = vc[i]
+            if vi == 0.0:
+                continue
+            step = 1 << i
+            D0 = Dprev.reshape(-1, 2, step)[:, 0, :]
+            g_dst = adj_H.reshape(-1, 2, step)[:, 1, :]
+            g_shape = g_dst.shape
+            np.copyto(g_buf.reshape(g_shape), g_dst)
+            if rho_f != 0.0:
+                assert Hs_buf is not None
+                Hold0 = Hs_buf[i].reshape(-1, 2, step)[:, 0, :]
+                if rho_f == 1.0:
+                    np.add(D0, Hold0, out=tmp_half.reshape(g_shape))
+                else:
+                    np.multiply(Hold0, rho_f, out=tmp_half.reshape(g_shape))
+                    tmp_half.reshape(g_shape)[:] += D0
+            else:
+                np.copyto(tmp_half.reshape(g_shape), D0)
+            q[i, c] = q_scale * vi * float(np.dot(g_buf, tmp_half))
+            np.multiply(g_buf, vi, out=tmp2_half)
+            adj_D.reshape(-1, 2, step)[:, 0, :] += tmp2_half.reshape(g_shape)
+            if rho_f != 0.0:
+                # (rho * vi) scalar first, matching the reference order.
+                np.multiply(g_buf, rho_f * vi, out=tmp2_half)
+                adj_H.reshape(-1, 2, step)[:, 0, :] += tmp2_half.reshape(g_shape)
+        lam_src = adj_D
+        mx = float(np.max(np.abs(lam_src))) if size else 0.0
+        if np.isfinite(mx) and mx > 0.0:
+            lam_src /= mx
+            q_scale *= mx
+
+    q = np.maximum(q, 0.0)
+    fallback = _row_softmax(scores)
+    for i in range(k):
+        s = float(q[i].sum())
+        q[i] = q[i] / s if np.isfinite(s) and s > 0.0 else fallback[i]
+    return log_Z, q
+
+
+# ----------------------------------------------------------------------
+# Soft DP fast paths: A-form (rho >= 0.01) and batched CUDA FP64
+# ----------------------------------------------------------------------
+# The A-form is restricted to rho >= 0.01: its combine step
+# (A - Dprev) / rho amplifies FP64 rounding by 1/rho, which at
+# rho = 1e-6 would destroy the 1e-12 parity target.  The H-form above
+# is kept for smaller rho (including rho = 0).
+_SOFT_A_MIN_RHO = 0.01
+_SOFT_GPU_MIN_K = 12
+_SOFT_GPU_MAX_BYTES = 256 * 1024 * 1024
+_TORCH_MOD = None
+_TORCH_TRIED = False
+
+
+def _load_torch():
+    """Lazily import torch once (cached); None if unavailable."""
+    global _TORCH_MOD, _TORCH_TRIED
+    if _TORCH_TRIED:
+        return _TORCH_MOD
+    _TORCH_TRIED = True
+    try:
+        import torch as _t
+    except Exception:
+        _TORCH_MOD = None
+        return None
+    _TORCH_MOD = _t
+    return _t
+
+
+def _soft_gpu_device():
+    """``(torch_mod, cuda:0 device)`` if CUDA is available, else None."""
+    mod = _load_torch()
+    if mod is None:
+        return None
+    try:
+        if mod.cuda.is_available():
+            return mod, mod.device("cuda:0")
+    except Exception:
+        return None
+    return None
+
+
+def _soft_cpu_marginals(u_arr, b_arr, rho_f):
+    """CPU FP64 soft marginals for validated inputs (A- or H-form)."""
+    if rho_f >= _SOFT_A_MIN_RHO:
+        return _soft_exact_marginals_a(u_arr, b_arr, rho_f)
+    return _soft_exact_marginals_h(u_arr, b_arr, rho_f)
+
+
+def _soft_exact_marginals_a(u_arr, b_arr, rho_f):
+    """A-form soft marginals; assumes validated inputs, ``rho >= 0.01``.
+
+    For one author, with ``w_T = rho^|T| prod_{i in T} v_i``,
+    ``A[S] = sum_{T subset S} w_T Dprev[S\\T]`` is built row by row
+    (``A[dst_i] += (rho * v_i) * A[src_i]``, two passes over the half
+    slice instead of the H-form's four), and the unscaled next layer
+    is ``Dprev + (A - Dprev) / rho`` exactly (for ``rho = 1`` this is
+    just ``A``).  Every term in ``A`` is a nonnegative sum.  The
+    backward sweep recomputes ``A`` for the author once, storing only
+    the ``A^(i)[src_i]`` slices needed for ``q`` and the adjoint
+    update ``adj[src_i] += (rho * v_i) * adj[dst_i]`` (the adjoint of
+    ``A[dst_i] += (rho * v_i) * A[src_i]``), with
+    ``adj_Dprev = adj_u * (1 - 1/rho) + adj_A^(0)`` from the combine.
+    Only ``v == 0.0`` entries are skipped.
+    """
+    k, C = u_arr.shape
+    scores = u_arr + b_arr[None, :]
+    row_shift = scores.max(axis=1)
+    if not np.isfinite(row_shift).all():
+        raise ValueError("each row of b + u must have at least one finite entry")
+    with np.errstate(under="ignore"):
+        v = np.exp(scores - row_shift[:, None])
+
+    size = 1 << k
+    full = size - 1
+    layers_buf = np.zeros((C + 1, size), dtype=np.float64)
+    layers_buf[0, 0] = 1.0
+    Abuf = np.empty(size, dtype=np.float64)
+    Dnext = np.empty(size, dtype=np.float64)
+    tmp_half = np.empty(size // 2, dtype=np.float64)
+    taus: list[float] = []
+    cumlog = 0.0
+    for c in range(C):
+        Dprev = layers_buf[c]
+        np.copyto(Abuf, Dprev)
+        vc = v[:, c]
+        for i in range(k):
+            vi = vc[i]
+            if vi == 0.0:
+                continue
+            step = 1 << i
+            Av = Abuf.reshape(-1, 2, step)
+            np.multiply(Av[:, 0, :], rho_f * vi,
+                        out=tmp_half.reshape(Av[:, 0, :].shape))
+            Av[:, 1, :] += tmp_half.reshape(Av[:, 0, :].shape)
+        if rho_f == 1.0:
+            np.copyto(Dnext, Abuf)
+        else:
+            np.subtract(Abuf, Dprev, out=Dnext)
+            Dnext /= rho_f
+            Dnext += Dprev
+        tau = float(Dnext.max()) if size else 0.0
+        if not np.isfinite(tau) or tau <= 0.0:
+            raise FloatingPointError("soft DP forward pass underflowed to zero")
+        Dnext /= tau
+        np.copyto(layers_buf[c + 1], Dnext)
+        taus.append(tau)
+        cumlog += math.log(tau)
+
+    D_final = layers_buf[C]
+    if D_final[full] <= 0.0 or not np.isfinite(D_final[full]):
+        return -np.inf, _row_softmax(scores)
+    log_Z = float(row_shift.sum() + cumlog + math.log(float(D_final[full])))
+
+    # Reverse mode for the A-form (tau treated as constants; lam
+    # rescaling tracked in q_scale exactly as in the H-form).
+    q = np.zeros((k, C), dtype=np.float64)
+    lam = np.zeros(size, dtype=np.float64)
+    lam[full] = 1.0
+    adjA = np.empty(size, dtype=np.float64)
+    tmp2_half = np.empty(size // 2, dtype=np.float64)
+    g_buf = np.empty(size // 2, dtype=np.float64)
+    snap_buf = np.empty((k, size // 2), dtype=np.float64)
+    q_scale = 1.0
+    for c in range(C - 1, -1, -1):
+        Dprev = layers_buf[c]
+        tau = taus[c]
+        vc = v[:, c]
+        if rho_f == 1.0:
+            np.divide(lam, tau, out=adjA)
+            lam.fill(0.0)
+        else:
+            np.divide(lam, tau * rho_f, out=adjA)
+            lam /= tau
+            lam *= (1.0 - 1.0 / rho_f)
+        np.copyto(Abuf, Dprev)
+        for i in range(k):
+            vi = vc[i]
+            if vi == 0.0:
+                continue
+            step = 1 << i
+            Av = Abuf.reshape(-1, 2, step)
+            np.copyto(snap_buf[i].reshape(Av[:, 0, :].shape), Av[:, 0, :])
+            np.multiply(Av[:, 0, :], rho_f * vi,
+                        out=tmp_half.reshape(Av[:, 0, :].shape))
+            Av[:, 1, :] += tmp_half.reshape(Av[:, 0, :].shape)
+        for i in range(k - 1, -1, -1):
+            vi = vc[i]
+            if vi == 0.0:
+                continue
+            step = 1 << i
+            g_dst = adjA.reshape(-1, 2, step)[:, 1, :]
+            g_shape = g_dst.shape
+            np.copyto(g_buf.reshape(g_shape), g_dst)
+            q[i, c] = q_scale * (rho_f * vi) * float(np.dot(g_buf, snap_buf[i]))
+            np.multiply(g_buf, rho_f * vi, out=tmp2_half)
+            adjA.reshape(-1, 2, step)[:, 0, :] += tmp2_half.reshape(g_shape)
+        lam += adjA
+        mx = float(np.max(np.abs(lam))) if size else 0.0
+        if np.isfinite(mx) and mx > 0.0:
+            lam /= mx
+            q_scale *= mx
+
+    q = np.maximum(q, 0.0)
+    fallback = _row_softmax(scores)
+    for i in range(k):
+        s = float(q[i].sum())
+        q[i] = q[i] / s if np.isfinite(s) and s > 0.0 else fallback[i]
+    return log_Z, q
+
+
+def _soft_gpu_batch_size(k, C):
+    """Batch size keeping batched-torch allocations under 256 MB."""
+    size = 1 << k
+    # (C+1) layers + Abuf/Dnext/adjA/lam buffers, plus the half-size
+    # dot-product temporary and small [B, k, C] tensors (margin).
+    per_cluster = (C + 8) * size * 8 + (size // 2) * 8 + k * C * 8 * 4
+    cap = 16 if k <= 16 else 32
+    return max(1, min(cap, _SOFT_GPU_MAX_BYTES // max(per_cluster, 1)))
+
+
+def _soft_exact_marginals_torch_batched(torch_mod, u_list, b_arr, rho_f, device):
+    """Batched A-form soft marginals in FP64 torch on ``device``.
+
+    ``u_list`` holds same-shape ``(k, C)`` validated arrays and
+    ``rho_f >= _SOFT_A_MIN_RHO``.  Returns ``[(log_Z, q), ...]`` in
+    input order.  This is the same A-form recurrence as the CPU path
+    (per-batch-element ``tau``/``q_scale`` vectors); the backward
+    sweep undoes each author step in place
+    (``A[dst_i] -= (rho * v_i) * A[src_i]`` after the ``q``/adjoint
+    updates for row ``i``) instead of storing snapshots, which keeps
+    peak memory at ``O(C * 2^k)`` per cluster.  A row update is only
+    skipped when ``v`` is zero for the whole batch; otherwise a zero
+    ``v`` for one element multiplies exact zeros (operands finite).
+    """
+    if rho_f < _SOFT_A_MIN_RHO:
+        raise ValueError("torch soft path requires rho >= 0.01")
+    if not u_list:
+        return []
+    k, C = u_list[0].shape
+    B = len(u_list)
+    if any(u.shape != (k, C) for u in u_list):
+        raise ValueError("batched soft inputs must share one shape")
+    b_arr = np.asarray(b_arr, dtype=np.float64)
+    if b_arr.shape != (C,):
+        raise ValueError(f"b must have shape ({C},)")
+    size = 1 << k
+    full = size - 1
+    scores_list = []
+    row_shift_sum = np.empty(B, dtype=np.float64)
+    v_np = np.empty((B, k, C), dtype=np.float64)
+    for bi, u in enumerate(u_list):
+        scores = u + b_arr[None, :]
+        row_shift = scores.max(axis=1)
+        if not np.isfinite(row_shift).all():
+            raise ValueError("each row of b + u must have at least one finite entry")
+        scores_list.append(scores)
+        row_shift_sum[bi] = float(row_shift.sum())
+        with np.errstate(under="ignore"):
+            v_np[bi] = np.exp(scores - row_shift[:, None])
+    all_zero = np.all(v_np == 0.0, axis=0)  # (k, C), over the batch
+    dev = torch_mod.device(device)
+    with torch_mod.no_grad():
+        v = torch_mod.tensor(v_np, dtype=torch_mod.float64, device=dev)
+        s_all = v * rho_f
+        layers = torch_mod.zeros((B, C + 1, size), dtype=torch_mod.float64, device=dev)
+        layers[:, 0, 0] = 1.0
+        Abuf = torch_mod.empty((B, size), dtype=torch_mod.float64, device=dev)
+        Dnext = torch_mod.empty((B, size), dtype=torch_mod.float64, device=dev)
+        taus = []
+        for c in range(C):
+            Dprev = layers[:, c]
+            Abuf.copy_(Dprev)
+            for i in range(k):
+                if all_zero[i, c]:
+                    continue
+                step = 1 << i
+                Av = Abuf.reshape(B, -1, 2, step)
+                Av[:, :, 1, :].addcmul_(Av[:, :, 0, :],
+                                         s_all[:, i, c].view(B, 1, 1))
+            if rho_f == 1.0:
+                Dnext.copy_(Abuf)
+            else:
+                torch_mod.mul(Dprev, (rho_f - 1.0) / rho_f, out=Dnext)
+                Dnext.add_(Abuf, alpha=1.0 / rho_f)
+            tau = Dnext.amax(dim=1)
+            taus.append(tau.clone())
+            Dnext.div_(tau.view(B, 1))
+            layers[:, c + 1].copy_(Dnext)
+        taus_np = torch_mod.stack(taus, dim=1).cpu().numpy() if C else np.empty((B, 0))
+        if C and (not np.isfinite(taus_np).all() or (taus_np <= 0.0).any()):
+            raise FloatingPointError("soft DP forward pass underflowed to zero")
+        Dfull_np = layers[:, C, full].cpu().numpy()
+        feasible = np.isfinite(Dfull_np) & (Dfull_np > 0.0)
+        q_t = torch_mod.zeros((B, k, C), dtype=torch_mod.float64, device=dev)
+        lam = torch_mod.zeros((B, size), dtype=torch_mod.float64, device=dev)
+        lam[:, full].copy_(
+            torch_mod.tensor(feasible.astype(np.float64),
+                             dtype=torch_mod.float64, device=dev))
+        adjA = torch_mod.empty((B, size), dtype=torch_mod.float64, device=dev)
+        q_scale = torch_mod.ones(B, dtype=torch_mod.float64, device=dev)
+        for c in range(C - 1, -1, -1):
+            Dprev = layers[:, c]
+            tau = taus[c]
+            torch_mod.div(lam, (tau * rho_f).view(B, 1), out=adjA)
+            if rho_f == 1.0:
+                lam.zero_()
+            else:
+                lam.div_(tau.view(B, 1))
+                lam.mul_(1.0 - 1.0 / rho_f)
+            sq = s_all * q_scale.view(B, 1, 1)
+            Abuf.copy_(Dprev)
+            for i in range(k):
+                if all_zero[i, c]:
+                    continue
+                step = 1 << i
+                Av = Abuf.reshape(B, -1, 2, step)
+                Av[:, :, 1, :].addcmul_(Av[:, :, 0, :],
+                                         s_all[:, i, c].view(B, 1, 1))
+            for i in range(k - 1, -1, -1):
+                if all_zero[i, c]:
+                    continue
+                step = 1 << i
+                adjv = adjA.reshape(B, -1, 2, step)
+                Av = Abuf.reshape(B, -1, 2, step)
+                dot = (adjv[:, :, 1, :] * Av[:, :, 0, :]).sum(dim=(1, 2))
+                torch_mod.mul(dot, sq[:, i, c], out=q_t[:, i, c])
+                adjv[:, :, 0, :].addcmul_(adjv[:, :, 1, :],
+                                          s_all[:, i, c].view(B, 1, 1))
+                Av[:, :, 1, :].addcmul_(Av[:, :, 0, :],
+                                        s_all[:, i, c].view(B, 1, 1), value=-1.0)
+            lam.add_(adjA)
+            mx = lam.abs().amax(dim=1)
+            safe = torch_mod.where(mx > 0, mx, torch_mod.ones_like(mx))
+            lam.div_(safe.view(B, 1))
+            q_scale.mul_(safe)
+        q_np = q_t.cpu().numpy().copy()
+    cumlog = np.log(taus_np).sum(axis=1) if C else np.zeros(B)
+    out = []
+    for bi in range(B):
+        if feasible[bi]:
+            log_Z = float(row_shift_sum[bi] + cumlog[bi]
+                          + math.log(float(Dfull_np[bi])))
+        else:
+            log_Z = -np.inf
+        q = np.maximum(q_np[bi], 0.0)
+        fallback = _row_softmax(scores_list[bi])
+        for i in range(k):
+            s = float(q[i].sum())
+            q[i] = q[i] / s if np.isfinite(s) and s > 0.0 else fallback[i]
+        out.append((log_Z, q))
+    return out
+
+
+def _soft_torch_batched_qs(torch_mod, device, u_list, b_arr, rho_f):
+    """Chunked batched-torch ``q`` matrices for same-shape inputs."""
+    if not u_list:
+        return []
+    k, C = u_list[0].shape
+    bs = _soft_gpu_batch_size(k, C)
+    out = []
+    for start in range(0, len(u_list), bs):
+        chunk = u_list[start:start + bs]
+        out.extend(q for _lz, q in _soft_exact_marginals_torch_batched(
+            torch_mod, chunk, b_arr, rho_f, device))
+    return out
+
+
+def soft_exact_marginals(u, b, rho):
+    """Exact soft-collision marginals for one block (FP64, author sweep).
+
+    An assignment ``y`` of the ``k`` rows to authors has weight
+
+        prod_i exp(b[y_i] + u[i, y_i])
+        * prod_c rho ** max(count_c(y) - 1, 0),
+
+    so ``rho = 1`` is independent assignment and ``rho = 0`` is the hard
+    injective model (zero weight if any author repeats).  The DP sweeps
+    authors ``c = 0..C-1`` over row-subset masks ``D`` (size ``2^k``)
+    with ``v[i, c] = exp(b[c] + u[i, c] - row_shift[i])``; layers are
+    rescaled by ``tau_c`` (tracked in log space) and
+    ``q[i, c] = d log Z / d u[i, c]`` is the exact reverse-mode
+    gradient.  For ``rho < 0.01`` the original ``(Dprev, H)`` recurrence
+    ``H[dst] += v[i, c] * (D[src] + rho * H[src])`` is used.  For
+    ``rho >= 0.01`` the algebraically identical A-form is used:
+    ``A[dst_i] += (rho * v_i) * A[src_i]`` row by row from ``Dprev``,
+    then ``Dnext = Dprev + (A - Dprev) / rho`` (just ``A`` at
+    ``rho = 1``); this is two passes per row slice instead of four.
+    The ``1/rho`` combine amplifies rounding by ``1/rho``, hence the
+    ``rho >= 0.01`` restriction (``rho = 1e-6`` would lose ~6 digits).
+    Bit-``i`` updates use zero-copy stride views
+    ``A.reshape(-1, 2, 1 << i)``; only ``v == 0.0`` entries are skipped.
+
+    For ``k >= 12`` and ``rho >= 0.01``, when CUDA is available, the
+    A-form runs batched in FP64 PyTorch on ``cuda:0`` (batch size
+    capped by a 256 MB budget; see
+    :func:`_soft_exact_marginals_torch_batched`), falling back to the
+    CPU implementation on allocation/runtime errors.
+
     Returns ``(log_Z, q)``.  If the model is infeasible (``rho = 0`` and
     ``k > C``) returns ``(-inf, independent softmax(b + u))``.
     """
@@ -819,98 +1337,19 @@ def soft_exact_marginals(u, b, rho):
         raise ValueError("at least one author column is required when k > 0")
     if k > 24:
         raise ValueError("soft-collision DP state 2^k is limited to k <= 24 rows")
-
-    scores = u_arr + b_arr[None, :]
-    row_shift = scores.max(axis=1)
-    if not np.isfinite(row_shift).all():
-        raise ValueError("each row of b + u must have at least one finite entry")
-    with np.errstate(under="ignore"):
-        v = np.exp(scores - row_shift[:, None])
-
-    trans = _row_transitions(k)
-    size = 1 << k
-    full = size - 1
-    D = np.zeros(size, dtype=np.float64)
-    D[0] = 1.0
-    layers = [D]
-    taus = []
-    cumlog = 0.0
-    for c in range(C):
-        Dprev = D
-        H = np.zeros(size, dtype=np.float64)
-        vc = v[:, c]
-        for i in range(k):
-            vi = vc[i]
-            if vi == 0.0:
-                continue
-            src, dst = trans[i]
-            H[dst] += vi * (Dprev[src] + rho_f * H[src])
-        tilde = Dprev + H
-        tau = float(tilde.max()) if size else 0.0
-        if not np.isfinite(tau) or tau <= 0.0:
-            raise FloatingPointError("soft DP forward pass underflowed to zero")
-        D = tilde / tau
-        layers.append(D)
-        taus.append(tau)
-        cumlog += math.log(tau)
-
-    if D[full] <= 0.0 or not np.isfinite(D[full]):
-        return -np.inf, _row_softmax(scores)
-    log_Z = float(row_shift.sum() + cumlog + math.log(float(D[full])))
-
-    # Exact reverse mode.  Treating every tau_c as a fixed constant is
-    # exact: with constants tau_c* the scaled recursion computes the
-    # unscaled value divided by prod tau_c*, and the +log tau_c* terms
-    # in log Z cancel that divisor.  lam is rescaled per layer for
-    # stability; q_scale tracks the product of those rescalings so every
-    # author layer is recorded on one common scale (rescaling lam alone
-    # would otherwise scale each author column differently).
-    q = np.zeros((k, C), dtype=np.float64)
-    lam = np.zeros(size, dtype=np.float64)
-    lam[full] = 1.0
-    q_scale = 1.0
-    for c in range(C - 1, -1, -1):
-        Dprev = layers[c]
-        tau = taus[c]
-        vc = v[:, c]
-        # Recompute the H snapshots H^(0..k) for this author.
-        Hs = [np.zeros(size, dtype=np.float64)]
-        Hcur = Hs[0]
-        for i in range(k):
-            Hnext = Hcur.copy()
-            vi = vc[i]
-            if vi != 0.0:
-                src, dst = trans[i]
-                Hnext[dst] += vi * (Dprev[src] + rho_f * Hcur[src])
-            Hs.append(Hnext)
-            Hcur = Hnext
-        adj_tilde = lam / tau
-        adj_D = adj_tilde.copy()
-        adj_H = adj_tilde.copy()
-        for i in range(k - 1, -1, -1):
-            vi = vc[i]
-            if vi == 0.0:
-                continue
-            src, dst = trans[i]
-            g_dst = adj_H[dst]
-            Hold = Hs[i]
-            q[i, c] = q_scale * vi * float(
-                np.dot(g_dst, Dprev[src] + rho_f * Hold[src]))
-            adj_D[src] += vi * g_dst
-            if rho_f != 0.0:
-                adj_H[src] += (rho_f * vi) * g_dst
-        lam = adj_D
-        mx = float(np.max(np.abs(lam))) if size else 0.0
-        if np.isfinite(mx) and mx > 0.0:
-            lam = lam / mx
-            q_scale *= mx
-
-    q = np.maximum(q, 0.0)
-    fallback = _row_softmax(scores)
-    for i in range(k):
-        s = float(q[i].sum())
-        q[i] = q[i] / s if np.isfinite(s) and s > 0.0 else fallback[i]
-    return log_Z, q
+    if rho_f >= _SOFT_A_MIN_RHO and k >= _SOFT_GPU_MIN_K:
+        gpu = _soft_gpu_device()
+        if gpu is not None:
+            torch_mod, dev = gpu
+            try:
+                return _soft_exact_marginals_torch_batched(
+                    torch_mod, [u_arr], b_arr, rho_f, dev)[0]
+            except (MemoryError, RuntimeError):
+                try:
+                    torch_mod.cuda.empty_cache()
+                except Exception:
+                    pass
+    return _soft_cpu_marginals(u_arr, b_arr, rho_f)
 
 
 def _soft_log_terms(b_c, rho_f, kmax):
@@ -1047,6 +1486,11 @@ def soft_em_injective_ba_decode(unary_groups, *, kappa=100.0, rho=0.01,
     ``nbar = sum_i q_i`` over active rows only and ``pi`` (returned)
     comes from :func:`soft_prior_normalizer_and_row_prior` over the
     active group sizes only.  ``kappa = inf`` fixes the uniform prior.
+    Execution only: same-size active groups are batched together on
+    CUDA FP64 when available (``k >= 12``, ``rho >= 0.01``, 256 MB
+    budget, CPU fallback on failure), else evaluated on a small CPU
+    thread pool for large workloads; group order and the ``nbar``
+    summation order are unchanged.
 
     Exact singleton / bypass neutrality: groups with
     ``len(group) < max(min_group_size, 2)`` always bypass EM, the DP
@@ -1092,30 +1536,97 @@ def soft_em_injective_ba_decode(unary_groups, *, kappa=100.0, rho=0.01,
         if a:
             k_counts[k] = k_counts.get(k, 0) + 1
 
+    # Bypassed marginals are b-independent: compute once, reuse every
+    # E-step (identical values, no redundant softmax work per iteration).
+    bypass_q = [_row_softmax(g) if (g.shape[0] > 0 and not a) else None
+                for g, a in zip(groups, is_active)]
+
+    # Fast E-step resources, decided once: batched CUDA FP64 for
+    # large same-size active groups when available; otherwise a CPU
+    # thread-pool width for sufficiently large workloads (NumPy
+    # ufuncs on 2^k arrays release the GIL).  Marginal placement and
+    # the nbar summation below always follow the original group
+    # order, so results are identical to the sequential E-step.
+    _gpu = None
+    _gpu_ok = [False]
+    _active_k = [sizes[gi] for gi, a in enumerate(is_active) if a]
+    if _active_k and rho_f >= _SOFT_A_MIN_RHO \
+            and max(_active_k) >= _SOFT_GPU_MIN_K:
+        _gpu = _soft_gpu_device()
+        _gpu_ok[0] = _gpu is not None
+    _thread_workers = 0
+    if _gpu is None and len(_active_k) >= 4 and max(_active_k, default=0) >= 10 \
+            and sum(1 << k for k in _active_k) >= (1 << 16):
+        try:
+            _ncpu = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            _ncpu = os.cpu_count() or 1
+        _thread_workers = min(4, _ncpu, len(_active_k))
+        if _thread_workers < 2:
+            _thread_workers = 0
+
     def e_step(bv):
-        marginals = []
-        nbar = np.zeros(C, dtype=np.float64)
-        for g, active in zip(groups, is_active):
+        marginals = [None] * len(groups)
+        active_gis = []
+        for gi, (g, active) in enumerate(zip(groups, is_active)):
             k = g.shape[0]
             if k == 0:
-                marginals.append(np.empty((0, C), dtype=np.float64))
+                marginals[gi] = np.empty((0, C), dtype=np.float64)
             elif not active:
                 # Exact singleton/bypass copy: normalised input only.
-                marginals.append(_row_softmax(g))
+                marginals[gi] = bypass_q[gi]
             else:
-                _, q = soft_exact_marginals(g, bv, rho_f)
-                marginals.append(q)
-                nbar += q.sum(axis=0)
+                active_gis.append(gi)
+        if active_gis:
+            def _cpu_q(g):
+                if _gpu is not None:
+                    return _soft_cpu_marginals(g, bv, rho_f)[1]
+                return soft_exact_marginals(g, bv, rho_f)[1]
+
+            by_k = {}
+            for gi in active_gis:
+                by_k.setdefault(sizes[gi], []).append(gi)
+            for kk, gis in by_k.items():
+                us = [groups[gi] for gi in gis]
+                qs = None
+                if _gpu_ok[0] and kk >= _SOFT_GPU_MIN_K:
+                    try:
+                        qs = _soft_torch_batched_qs(_gpu[0], _gpu[1], us, bv, rho_f)
+                    except (MemoryError, RuntimeError):
+                        _gpu_ok[0] = False
+                        try:
+                            _gpu[0].cuda.empty_cache()
+                        except Exception:
+                            pass
+                        qs = None
+                if qs is None:
+                    if _thread_workers >= 2 and len(gis) >= 2:
+                        with ThreadPoolExecutor(
+                                max_workers=min(_thread_workers, len(gis))) as ex:
+                            futs = [ex.submit(_cpu_q, g) for g in us]
+                            qs = [f.result() for f in futs]
+                    else:
+                        qs = [_cpu_q(g) for g in us]
+                for gi, q in zip(gis, qs):
+                    marginals[gi] = q
+        nbar = np.zeros(C, dtype=np.float64)
+        for gi in active_gis:
+            nbar += marginals[gi].sum(axis=0)
         return marginals, nbar
 
+    _e_b = None
+    _e_marginals = None
     if N_active == 0 or math.isinf(kappa_f):
         b = np.zeros(C, dtype=np.float64)
     else:
         from scipy.optimize import minimize
 
         b = np.zeros(C, dtype=np.float64)
+        _e_b = None
+        _e_marginals = None
         for _ in range(int(max_iter)):
-            _, nbar = e_step(b)
+            _e_marginals, nbar = e_step(b)
+            _e_b = b.copy()
 
             def neg_Q(bv, nbar=nbar):
                 total_A, pi_row = soft_prior_normalizer_and_row_prior(
@@ -1138,7 +1649,13 @@ def soft_em_injective_ba_decode(unary_groups, *, kappa=100.0, rho=0.01,
             if delta < float(tol):
                 break
 
-    marginals, _nbar = e_step(b)
+    # Reuse the last E-step only when b is bit-identical (delta == 0 exit
+    # or unchanged); neg_Q never calls e_step, and convergence otherwise
+    # already breaks without an extra DP call beyond this final E-step.
+    if _e_b is not None and np.array_equal(_e_b, b):
+        marginals = _e_marginals
+    else:
+        marginals, _nbar = e_step(b)
     if k_counts:
         _total_A, pi = soft_prior_normalizer_and_row_prior(k_counts, b, rho_f)
     else:

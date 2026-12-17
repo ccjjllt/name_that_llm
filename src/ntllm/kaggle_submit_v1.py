@@ -1448,7 +1448,10 @@ def _escape_tsv(text) -> str:
             .replace("\t", "\\t").replace("\r", "\\r"))
 
 def _topk_rows(lp: np.ndarray, cols, k: int = 3) -> np.ndarray:
-    return np.flatnonzero(np.isin(np.argsort(-lp, 1)[:, :k], list(cols)).any(1))
+    # Stable descending sort: ties keep the lower column index, exactly
+    # matching _joint_topk_mask / family_topk_mask in offset_fusion.
+    return np.flatnonzero(
+        np.isin(np.argsort(-lp, 1, kind="stable")[:, :k], list(cols)).any(1))
 
 def _write_ntlk(path: Path, seqs_ids: list[list[int]], n_prefix: int) -> None:
     """Exact segio.py NTLK layout: interleaved (<II len, n_prefix) + <i4 ids per seq."""
@@ -1686,7 +1689,7 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
         import torch
         dev = "cuda:0" if torch.cuda.is_available() else "cpu"
         for kind, lams, pos in (("cnn3", (1e-3, float("inf"), float("inf")), 0),
-                                ("cnn18", (1e-2, 1e-2, float("inf")), 1)):
+                                ("cnn18", (float("inf"), 1e-2, float("inf")), 1)):
             if not has_time(120):
                 break
             fin = cnn_final(kind)
@@ -1696,10 +1699,23 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
             model, _meta = F["load_reader"](fin, device=dev)
             lp_cnn = F["predict_logprobs"](model, seqs, mode="multiclass")
             ctest = expand_cnn3(lp_cnn) if kind == "cnn3" else to_logprobs(lp_cnn)
+            # Strict parity: both tracks take the same single-level
+            # update on the running pair (CNN3:G, then CNN18:B only).
+            # CNN18 fits on cur_oof (post-CNN3:G, or pb_oof if cnn3 was
+            # skipped), never on pb_oof directly, with inf G/W lambdas
+            # so beta_G = beta_W = 0 exactly (cnn3 likewise has
+            # beta_B = beta_W = 0); bt_t below is then exactly the
+            # transformation cross-fitted into _boof.
             beta, _boof = F["fit_hierarchical_cnn_gbw"](
-                cur_oof if kind == "cnn3" else pb_oof, coof, y, prompts,
+                cur_oof, coof, y, prompts,
                 family_cols=FAM_ALL, glm_cols=([9], [10]), lambdas=lams)
+            beta = np.asarray(beta, dtype=np.float64).ravel()
+            assert beta.shape == (3,)
             assert float(beta[2]) == 0.0  # beta_W = 0 strictly
+            if kind == "cnn3":
+                assert float(beta[1]) == 0.0  # beta_B = 0 strictly (G-only)
+            else:
+                assert float(beta[0]) == 0.0  # beta_G = 0 strictly (B-only)
             bt = [0.0, 0.0, 0.0]; bt[pos] = float(beta[pos])
             bt_t = tuple(bt)
             cur_test = cur_test.copy()
@@ -2580,7 +2596,10 @@ def _discover_clm_packages() -> list[dict]:
             adapters = sorted(
                 (p for p in index_files()
                  if p.name == "clm_adapter.safetensors" and pat.search(str(p).lower())),
-                key=lambda p: (0 if "-v2-" in str(p).lower() else 1, str(p)),
+                key=lambda p: (
+                    -int((re.search(r"-v([0-9]+)-", str(p).lower()) or [None, "0"])[1]),
+                    str(p),
+                ),
             )
             if not adapters:
                 continue
@@ -2611,6 +2630,7 @@ def _discover_clm_packages() -> list[dict]:
                 except Exception:
                     backbone_name = ""
             pkgs.append({"family": fam, "tag": f"{prefix}-{fam}",
+                         "matched_slug": matched_slug,
                          "adapter_dir": adapter_dir, "backbone": backbone_name,
                          "eval_npz": eval_npz, "traj_dir": traj_dir})
     return pkgs
@@ -2983,9 +3003,14 @@ def _tagdiff_assets_for_pkg(pkg):
         h, e = d / "tagdiff_head.json", d / "tagdiff_zero_shot_eval.npz"
         if h.is_file() and e.is_file():
             return h, e
-    h, e = find_file("tagdiff_head.json"), find_file("tagdiff_zero_shot_eval.npz")
-    if h is not None and e is not None and h.parent == e.parent:
-        return h, e
+    slug = str(pkg.get("matched_slug") or "").lower()
+    if slug:
+        heads = [p for p in index_files()
+                 if p.name == "tagdiff_head.json" and slug in str(p).lower()]
+        for h in heads:
+            e = h.parent / "tagdiff_zero_shot_eval.npz"
+            if e.is_file():
+                return h, e
     return None, None
 
 
@@ -3210,8 +3235,17 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                     log("stage5b", family=tag, status="joint-train-collect-failed",
                         err=repr(exc)[:140])
             delta_oof = ll_oof - ll_oof.mean(axis=1, keepdims=True)
+            # Routing parity: when the joint fusion will run, route by
+            # the frozen pre-ATLAS joint bases so mask_oof, the scored
+            # test rows, and _joint_topk_mask(joint_base_*, topk=2)
+            # inside _apply_joint_family_fusion coincide exactly.  The
+            # sequential fallback still fits/applies on cur_oof (and
+            # cur_test below); only the routing-mask source changes.
+            # Without joint collection routing stays sequential.
+            route_oof_src = joint_base_oof if collect_joint else cur_oof
+            route_test_src = joint_base_test if collect_joint else cur_test
             mask_oof = np.zeros(len(train_ids), dtype=bool)
-            mask_oof[_topk_rows(cur_oof, fam_cols, k=2)] = True
+            mask_oof[_topk_rows(route_oof_src, fam_cols, k=2)] = True
             w_clm, oof_after, improved = _fit_clm_scalar(
                 cur_oof, delta_oof, fam_cols, mask_oof, y, prompts)
             if not improved and not collect_joint:
@@ -3221,13 +3255,13 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
             if not improved:
                 log("stage5b", family=tag, status="clm-no-cv-gain-collecting-for-joint",
                     w=round(float(w_clm), 4), routed=int(mask_oof.sum()))
-            routed_test = _topk_rows(cur_test, fam_cols, k=2)
+            routed_test = _topk_rows(route_test_src, fam_cols, k=2)
             if len(routed_test) == 0 or base_dir is None or not has_time(600):
                 log("stage5b", family=tag, status="skipped-test-scoring",
                     routed_test=int(len(routed_test)), base=bool(base_dir),
                     backbone=pkg.get("backbone", ""))
                 continue
-            order = routed_test[np.argsort(-cur_test[np.ix_(routed_test, fam_cols)].max(axis=1))]
+            order = routed_test[np.argsort(-route_test_src[np.ix_(routed_test, fam_cols)].max(axis=1))]
             ll_test, chunk_dicts, scored = _score_clm_rows(
                 pkg["adapter_dir"], base_dir, fam_cols, texts_rows, order.tolist(),
                 quant=clm_quant)
@@ -3321,31 +3355,38 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
     return cur_oof, cur_test
 
 def _dp_joint_ba_probs(F, unary_groups, rho, kappa, min_group_size=None):
-    """One joint DP decode over all groups; returns per-group BA probs."""
-    if hasattr(F, "get") and callable(F.get("soft_em_injective_ba_decode")):
+    """One joint soft-DP decode over all groups; returns per-group BA probs.
+
+    Returns None when the soft decoder is missing or raises: callers
+    then keep the untouched unary log-probs.  NEVER falls back to the
+    hard injective DP (``em_injective_ba_decode``), whose hard
+    assignment hurts on duplicate / small panels.
+    """
+    if not (hasattr(F, "get") and callable(F.get("soft_em_injective_ba_decode"))):
+        log("stage7", status="soft-dp-failed-keep-unary",
+            err="soft_em_injective_ba_decode missing")
+        return None
+    try:
+        soft_kwargs = dict(rho=rho, kappa=kappa)
         try:
-            soft_kwargs = dict(rho=rho, kappa=kappa)
-            try:
-                # Pass min_group_size only when the loaded injective_dp
-                # supports it (older versions would reject the kwarg).
-                if "min_group_size" in inspect.signature(
-                        F["soft_em_injective_ba_decode"]).parameters:
-                    soft_kwargs["min_group_size"] = min_group_size \
-                        if min_group_size is not None else \
-                        int(os.environ.get("NTLLM_SOFT_DP_MIN_GROUP", "3"))
-            except Exception:
-                pass
-            res = F["soft_em_injective_ba_decode"](unary_groups, **soft_kwargs)
-            if isinstance(res, dict) and res.get("ba_logprobs") is not None:
-                return [np.exp(np.asarray(lp, dtype=np.float64))
-                        for lp in res["ba_logprobs"]]
-            ba = res["ba_probs"]
-            return list(ba) if isinstance(ba, list) else [ba]
-        except Exception as exc:
-            log("stage7", status="soft-dp-failed-fallback-hard", err=repr(exc)[:120])
-    res = F["em_injective_ba_decode"](unary_groups, kappa=kappa)
-    ba = res["ba_probs"]
-    return list(ba) if isinstance(ba, list) else [ba]
+            # Pass min_group_size only when the loaded injective_dp
+            # supports it (older versions would reject the kwarg).
+            if "min_group_size" in inspect.signature(
+                    F["soft_em_injective_ba_decode"]).parameters:
+                soft_kwargs["min_group_size"] = min_group_size \
+                    if min_group_size is not None else \
+                    int(os.environ.get("NTLLM_SOFT_DP_MIN_GROUP", "3"))
+        except Exception:
+            pass
+        res = F["soft_em_injective_ba_decode"](unary_groups, **soft_kwargs)
+        if isinstance(res, dict) and res.get("ba_logprobs") is not None:
+            return [np.exp(np.asarray(lp, dtype=np.float64))
+                    for lp in res["ba_logprobs"]]
+        ba = res["ba_probs"]
+        return list(ba) if isinstance(ba, list) else [ba]
+    except Exception as exc:
+        log("stage7", status="soft-dp-failed-keep-unary", err=repr(exc)[:120])
+        return None
 
 
 def _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d) -> bool:
@@ -3372,7 +3413,7 @@ def _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d) -> bool:
             chunks = [chunks[int(i)] for i in pick]
         unary = [oof_arr[rows] for rows in chunks]
         ba_probs = _dp_joint_ba_probs(F, unary, rho, kappa)
-        if len(ba_probs) != len(chunks):
+        if ba_probs is None or len(ba_probs) != len(chunks):
             return False
         rows_all = np.concatenate(chunks)
         blended = np.empty_like(oof_arr[rows_all])
@@ -3464,6 +3505,10 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
                                       min_group_size=min_group_size)
     except Exception as exc:
         log("stage7", status="skipped-decode-failed", err=repr(exc)[:140])
+        return test_lp
+    if ba_probs is None:
+        log("stage7", status="skipped-soft-dp-failed-keep-unary",
+            rho_d=rho_d, rho=rho, kappa=kappa)
         return test_lp
     if len(ba_probs) != len(rows_list):
         log("stage7", status="skipped-bad-ba-shape", groups=len(rows_list),
