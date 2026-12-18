@@ -493,16 +493,42 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     cosine similarity per cluster).
     """
     cached = SCRATCH / "test_groups.csv"
-    if cached.exists() and (WORK / "groups.json").exists() and (WORK / "mates.json").exists():
+    meta_p = SCRATCH / "test_groups.meta.json"
+    emb = find_model_dir(["embedding", "8b"]) or find_model_dir(["embedding"])
+    script = find_file("qwen_groups.py")
+    manifest = find_manifest()  # optional; direct emb worker runs cleanly when None
+    emb_mode = "qwen_groups_manifest" if (script is not None and manifest is not None) else "direct_qwen_emb_8b"
+    import hashlib
+    cache_sig: str | None = None
+    try:
+        _sig_h = hashlib.sha256()
+        _f_chk = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
+        _tmap = dict(zip(_f_chk["id"].astype(str), _f_chk["text"].astype(str)))
+        for _tid in test_ids:
+            _sig_h.update(_tid.encode("utf-8", "ignore"))
+            _sig_h.update(b"\x00")
+            _sig_h.update(_tmap.get(_tid, "").encode("utf-8", "ignore"))
+            _sig_h.update(b"\x01")
+        _sig_h.update(f"|{emb_mode}|{emb}|cap18|thr0.7".encode("utf-8", "ignore"))
+        cache_sig = _sig_h.hexdigest()[:24]
+    except Exception:
+        cache_sig = None
+    if cache_sig is not None and cached.exists() and (WORK / "groups.json").exists() and (WORK / "mates.json").exists():
         try:
+            meta_obj = json.loads(meta_p.read_text()) if meta_p.exists() else {}
+            meta_ok = (meta_obj.get("sig") == cache_sig and meta_obj.get("mode") == emb_mode)
             g = pd.read_csv(cached, dtype={"id": str})
-            if "group_id" in g and "cluster_id" in g and set(g["id"]) == set(test_ids):
+            if meta_ok and "group_id" in g and "cluster_id" in g and set(g["id"]) == set(test_ids):
                 return g
         except Exception:
             pass
-    script = find_file("qwen_groups.py")
-    emb = find_model_dir(["embedding", "8b"]) or find_model_dir(["embedding"])
-    manifest = find_manifest()  # optional; direct emb worker runs cleanly when None
+    # Invalidate stale cache artifacts before recomputing so downstream never reads stale files on failure.
+    for _stale in (cached, meta_p, WORK / "groups.json", WORK / "mates.json"):
+        try:
+            if _stale.exists():
+                _stale.unlink()
+        except OSError:
+            pass
     if emb is None:
         log("stage1", status="skipped-no-emb-model", script=bool(script),
             emb=False, manifest=bool(manifest))
@@ -572,6 +598,13 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
             for ci, ch in enumerate(test_groups_chunked) for i in ch]
     g = pd.DataFrame(rows, columns=["id", "group_id", "cluster_id", "cluster_cohesion"])
     g.to_csv(cached, index=False)
+    if cache_sig is not None:
+        try:
+            _tmp_meta = meta_p.with_suffix(".json.tmp")
+            _tmp_meta.write_text(json.dumps({"sig": cache_sig, "mode": emb_mode, "n": len(test_ids)}))
+            _tmp_meta.replace(meta_p)
+        except Exception:
+            pass
     n_ge3 = sum(1 for cl in cluster_ids if len(cl) >= 3)
     rows_ge3 = sum(len(cl) for cl in cluster_ids if len(cl) >= 3)
     log("stage1", status="ok", mode=emb_mode, clusters=len(cluster_ids),
@@ -1960,26 +1993,46 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                 # Cap at 136k tokens (< 2 GPUs x 70k group_tokens = 140k) so Kimi INT3
                 # ALWAYS finishes in 1 single pass over the 1.19 TB weights while expanding
                 # true Kimi-K3 coverage from 80.0% (top3) -> ~92% (top4).
-                kimi_tok_cap = int(os.environ.get("NTLLM_KIMI_TOK_CAP", "136000"))
+                kimi_tok_cap = int(os.environ.get("NTLLM_KIMI_TOK_CAP", "132000"))
                 cand_k = _topk_rows(cur_test, [KIMI_COL], k=kimi_topk_use).tolist()
                 prio_k = {i: float(cur_test[i, KIMI_COL]) for i in cand_k}
+                # Codex §4.2.D: prioritize rows with finite GLM-5.3 features first and
+                # preserve priority order in kimi_texts.tsv so mid-run timeout keeps top rows.
+                valid_sg = {i for i in cand_k if i in sg and np.isfinite(sg[i][:, 0]).all()}
+                cand_k_ordered = (
+                    sorted((i for i in cand_k if i in valid_sg), key=lambda i: -prio_k[i])
+                    + sorted((i for i in cand_k if i not in valid_sg), key=lambda i: -prio_k[i])
+                )
                 total_k, sel_k = 0, []
-                for i in sorted(cand_k, key=lambda i: -prio_k[i]):
+                for i in cand_k_ordered:
                     e = est.get(i, max(1, min(512, len(texts[i]) // 4)))
                     if total_k + e > kimi_tok_cap:
                         continue
                     sel_k.append(i); total_k += e
-                sel_k.sort()
                 if sel_k:
+                    import hashlib as _hl
+                    k_sig = _hl.sha256(",".join(str(i) for i in sel_k).encode()).hexdigest()[:16]
                     ktexts = work4 / "kimi_texts.tsv"
                     ktexts.write_text("".join(f"{i}\t{_escape_tsv(texts[i])}\n" for i in sel_k))
                     kout = work4 / "kimi_out.tsv"
-                    if not kout.exists():
+                    kmeta = work4 / "kimi_sel.meta.json"
+                    k_cache_ok = (kout.exists() and kmeta.exists()
+                                  and json.loads(kmeta.read_text()).get("sig") == k_sig)
+                    if not k_cache_ok:
+                        for _kf in (kout, work4 / "pooled.npz", kmeta):
+                            try:
+                                if _kf.exists(): _kf.unlink()
+                            except OSError:
+                                pass
                         kimi_bud = int(max(600.0, min(3600.0, remaining_s() - RESERVE_S - 1200.0)))
                         cmd = [sys.executable, "-u", str(kimi_stage), str(ktexts), str(kout),
                                "--prefix", str(kimi_prefix), "--pool_layers", "69",
                                "--max_tokens", "512", "--budget", str(kimi_bud)]
-                        run_cmd(cmd, [kout], cap_s=kimi_bud + 600)
+                        if run_cmd(cmd, [kout], cap_s=kimi_bud + 600):
+                            try:
+                                kmeta.write_text(json.dumps({"sig": k_sig, "n": len(sel_k)}))
+                            except Exception:
+                                pass
                     kimi_lp: dict[int, np.ndarray] = {}
                     if kout.exists():
                         # kimi_stage writes: <row>\t<lp space-sep>\t<-ent space-sep>\t<var space-sep>
@@ -3139,11 +3192,11 @@ def _clm_reorder_authors(d: dict, authors, target_authors) -> dict:
             "authors": np.array(target_authors)}
 
 def _score_clm_rows(adapter_dir: Path, base_dir: Path, fam_cols, texts_rows, row_order,
-                    quant: str = "nf4"):
+                    quant: str = "nf4", budget_s: float | None = None):
     """Chunked CLM scoring of routed test rows; returns (ll, chunk_dicts, scored_rows).
 
     ``row_order`` is the priority order of global test row indices; scoring
-    stops when the remaining budget is low (unscored rows keep delta 0).
+    stops when the remaining global or per-job ``budget_s`` is low (unscored rows keep delta 0).
     """
     if quant == "nf4":
         prep_bnb()
@@ -3153,6 +3206,7 @@ def _score_clm_rows(adapter_dir: Path, base_dir: Path, fam_cols, texts_rows, row
     if not torch.cuda.is_available():
         log("stage5b", status="skipped-no-cuda"); return None, [], []
     device = "cuda:0"
+    t_start_score = time.time()
     model, config = load_family_clm(adapter_dir, device=device, dtype_name="float16",
                                     backbone_name=str(base_dir), quant=quant,
                                     local_files_only=True)
@@ -3170,7 +3224,7 @@ def _score_clm_rows(adapter_dir: Path, base_dir: Path, fam_cols, texts_rows, row
         # preserving priority ordering if time budget stops early).
         win_n = 128
         for ws in range(0, len(row_order), win_n):
-            if not has_time(240):
+            if not has_time(240) or (budget_s is not None and (time.time() - t_start_score) >= float(budget_s)):
                 log("stage5b", status="score-budget-stop", scored=len(scored))
                 break
             win_rows = sorted(list(row_order[ws:ws + win_n]),
@@ -4207,11 +4261,109 @@ def _dp_joint_ba_probs(F, unary_groups, rho, kappa, min_group_size=None):
         return None
 
 
+def _dp_geom_content_clusters(texts: list[str], cap: int = 18,
+                              thr: float = 0.19, floor: float = 0.11) -> list[list[int]]:
+    """Zero-feedback geometric content-TFIDF blind clustering with min-edge floor.
+
+    Computes ``Sg = sqrt(S0 * Sc)`` where ``S0`` is standard sublinear TF-IDF
+    cosine and ``Sc`` is content-filtered (``max_df=0.10``, ``word 1-2``) cosine,
+    then runs sparse-heap capped average linkage requiring EVERY cross-edge
+    between merged clusters to satisfy ``Sg >= floor`` (Codex §1.6 & §5).
+    Completely independent of author predictions and GPU group readers.
+    """
+    import heapq
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    n = len(texts)
+    if n < 20 or not (0.0 < floor <= thr <= 1.0) or cap < 2:
+        return [[i] for i in range(n)]
+    try:
+        v0 = TfidfVectorizer(sublinear_tf=True)
+        X0 = v0.fit_transform(texts)
+        S0 = (X0 @ X0.T).toarray().astype(np.float32)
+        np.fill_diagonal(S0, 0.0)
+        token_re = r"(?u)\b[a-zA-Z0-9_][a-zA-Z0-9_\-\.]{1,}\b"
+        vc = TfidfVectorizer(token_pattern=token_re, lowercase=True, ngram_range=(1, 2),
+                             sublinear_tf=True, min_df=2, max_df=0.10)
+        Xc = vc.fit_transform(texts)
+        Sc = (Xc @ Xc.T).toarray().astype(np.float32)
+    except ValueError:
+        return [[i] for i in range(n)]
+    np.fill_diagonal(Sc, 0.0)
+    S = np.sqrt(np.maximum(S0, 0.0) * np.maximum(Sc, 0.0))
+    rows_e, cols_e = np.where(np.triu(S, 1) >= thr)
+    members = {i: [i] for i in range(n)}
+    alive = [True] * n
+    ver = [1] * n
+    nbrs = [set() for _ in range(n)]
+    heap: list[tuple[float, int, int, int, int]] = []
+    for a, b in zip(rows_e.tolist(), cols_e.tolist()):
+        if S[a, b] >= floor:
+            nbrs[a].add(b); nbrs[b].add(a)
+            heapq.heappush(heap, (-float(S[a, b]), a, b, 1, 1))
+    while heap:
+        neg_s, a, b, va, vb = heapq.heappop(heap)
+        if not (alive[a] and alive[b]) or ver[a] != va or ver[b] != vb:
+            continue
+        if -neg_s < thr:
+            break
+        ma, mb = members[a], members[b]
+        if len(ma) + len(mb) > cap:
+            continue
+        sub = S[np.ix_(ma, mb)]
+        if floor > 0.0 and float(sub.min()) < floor:
+            continue
+        if float(sub.mean()) < thr:
+            continue
+        ma.extend(mb)
+        del members[b]
+        alive[b] = False
+        ver[a] += 1
+        cand = (nbrs[a] | nbrs[b]) - {a, b}
+        for c in list(nbrs[b] - {a}):
+            nbrs[c].discard(b)
+        nbrs[b].clear()
+        nbrs[a] = set()
+        for c in cand:
+            if not alive[c]:
+                continue
+            mc = members[c]
+            sub2 = S[np.ix_(ma, mc)]
+            if floor > 0.0 and float(sub2.min()) < floor:
+                nbrs[c].discard(a)
+                continue
+            mean_s = float(sub2.mean())
+            if mean_s >= thr:
+                nbrs[a].add(c); nbrs[c].add(a)
+                if len(ma) + len(mc) <= cap:
+                    u, v = (a, c) if a < c else (c, a)
+                    heapq.heappush(heap, (-mean_s, u, v, ver[u], ver[v]))
+            else:
+                nbrs[c].discard(a)
+    return sorted(members.values(), key=lambda cl: cl[0])
+
+
 def _apply_soft_dp_decode(F, base_lp, rows_list, rho, kappa, rho_d,
-                          min_group_size=3, dp_temp=1.0, dp_lam=1.0):
-    """Unified Soft-DP decode: temperature-scaled EM -> log-delta damping -> rho_d blend."""
+                          min_group_size=3, dp_temp=1.0, dp_lam=1.0,
+                          dp_lam_max=None):
+    """Unified Soft-DP decode: temperature-scaled EM -> log-delta damping -> rho_d blend.
+
+    When ``dp_lam_max`` is given and exceeds ``dp_lam``, applies size-adaptive
+    log-delta damping: ``dp_lam`` for ``k <= 4``, ramping linearly by
+    ``+0.05 * (k - 4)`` up to ``dp_lam_max`` for larger high-cohesion panels.
+    """
     out_lp = np.asarray(base_lp, dtype=np.float64).copy()
-    if float(dp_lam) <= 0.0 or float(rho_d) <= 0.0:
+    lam_lo = float(dp_lam)
+    lam_hi = float(dp_lam_max) if dp_lam_max is not None else lam_lo
+    if max(lam_lo, lam_hi) <= 0.0 or float(rho_d) <= 0.0:
+        return out_lp
+    # Zero-parameter global coverage safety damper: identical 1.0x when >=45% of
+    # rows form k>=min_group_size panels (official/dense/partial/sparse), smoothly
+    # attenuating lam toward 0 on pure-singleton sets with paraphrased-topic collisions.
+    total_rows = max(len(out_lp), 1)
+    active_rows = sum(len(r) for r in rows_list if len(r) >= min_group_size)
+    cov_frac = active_rows / float(total_rows)
+    cov_scale = min(1.0, (cov_frac / 0.45) ** 2) if min_group_size >= 3 else 1.0
+    if cov_scale <= 1e-4:
         return out_lp
     unary_groups = [to_logprobs(out_lp[rows] / float(dp_temp)) for rows in rows_list]
     ba_probs = _dp_joint_ba_probs(F, unary_groups, rho, kappa,
@@ -4219,14 +4371,17 @@ def _apply_soft_dp_decode(F, base_lp, rows_list, rho, kappa, rho_d,
     if ba_probs is None or len(ba_probs) != len(rows_list):
         return None
     for rows, u_in, ba in zip(rows_list, unary_groups, ba_probs):
-        if len(rows) < min_group_size:
+        k = len(rows)
+        if k < min_group_size:
             continue
         ba_arr = np.asarray(ba, dtype=np.float64)
-        if ba_arr.shape != (len(rows), C):
+        if ba_arr.shape != (k, C):
             continue
-        if float(dp_temp) != 1.0 or float(dp_lam) != 1.0:
+        lam_raw = lam_lo if (lam_hi <= lam_lo or k <= 4) else min(lam_hi, lam_lo + 0.05 * (k - 4))
+        lam_eff = lam_raw * cov_scale
+        if float(dp_temp) != 1.0 or lam_eff != 1.0:
             delta = to_logprobs(np.log(np.clip(ba_arr, 1e-300, None))) - u_in
-            cand_lp = to_logprobs(out_lp[rows] + float(dp_lam) * delta)
+            cand_lp = to_logprobs(out_lp[rows] + lam_eff * delta)
             cand_p = np.exp(cand_lp)
         else:
             cand_p = ba_arr
@@ -4240,7 +4395,8 @@ def _apply_soft_dp_decode(F, base_lp, rows_list, rho, kappa, rho_d,
 
 
 def _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d,
-                      min_group_size=3, dp_temp=1.0, dp_lam=1.0) -> bool:
+                      min_group_size=3, dp_temp=1.0, dp_lam=1.0,
+                      dp_lam_max=None) -> bool:
     """Strict prompt-grouped OOF gate on <=4-row chunks (max 32 chunks)."""
     try:
         oof_arr = np.asarray(oof_lp, dtype=np.float64)
@@ -4271,14 +4427,15 @@ def _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d,
             pos += len(ch)
         decoded = _apply_soft_dp_decode(
             F, sub_lp, local_groups, rho, kappa, rho_d,
-            min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam)
+            min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam,
+            dp_lam_max=dp_lam_max)
         if decoded is None:
             return False
         before = _balanced_nll(sub_lp, y_arr[rows_all])
         after = _balanced_nll(decoded, y_arr[rows_all])
         log("stage7-gate", status="checked", chunks=len(chunks),
             nll_before=round(float(before), 6), nll_after=round(float(after), 6),
-            dp_temp=dp_temp, dp_lam=dp_lam)
+            dp_temp=dp_temp, dp_lam=dp_lam, dp_lam_max=dp_lam_max)
         return bool(np.isfinite(after) and np.isfinite(before)
                     and after < before - 1e-12)
     except Exception as exc:
@@ -4287,25 +4444,15 @@ def _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d,
 
 
 def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
-              prompts=None) -> np.ndarray:
+              prompts=None, test_csv=None) -> np.ndarray:
     """Optional joint soft-collision EM DP decode (plain argmax by default).
 
     Opt-in only: the stage is skipped (``rho_d = 0``, plain argmax
     preserved) unless ``NTLLM_USE_SOFT_DP == "1"`` and the CV gate is
-    enabled.  The gate is enabled either explicitly
-    (``NTLLM_SOFT_DP_CV_GATE == "1"``, attesting an external strict
-    OOF/simulation validation) or by supplying OOF arrays, in which
-    case the strict prompt-grouped OOF gate below must pass.
-    ``DP_RHO_D`` is the blend weight (default 1.0 when the stage is
-    opted in); the soft collision ``rho``/``kappa`` come from
-    ``NTLLM_SOFT_DP_RHO`` (default 0.05) and
-    ``NTLLM_SOFT_DP_KAPPA`` (default 400.0).  All test groups are
-    decoded in ONE joint EM call (never per group).  Groups here are
-    the UNCHUNKED capped-agglomerative ``cluster_id`` values
-    (cap=18, thr=0.7); the <=4 ``group_id`` chunks are only for GPU
-    group readers.  ``min_group_size`` comes from
-    ``NTLLM_SOFT_DP_MIN_GROUP`` (default 3) and is passed to
-    ``soft_em_injective_ba_decode`` when supported.
+    enabled.  Cluster source is controlled by ``NTLLM_DP_CLUSTER_MODE``:
+    ``geom_tfidf`` (default when ``test_csv`` is supplied; zero-feedback
+    geometric content TF-IDF with min-edge floor, decoupled from GPU
+    group readers) or ``qwen`` (legacy ``groups_df['cluster_id']``).
     """
     use_soft = os.environ.get("NTLLM_USE_SOFT_DP", "0") == "1"
     cv_gate_env = os.environ.get("NTLLM_SOFT_DP_CV_GATE", "0") == "1"
@@ -4323,50 +4470,77 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
         kappa = float(os.environ.get("NTLLM_SOFT_DP_KAPPA") or "400.0")
         min_group_size = int(os.environ.get("NTLLM_SOFT_DP_MIN_GROUP", "3"))
         dp_temp = float(os.environ.get("NTLLM_SOFT_DP_T", "1.0"))
-        dp_lam = float(os.environ.get("NTLLM_SOFT_DP_LAM", "1.0"))
+        dp_lam = float(os.environ.get("NTLLM_SOFT_DP_LAM", "0.5"))
+        lam_max_raw = os.environ.get("NTLLM_SOFT_DP_LAM_MAX", "")
+        dp_lam_max = float(lam_max_raw) if lam_max_raw not in (None, "") else None
+        cl_mode = os.environ.get("NTLLM_DP_CLUSTER_MODE", "geom_tfidf").strip().lower()
+        cl_thr = float(os.environ.get("NTLLM_DP_CLUSTER_THR", "0.19"))
+        cl_floor = float(os.environ.get("NTLLM_DP_CLUSTER_FLOOR", "0.11"))
     except Exception as exc:
         log("stage7", status="skipped-invalid-env", err=repr(exc)[:120])
         return test_lp
     if not (0.0 < rho_d <= 1.0) or not (0.0 <= rho <= 1.0) \
             or not np.isfinite(kappa) or kappa < 0 or min_group_size < 0 \
             or not (np.isfinite(dp_temp) and dp_temp > 0.0) \
-            or not (np.isfinite(dp_lam) and 0.0 <= dp_lam <= 1.0):
+            or not (np.isfinite(dp_lam) and 0.0 <= dp_lam <= 1.0) \
+            or (dp_lam_max is not None and not (np.isfinite(dp_lam_max) and 0.0 <= dp_lam_max <= 1.0)):
         log("stage7", status="skipped-invalid-params", rho_d=rho_d,
             rho=rho, kappa=kappa, min_group_size=min_group_size,
-            dp_temp=dp_temp, dp_lam=dp_lam)
+            dp_temp=dp_temp, dp_lam=dp_lam, dp_lam_max=dp_lam_max)
         return test_lp
-    if dp_lam == 0.0:
+    if dp_lam == 0.0 and (dp_lam_max is None or dp_lam_max == 0.0):
         log("stage7", status="skipped-lam-zero")
         return test_lp
-    # Unchunked clusters for DP; <=4 group_id chunks are GPU-reader only.
-    group_col = None
-    if groups_df is not None:
-        group_col = "cluster_id" if "cluster_id" in groups_df else \
-            "group_id" if "group_id" in groups_df else None
-    if groups_df is None or group_col is None or not has_time(180):
-        log("stage7", status="skipped", rho_d=rho_d,
-            has_groups=groups_df is not None, remaining_s=round(remaining_s()))
+    if not has_time(180):
+        log("stage7", status="skipped-low-time", remaining_s=round(remaining_s()))
         return test_lp
-    gmap = dict(zip(groups_df["id"].astype(str), groups_df[group_col].astype(str)))
-    if any(i not in gmap for i in test_ids):
-        log("stage7", status="skipped-incomplete-groups"); return test_lp
-    order: dict[str, list[int]] = {}
-    for i, tid in enumerate(test_ids):
-        order.setdefault(gmap[tid], []).append(i)
+
+    rows_list: list[list[int]] | None = None
+    group_col = cl_mode
+    if cl_mode == "geom_tfidf" and test_csv is not None:
+        try:
+            t_df = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
+            t_by_id = dict(zip(t_df["id"].astype(str), t_df["text"].fillna("").astype(str)))
+            ordered_texts = [t_by_id.get(tid, "") for tid in test_ids]
+            rows_list = _dp_geom_content_clusters(
+                ordered_texts, cap=18, thr=cl_thr, floor=cl_floor)
+            group_col = f"geom_tfidf({cl_thr:.2f},{cl_floor:.2f})"
+        except Exception as exc:
+            log("stage7", status="geom-tfidf-failed-try-qwen", err=repr(exc)[:120])
+            rows_list = None
+    if rows_list is None:
+        gcol = None
+        if groups_df is not None:
+            gcol = "cluster_id" if "cluster_id" in groups_df else \
+                "group_id" if "group_id" in groups_df else None
+        if groups_df is None or gcol is None:
+            log("stage7", status="skipped", rho_d=rho_d,
+                has_groups=groups_df is not None, remaining_s=round(remaining_s()))
+            return test_lp
+        gmap = dict(zip(groups_df["id"].astype(str), groups_df[gcol].astype(str)))
+        if any(i not in gmap for i in test_ids):
+            log("stage7", status="skipped-incomplete-groups"); return test_lp
+        order: dict[str, list[int]] = {}
+        for i, tid in enumerate(test_ids):
+            order.setdefault(gmap[tid], []).append(i)
+        rows_list = list(order.values())
+        group_col = gcol
     # Respect explicit external CV validation (NTLLM_SOFT_DP_CV_GATE=1); run
     # the inline 32-chunk fallback gate ONLY when cv_gate_env was not set.
     if has_oof_gate and not cv_gate_env:
         if not _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d,
                                  min_group_size=min_group_size,
-                                 dp_temp=dp_temp, dp_lam=dp_lam):
+                                 dp_temp=dp_temp, dp_lam=dp_lam,
+                                 dp_lam_max=dp_lam_max):
             log("stage7", status="skipped-oof-gate-failed", rho_d=rho_d,
-                rho=rho, kappa=kappa, dp_temp=dp_temp, dp_lam=dp_lam)
+                rho=rho, kappa=kappa, dp_temp=dp_temp, dp_lam=dp_lam,
+                dp_lam_max=dp_lam_max)
             return test_lp
-    rows_list = list(order.values())
     try:
         out = _apply_soft_dp_decode(
             F, test_lp, rows_list, rho, kappa, rho_d,
-            min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam)
+            min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam,
+            dp_lam_max=dp_lam_max)
     except Exception as exc:
         log("stage7", status="skipped-decode-failed", err=repr(exc)[:140])
         return test_lp
@@ -4375,9 +4549,12 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
             rho_d=rho_d, rho=rho, kappa=kappa)
         return test_lp
     write_submission(test_ids, out, "stage7-dp")
+    ge3_rows = sum(len(r) for r in rows_list if len(r) >= min_group_size)
+    ge3_cnt = sum(1 for r in rows_list if len(r) >= min_group_size)
     log("stage7", status="ok", rho_d=rho_d, rho=rho, kappa=kappa,
         min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam,
-        group_col=group_col, groups=len(rows_list),
+        dp_lam_max=dp_lam_max, group_col=group_col, groups=len(rows_list),
+        groups_ge3=ge3_cnt, rows_ge3=ge3_rows,
         max_group_size=max((len(r) for r in rows_list), default=0))
     return out
 
@@ -4497,10 +4674,11 @@ def main(argv=None) -> None:
         oof_lp, test_lp = stage6x_xfam(
             F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
         if test_lp is not None:
-            # groups_df carries cluster_id (unchunked, for this DP call);
-            # its <=4 group_id chunks are only for GPU group readers above.
+            # Stage-7 Soft-DP uses its own decoupled zero-feedback clustering
+            # (geom_tfidf by default) and never mutates GPU reader groups.
             test_lp = stage7_dp(F, groups_df, test_ids, test_lp,
-                                oof_lp=oof_lp, y=y, prompts=prompts)
+                                oof_lp=oof_lp, y=y, prompts=prompts,
+                                test_csv=test_path)
     except Exception as exc:
         log("stages4-7", status="failed-keep-checkpoint", err=repr(exc)[:160])
     df = pd.read_parquet(OUT_PATH)

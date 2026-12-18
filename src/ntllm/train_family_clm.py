@@ -1097,10 +1097,39 @@ def training_step(model, token_lists, batch_idx, labels_idx, prompt_keys,
             "bin_sum_a": 0.0, "bin_sum_b": 0.0,
             "rank_sum": 0.0, "rank_count": 0})
     hp_weight_total = sum(st["w"] for st in hp_states if st["na"] or st["nb"])
-    for start in range(0, n_rows, chunk_rows):
-        rows_local = list(range(start, min(n_rows, start + chunk_rows)))
+    # Pack rows by prompt into micro-chunks so same-prompt hard pairs are never
+    # split across chunks when chunk_rows < n_rows (fixes Codex chunk-split bug).
+    if chunk_rows < n_rows and hp_states:
+        hp_nodes = {p for st in hp_states for pair in st["pairs"] for p in pair}
+        row_chunks: list[list[int]] = []
+        cur_chunk: list[int] = []
+        for positions in by_prompt_hp.values():
+            pos_list = list(positions)
+            hp_in_p = [p for p in pos_list if p in hp_nodes]
+            non_hp_p = [p for p in pos_list if p not in hp_nodes]
+            groups_to_pack: list[list[int]] = []
+            if hp_in_p:
+                # Keep all hard-pair members of the same prompt atomic in one chunk
+                # so rank_count == len(st["pairs"]) holds identically.
+                groups_to_pack.append(hp_in_p)
+            for s in range(0, len(non_hp_p), chunk_rows):
+                groups_to_pack.append(non_hp_p[s:s + chunk_rows])
+            for grp in groups_to_pack:
+                if cur_chunk and len(cur_chunk) + len(grp) > chunk_rows:
+                    row_chunks.append(cur_chunk); cur_chunk = []
+                if len(grp) >= chunk_rows:
+                    row_chunks.append(grp)
+                else:
+                    cur_chunk.extend(grp)
+        if cur_chunk:
+            row_chunks.append(cur_chunk)
+    else:
+        row_chunks = [list(range(start, min(n_rows, start + chunk_rows)))
+                      for start in range(0, n_rows, chunk_rows)]
+    for rows_local in row_chunks:
+        local_pos = {p: k for k, p in enumerate(rows_local)}
         sub_cand = torch.from_numpy(cand[rows_local]).to(device)
-        pair_row = torch.arange(start, start + len(rows_local), device=device) \
+        pair_row = torch.tensor(rows_local, dtype=torch.long, device=device) \
             .repeat_interleave(n_cand)
         pair_author = sub_cand.reshape(-1)
         ell_flat, _ = model.score_pairs(input_ids, mask, lengths, pair_row, pair_author)
@@ -1123,10 +1152,10 @@ def training_step(model, token_lists, batch_idx, labels_idx, prompt_keys,
                 if not hard_pos:
                     continue
                 ell_a = torch.stack([
-                    ell_cand[p - start, int(np.flatnonzero(cand[p] == st["a"])[0])]
+                    ell_cand[local_pos[p], int(np.flatnonzero(cand[p] == st["a"])[0])]
                     for p in hard_pos])
                 ell_b = torch.stack([
-                    ell_cand[p - start, int(np.flatnonzero(cand[p] == st["b"])[0])]
+                    ell_cand[local_pos[p], int(np.flatnonzero(cand[p] == st["b"])[0])]
                     for p in hard_pos])
                 g = length_scaled_margin(ell_a, ell_b, lengths[hard_pos],
                                          config.score_alpha, config.temperature)
@@ -1787,6 +1816,7 @@ def _train_and_score(build_kwargs, frame, tokens, labels_idx, prompt_keys,
                      log_every=20, checkpoint_dir=None):
     model = build_family_clm(config.backbone_name, config.candidates,
                              device=device, **build_kwargs)
+    model.config = config
     if init_from is not None:
         load_init_adapter(model, init_from)
     history = train_fold(model, tokens, labels_idx, prompt_keys, train_idx,
