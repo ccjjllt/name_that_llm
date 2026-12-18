@@ -1582,6 +1582,37 @@ def build_family_clm(backbone_name, candidates, *, device="auto", dtype_name="bf
         load_kwargs["device_map"] = {"": dev}
     else:
         load_kwargs["dtype"] = dtype
+        # For multimodal Gemma-4 checkpoints (e.g. Gemma-4-E4B, 14.9 GB), drop unused
+        # audio/vision towers BEFORE loading and stream layers directly to GPU with
+        # embed_tokens_per_layer kept on CPU on <24 GiB GPUs (fits <7 GB CPU RAM & <10 GB VRAM).
+        try:
+            from transformers import AutoConfig
+            _cfg_pre = AutoConfig.from_pretrained(backbone_name, local_files_only=local_files_only)
+            _tcfg = getattr(_cfg_pre, "text_config", None)
+            if _tcfg is not None and (getattr(_cfg_pre, "audio_config", None) is not None
+                                      or getattr(_cfg_pre, "vision_config", None) is not None):
+                _cfg_pre.audio_config = None
+                _cfg_pre.vision_config = None
+                load_kwargs["config"] = _cfg_pre
+                import os as _os
+                _ple_mode = _os.environ.get("NTLLM_PLE_CPU", "auto").strip().lower()
+                _use_dmap_ple = False
+                if dev.type == "cuda" and getattr(_tcfg, "hidden_size_per_layer_input", 0):
+                    if _ple_mode in ("1", "true", "yes"):
+                        _use_dmap_ple = True
+                    elif _ple_mode == "auto":
+                        try:
+                            _use_dmap_ple = (torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)) < 24.0
+                        except Exception:
+                            _use_dmap_ple = False
+                if _use_dmap_ple:
+                    load_kwargs["device_map"] = {
+                        "": dev,
+                        "model.language_model.embed_tokens_per_layer": "cpu",
+                    }
+                    load_kwargs["low_cpu_mem_usage"] = True
+        except Exception:
+            pass
     try:
         backbone = AutoModelForCausalLM.from_pretrained(backbone_name, **load_kwargs)
     except ValueError as exc:
@@ -1642,6 +1673,15 @@ def build_family_clm(backbone_name, candidates, *, device="auto", dtype_name="bf
         if keep_ple_cpu:
             # Keep 5.8 GB Gemma-4 per-layer embedding lookup on CPU so unquantized FP16
             # fits comfortably in ~10.8 GB on a single 15 GiB T4 with bit-exact outputs.
+            try:
+                from accelerate.hooks import remove_hook_from_module
+                if hasattr(ple_mod, "_hf_hook") and hasattr(ple_mod._hf_hook, "execution_device"):
+                    ple_mod._hf_hook.execution_device = torch.device("cpu")
+                remove_hook_from_module(backbone, recurse=True)
+            except Exception:
+                pass
+            if getattr(ple_mod, "weight", None) is not None and ple_mod.weight.device.type == "meta":
+                raise RuntimeError("embed_tokens_per_layer remained on meta device after hook removal")
             text_lm.embed_tokens_per_layer = nn.Identity()
             model.to(dev)
             text_lm.embed_tokens_per_layer = ple_mod.to("cpu")
