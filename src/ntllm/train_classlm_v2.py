@@ -26,8 +26,10 @@ Adapters are tiny and mergeable: ``clm_v2_adapter.safetensors`` holds only
 ``clm_v2_config.json`` describes backbone, candidates, prefix ids and LoRA
 geometry.  For unquantized (FP16/BF16/FP32) backbones merging is exact in
 fp32 -- ``W_merged = (W_orig.float() + scale * B.float() @ A.float())``
-cast back to the original dtype -- and unmerging restores a stored fp32
-clone of the original weight, so merge/unmerge cycles have zero drift.
+cast back to the original dtype.  A reversible merge keeps a stored fp32
+clone of the original weight on CPU (zero extra GPU VRAM), so
+merge/unmerge cycles have zero drift; a permanent merge (the inference
+default) retains no copy at all and cannot be unmerged.
 NF4 (``Linear4bit``) modules keep the lightweight wrapper forward instead.
 
 Inference writes the same packed ``.npz`` schema as
@@ -289,9 +291,12 @@ class MergeableLoRALinear(nn.Module):
     ``nn.Linear`` bases, :meth:`merge_lora` folds the delta into the base
     weight computed in fp32 and cast back to the base dtype, and
     :meth:`unmerge_lora` restores the stored fp32 clone of the original
-    weight exactly (zero drift across merge/unmerge cycles).  While merged
-    the forward is the bare base forward.  Quantized (NF4) bases are never
-    merged; their wrapper forward always applies the LoRA delta.
+    weight exactly (zero drift across merge/unmerge cycles).  Reversible
+    merges store that clone on CPU by default (``keep_orig_on_cpu=True``);
+    ``permanent=True`` merges layer-by-layer in place, retains no copy
+    (``_orig_weight is None``) and makes :meth:`unmerge_lora` raise.
+    While merged the forward is the bare base forward.  Quantized (NF4)
+    bases are never merged; their wrapper forward always applies the LoRA delta.
     """
 
     def __init__(self, base, r=16, lora_alpha=32.0, lora_dropout=0.05,
@@ -343,12 +348,17 @@ class MergeableLoRALinear(nn.Module):
         nn.init.zeros_(self.lora_B)
         self.dropout = nn.Dropout(float(lora_dropout))
         self._merged = False
+        self._merged_permanent = False
         self.register_buffer("_orig_weight", torch.empty(0, dtype=torch.float32),
                              persistent=False)
 
     @property
     def merged(self):
         return bool(self.__dict__.get("_merged", False))
+
+    @property
+    def merged_permanent(self):
+        return bool(self.__dict__.get("_merged_permanent", False))
 
     @property
     def is_quantized(self):
@@ -367,32 +377,81 @@ class MergeableLoRALinear(nn.Module):
         """Scaled fp32 delta ``scale * B @ A`` (unscaled if scale is 0)."""
         return self._current_scale() * (self.lora_B.float() @ self.lora_A.float())
 
-    def merge_lora(self):
-        """Fold LoRA into the base weight in fp32; no-op if merged/quantized."""
-        if self._merged or self.is_quantized:
+    def merge_lora(self, permanent=False, keep_orig_on_cpu=True, **kwargs):
+        """Fold LoRA into the base weight in fp32; no-op if merged/quantized.
+
+        ``permanent=True`` merges this one layer in place (single fp32
+        temporary, freed immediately), retains no ``_orig_weight``
+        (``None``) and marks the merge irreversible -- inference on a
+        fresh backbone should use this so merging costs zero extra GPU
+        VRAM.  ``permanent=False`` (default) stores an exact fp32 clone
+        of the original weight on CPU (``keep_orig_on_cpu=True``, the
+        default; CPU RAM is plentiful and fp16/bf16->fp32->original is
+        exact, so unmerge has zero drift) for a reversible merge.
+        """
+        if "permanent_merge" in kwargs:
+            permanent = kwargs.pop("permanent_merge")
+        if kwargs:
+            raise TypeError(f"Unknown merge_lora args: {sorted(kwargs)}")
+        if self.is_quantized:
+            return False
+        if self._merged:
+            # A reversible merge can be made permanent by dropping the copy.
+            if permanent and not getattr(self, "_merged_permanent", False):
+                self._orig_weight = None
+                self._merged_permanent = True
+                return True
             return False
         weight = self.base.weight
         orig_dtype = weight.dtype
-        orig_fp32 = weight.detach().float().clone()
-        # Stored fp32 clone: unmerge restores this exactly, zero drift.
-        self._orig_weight = orig_fp32
         scale = self._current_scale()
-        if scale != 0.0:
-            delta = scale * (self.lora_B.float() @ self.lora_A.float())
-            merged_w = (orig_fp32 + delta).to(orig_dtype)
-        else:
-            merged_w = orig_fp32.to(orig_dtype)
         with torch.no_grad():
-            weight.data.copy_(merged_w.to(weight.device))
+            if permanent:
+                merged_fp32 = weight.detach().float()
+                if scale != 0.0:
+                    merged_w = (merged_fp32 + scale * (
+                        self.lora_B.float() @ self.lora_A.float())).to(orig_dtype)
+                else:
+                    merged_w = merged_fp32.to(orig_dtype)
+                weight.data.copy_(merged_w.to(weight.device))
+                del merged_w, merged_fp32
+                self._orig_weight = None
+                self._merged_permanent = True
+            else:
+                orig_fp32 = weight.detach().float().clone()
+                if scale != 0.0:
+                    merged_w = (orig_fp32 + scale * (
+                        self.lora_B.float() @ self.lora_A.float())).to(orig_dtype)
+                else:
+                    merged_w = orig_fp32.to(orig_dtype)
+                weight.data.copy_(merged_w.to(weight.device))
+                del merged_w
+                if keep_orig_on_cpu:
+                    self._orig_weight = orig_fp32.detach().to(
+                        device="cpu", dtype=torch.float32).clone()
+                else:
+                    self._orig_weight = orig_fp32
+                self._merged_permanent = False
+                del orig_fp32
         self._merged = True
         return True
 
     # Short alias used by some callers.
-    def merge(self):
-        return self.merge_lora()
+    def merge(self, permanent=False, keep_orig_on_cpu=True, **kwargs):
+        return self.merge_lora(permanent=permanent,
+                               keep_orig_on_cpu=keep_orig_on_cpu, **kwargs)
 
     def unmerge_lora(self):
-        """Restore the exact pre-merge weight; no-op if not merged."""
+        """Restore the exact pre-merge weight; no-op if not merged.
+
+        Raises ``RuntimeError`` after a ``permanent=True`` merge, where
+        no original weight was retained.
+        """
+        if getattr(self, "_merged_permanent", False):
+            raise RuntimeError(
+                "Cannot unmerge after permanent=True merge: the original "
+                "weight was not retained (_orig_weight is None). Reload "
+                "the backbone or merge with permanent=False.")
         if not self._merged:
             return False
         weight = self.base.weight
@@ -413,7 +472,7 @@ class MergeableLoRALinear(nn.Module):
 
     def forward(self, x):
         out = self.base(x)
-        if self._merged:
+        if self._merged or getattr(self, "_merged_permanent", False):
             return out
         dropped = self.dropout(x)
         delta = F.linear(F.linear(dropped, self.lora_A.to(x.dtype)),
@@ -433,14 +492,23 @@ def _collect_mergeable(model):
     return found
 
 
-def merge_classlm_v2_lora(model):
-    """Merge every MergeableLoRALinear under ``model`` (fp32-exact)."""
+def merge_classlm_v2_lora(model, permanent=False, keep_orig_on_cpu=True, **kwargs):
+    """Merge every MergeableLoRALinear under ``model`` (fp32-exact).
+
+    Layers are merged one at a time.  With ``permanent=True`` no
+    original-weight copy is retained on any device; reversible merges
+    keep that copy on CPU by default (``keep_orig_on_cpu=True``).
+    """
+    if "permanent_merge" in kwargs:
+        permanent = kwargs.pop("permanent_merge")
+    if kwargs:
+        raise TypeError(f"Unknown merge_classlm_v2_lora args: {sorted(kwargs)}")
     if isinstance(model, MergeableLoRALinear):
-        model.merge_lora()
+        model.merge_lora(permanent=permanent, keep_orig_on_cpu=keep_orig_on_cpu)
         return model
     modules = model if isinstance(model, (list, tuple)) else [m for _, m in _collect_mergeable(model)]
     for mod in modules:
-        mod.merge_lora()
+        mod.merge_lora(permanent=permanent, keep_orig_on_cpu=keep_orig_on_cpu)
     return model
 
 
@@ -455,9 +523,10 @@ def unmerge_classlm_v2_lora(model):
     return model
 
 
-def merge_lora(model_or_module):
+def merge_lora(model_or_module, permanent=False, keep_orig_on_cpu=True, **kwargs):
     """Alias dispatch: single MergeableLoRALinear, list, or whole model."""
-    return merge_classlm_v2_lora(model_or_module)
+    return merge_classlm_v2_lora(model_or_module, permanent=permanent,
+                                  keep_orig_on_cpu=keep_orig_on_cpu, **kwargs)
 
 
 def unmerge_lora(model_or_module):
@@ -960,15 +1029,22 @@ load_adapter_weights = load_classlm_v2_weights
 
 def load_classlm_v2(adapter_dir, backbone_name=None, device="auto",
                     dtype_name=None, quant=None, local_files_only=True,
-                    merge=True, cpu_ple=False, **kwargs):
+                    merge=True, cpu_ple=False, permanent=True,
+                    keep_orig_on_cpu=True, **kwargs):
     """Rebuild a ``ClassLMv2`` from a v2 adapter dir; returns ``(model, config)``.
 
     The LoRA weights are loaded strictly, then merged into the backbone
     (fp32-exact) when ``merge`` and the backbone is unquantized, so inference
-    on FP16 T4s runs the bare backbone.  ``dtype_name``/``quant`` fall back
+    on FP16 T4s runs the bare backbone.  Each call builds a fresh backbone
+    and never unmerges it, so merging is ``permanent=True`` by default
+    (zero extra GPU VRAM); pass ``permanent=False`` for a reversible merge
+    (original weights kept on CPU unless ``keep_orig_on_cpu=False``).
+    ``dtype_name``/``quant`` fall back
     to the values stored in the adapter config (``float16``/``none`` when
     absent) unless explicitly supplied.
     """
+    if "permanent_merge" in kwargs:
+        permanent = kwargs.pop("permanent_merge")
     adapter_dir = Path(adapter_dir)
     _, config_file = _resolve_adapter_files(adapter_dir)
     if not config_file.is_file():
@@ -1001,7 +1077,8 @@ def load_classlm_v2(adapter_dir, backbone_name=None, device="auto",
     load_classlm_v2_weights(model, adapter_dir)
     model.eval()
     if merge and quant != "nf4":
-        merge_classlm_v2_lora(model)
+        merge_classlm_v2_lora(model, permanent=permanent,
+                              keep_orig_on_cpu=keep_orig_on_cpu)
     return model, config
 
 
@@ -1661,12 +1738,42 @@ def collate_training_rows(body_lists, prefix_ids, labels_idx, batch_idx,
             np.asarray(body_lens, dtype=np.int64))
 
 
-def passage_nll(logits, input_ids, prefix_lens, body_lens):
+def _reduce_weighted_loss(per_row_loss, weights=None,
+                          normalize_by_weight_sum=True):
+    """``sum(w_i * nll_i) / sum(w_i)`` or, without that renormalization,
+    ``sum(w_i * nll_i) / len(w_i)``; ``weights=None`` is the plain mean."""
+    if not isinstance(per_row_loss, torch.Tensor):
+        per_row_loss = torch.as_tensor(per_row_loss, dtype=torch.float32)
+    if weights is None:
+        return per_row_loss.mean() if per_row_loss.numel() else per_row_loss.sum() * 0.0
+    w = torch.as_tensor(weights, dtype=per_row_loss.dtype,
+                        device=per_row_loss.device).reshape(-1)
+    if w.numel() == 0 or per_row_loss.numel() == 0:
+        return per_row_loss.sum() * 0.0
+    weighted_sum = (w * per_row_loss.reshape(-1)).sum()
+    if normalize_by_weight_sum:
+        total_w = w.sum()
+        if float(total_w) <= 0:
+            return per_row_loss.sum() * 0.0
+        return weighted_sum / total_w
+    return weighted_sum / float(w.numel())
+
+
+def passage_nll(logits, input_ids, prefix_lens, body_lens, weights=None,
+                normalize_by_weight_sum=True):
     """Per-row mean NLL over body tokens only, shape ``[B]``.
 
     Body token ``t`` is predicted from logit position ``P-1+t``; prefix
     positions never contribute.  Computed in column chunks so the fp32
     log-softmax never materialises the full ``[B, T, V]`` tensor.
+
+    Back-compatible default (``weights=None`` and
+    ``normalize_by_weight_sum=True``) returns the per-row tensor.  When
+    ``weights`` is given a scalar weighted loss is returned:
+    ``sum(w_i * nll_i) / sum(w_i)`` by default, or
+    ``sum(w_i * nll_i) / len(w_i)`` with
+    ``normalize_by_weight_sum=False`` (with ``weights=None`` that is
+    simply ``nll_per_row.mean()``).
     """
     losses = []
     for row in range(input_ids.shape[0]):
@@ -1694,7 +1801,13 @@ def passage_nll(logits, input_ids, prefix_lens, body_lens):
                 chunk_logits, targets_all[s:s + len(chunk_pos)],
                 reduction="none"))
         losses.append(-torch.cat(lp_parts).mean())
-    return torch.stack(losses)
+    per_row = torch.stack(losses) if losses else logits.new_zeros(0, dtype=torch.float32)
+    if weights is not None:
+        return _reduce_weighted_loss(
+            per_row, weights, normalize_by_weight_sum=normalize_by_weight_sum)
+    if not normalize_by_weight_sum:
+        return _reduce_weighted_loss(per_row, None)
+    return per_row
 
 
 compute_body_losses = passage_nll
@@ -1702,12 +1815,18 @@ per_passage_nll = passage_nll
 body_nll = passage_nll
 
 
-def weighted_batch_loss(per_row_loss, weights):
-    w = torch.as_tensor(weights, dtype=per_row_loss.dtype, device=per_row_loss.device)
-    total_w = w.sum()
-    if float(total_w) <= 0:
-        return per_row_loss.sum() * 0.0
-    return (w * per_row_loss).sum() / total_w
+def weighted_batch_loss(per_row_loss, weights=None, normalize_by_weight_sum=True):
+    """Scalar weighted mean of per-row losses.
+
+    ``normalize_by_weight_sum=True`` (default, back-compatible) divides
+    by ``sum(w_i)``.  ``False`` divides by ``len(w_i)`` instead, which
+    -- after one global normalization ``mean(train_weights) == 1.0`` --
+    makes microbatch/DDP/grad-accum averaging an exact unbiased
+    estimate of the global weighted loss.  ``weights=None`` is the
+    plain mean under either setting.
+    """
+    return _reduce_weighted_loss(per_row_loss, weights,
+                                 normalize_by_weight_sum=normalize_by_weight_sum)
 
 
 # --------------------------------------------------------------------------
@@ -2173,7 +2292,26 @@ def train_classlm_v2(model, *, body_lists, prefix_ids, labels_idx, prompt_keys,
     train_idx = [int(i) for i in train_idx]
     labels_idx = np.asarray(labels_idx)
     prompt_keys = np.asarray(prompt_keys).astype(str)
-    row_weights = np.asarray(row_weights, dtype=np.float64)
+    if row_weights is None:
+        row_weights = np.ones(len(body_lists), dtype=np.float64)
+    else:
+        row_weights = np.array(row_weights, dtype=np.float64, copy=True)
+    # Normalize train weights globally ONCE (mean == 1.0 over the kept
+    # train_idx rows with w > 0) before the epoch loop.  This single
+    # choke point covers the single-run/final path and every fold/OOF
+    # run (each calls train_classlm_v2 with its own train_idx), so the
+    # training loop can use sum(w_i*nll_i)/len(microbatch) without any
+    # per-microbatch renormalization weakening the source balancing.
+    if len(train_idx) and row_weights.size:
+        idx_arr = np.asarray(train_idx, dtype=np.int64)
+        idx_arr = idx_arr[(idx_arr >= 0) & (idx_arr < row_weights.shape[0])]
+        if idx_arr.size:
+            kept_w = row_weights[idx_arr]
+            pos_mask = kept_w > 0
+            if np.any(pos_mask):
+                mean_pos = float(kept_w[pos_mask].mean())
+                if mean_pos > 0 and math.isfinite(mean_pos):
+                    row_weights[idx_arr[pos_mask]] = kept_w[pos_mask] / mean_pos
     lengths = np.array([len(b) for b in body_lists], dtype=np.int64)
 
     resume_state = None
@@ -2251,25 +2389,30 @@ def train_classlm_v2(model, *, body_lists, prefix_ids, labels_idx, prompt_keys,
             if step_no <= start_step:
                 continue
             optimizer.zero_grad(set_to_none=True)
-            loss_sum, weight_sum, rows_done, tokens_done = 0.0, 0.0, 0, 0
+            loss_sum, rows_done, tokens_done = 0.0, 0, 0
             for batch_idx in group:
                 input_ids, mask, p_lens, b_lens = collate_training_rows(
                     body_lists, prefix_ids, labels_idx, batch_idx, pad_id, device)
                 # DDP forward goes through ClassLMv2.forward (logits tensor).
                 logits = train_model(input_ids=input_ids, attention_mask=mask)
                 logits = _extract_logits(logits)
-                per_row = passage_nll(logits, input_ids, p_lens, b_lens)
                 w = torch.as_tensor(row_weights[np.asarray(batch_idx)],
-                                    dtype=per_row.dtype, device=device)
-                loss = weighted_batch_loss(per_row, w)
-                scaled = loss / max(1, len(group))
+                                    dtype=torch.float32, device=device)
+                # row_weights are globally mean-1 over train_idx (see
+                # above), so normalize_by_weight_sum=False gives
+                # sum(w_i*nll_i)/len(microbatch) per microbatch; DDP
+                # averaging across ranks and dividing by grad_accum
+                # then yields the exact global weighted-mean gradient
+                # with no per-microbatch renormalization.
+                loss = passage_nll(logits, input_ids, p_lens, b_lens,
+                                   weights=w, normalize_by_weight_sum=False)
+                scaled = loss / max(1, accum)
                 if use_scaler:
                     scaler.scale(scaled).backward()
                 else:
                     scaled.backward()
-                wsum = float(w.sum().detach())
-                loss_sum += float(loss.detach()) * wsum
-                weight_sum += wsum
+                # loss * len(batch) == sum_i w_i*nll_i for this microbatch.
+                loss_sum += float(loss.detach()) * len(batch_idx)
                 rows_done += len(batch_idx)
                 tokens_done += int(b_lens.sum())
             if use_scaler:
@@ -2283,7 +2426,7 @@ def train_classlm_v2(model, *, body_lists, prefix_ids, labels_idx, prompt_keys,
             scheduler.step()
             if is_rank0:
                 record = {"step": int(step_no), "epoch": int(epoch + 1),
-                          "loss": float(loss_sum / weight_sum) if weight_sum > 0 else 0.0,
+                          "loss": float(loss_sum / rows_done) if rows_done > 0 else 0.0,
                           "grad_norm": float(grad_norm),
                           "lr": float(optimizer.param_groups[0]["lr"]),
                           "rows": int(rows_done), "tokens": int(tokens_done)}
@@ -2446,7 +2589,7 @@ def _main(argv=None):
                 backbone_name=args.backbone if args.backbone != "Qwen/Qwen3-8B-Base" else None,
                 device=device, dtype_name=args.dtype, quant=args.quant,
                 local_files_only=args.local_files_only, merge=args.merge,
-                cpu_ple=args.cpu_ple)
+                cpu_ple=args.cpu_ple, permanent=True)
             tokenizer = _load_tokenizer(config.backbone_name,
                                         local_files_only=args.local_files_only)
             frame = load_frame(args.input)
