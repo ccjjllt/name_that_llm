@@ -420,6 +420,22 @@ def _cfg_get(cfg: Any, name: str, default: Any = None) -> Any:
     return getattr(cfg, name, default)
 
 
+def _resolve_cfg_has_bos(cfg: Any) -> bool:
+    """has_bos from the checkpoint config, never from a local base path.
+
+    Stored ``has_bos`` wins; legacy checkpoints whose stored value is
+    False (field absent at save time) fall back to the derivation
+    ``boundary_tokens and "gemma" in backbone`` -- matching
+    ``train_nextgen_reader.resolve_has_bos`` semantics without depending
+    on the local Kaggle directory name passed as ``base``.
+    """
+    stored = bool(_cfg_get(cfg, "has_bos", False))
+    if stored:
+        return True
+    return bool(_cfg_get(cfg, "boundary_tokens", False)) and (
+        "gemma" in str(_cfg_get(cfg, "backbone", "") or "").lower())
+
+
 def _reader_set_head(reader: Any) -> Any:
     """Set-group head via legacy ``set_head`` or v27 ``head_type`` naming."""
     head = getattr(reader, "set_head", None)
@@ -614,9 +630,13 @@ def run_checkpoints(*, args: argparse.Namespace, subset: np.ndarray,
         raise ValueError(f"--mode {args.mode} but checkpoints are {modes}")
     for c in configs[1:]:
         if (c.hidden_size, c.embed_dim, c.set_dim, c.labels, c.num_layers,
-                _cfg_get(c, "head_type", None), _cfg_get(c, "boundary_tokens", None)) != \
+                tuple(c.layer_indices),
+                _cfg_get(c, "head_type", None), _cfg_get(c, "boundary_tokens", None),
+                _resolve_cfg_has_bos(c)) != \
                 (cfg0.hidden_size, cfg0.embed_dim, cfg0.set_dim, cfg0.labels, cfg0.num_layers,
-                 _cfg_get(cfg0, "head_type", None), _cfg_get(cfg0, "boundary_tokens", None)):
+                 tuple(cfg0.layer_indices),
+                 _cfg_get(cfg0, "head_type", None), _cfg_get(cfg0, "boundary_tokens", None),
+                 _resolve_cfg_has_bos(cfg0)):
             raise ValueError("checkpoints have incompatible architectures for one loaded base")
     base = args.base or cfg0.backbone
     quant = args.quant or cfg0.quant or "nf4"
@@ -655,8 +675,9 @@ def run_checkpoints(*, args: argparse.Namespace, subset: np.ndarray,
         _build_params = inspect.signature(build_reader).parameters
     except (TypeError, ValueError):
         _build_params = {}
-    for _field in ("head_type", "boundary_tokens"):  # v27-only, when supported
-        _val = _cfg_get(cfg0, _field, None)
+    for _field in ("head_type", "boundary_tokens", "has_bos"):  # v27-only, when supported
+        # has_bos comes from the checkpoint (resolved), never the local base path.
+        _val = _resolve_cfg_has_bos(cfg0) if _field == "has_bos" else _cfg_get(cfg0, _field, None)
         if _val is not None and _field in _build_params:
             _build_kwargs[_field] = _val
     reader, tokenizer = build_reader(**_build_kwargs)
@@ -673,6 +694,8 @@ def run_checkpoints(*, args: argparse.Namespace, subset: np.ndarray,
         _enc_params = {}
     if "boundary_tokens" in _enc_params:  # v27 boundary tokenization
         _enc_kw["boundary_tokens"] = bool(_cfg_get(cfg0, "boundary_tokens", False))
+    if "has_bos" in _enc_params:  # checkpoint-resolved, path-independent
+        _enc_kw["has_bos"] = _resolve_cfg_has_bos(cfg0)
     if "backbone_name" in _enc_params:
         _enc_kw["backbone_name"] = _cfg_get(cfg0, "backbone", None) or base
     encoded = encode_texts(tokenizer, [texts[int(r)] for r in subset.tolist()], max_len,

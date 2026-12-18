@@ -115,24 +115,32 @@ def set_seed(seed: int) -> None:
 
 
 def resolve_has_bos(tokenizer: Any, backbone_name: str | None,
-                    boundary_tokens: bool) -> bool:
+                    boundary_tokens: bool, *, has_bos: bool | None = None) -> bool:
     """True iff boundary encoding should prepend a BOS token.
 
     Only Gemma backbones get a leading BOS (their tokenizers define one);
     other causal backbones (e.g. Qwen) encode as ``body + [eos]``.
-    BOS requires both a BOS and an EOS id to be defined.
+    BOS requires both a BOS and an EOS id to be defined.  An explicit
+    ``has_bos`` override (e.g. inherited from a checkpoint config, whose
+    local ``--base`` path may not contain "gemma") wins over name-based
+    detection; both the backbone name and the tokenizer's own
+    ``name_or_path`` are checked for "gemma" otherwise.
     """
     if not boundary_tokens:
         return False
-    name = str(backbone_name or getattr(tokenizer, "name_or_path", "") or "").lower()
-    return ("gemma" in name
-            and getattr(tokenizer, "bos_token_id", None) is not None
-            and getattr(tokenizer, "eos_token_id", None) is not None)
+    bos_ok = (getattr(tokenizer, "bos_token_id", None) is not None
+              and getattr(tokenizer, "eos_token_id", None) is not None)
+    if has_bos is not None:
+        return bool(has_bos) and bos_ok
+    names = " ".join(str(x) for x in (backbone_name,
+                                     getattr(tokenizer, "name_or_path", "")) if x).lower()
+    return "gemma" in names and bos_ok
 
 
 def encode_texts(tokenizer: Any, texts: Sequence[str], max_len: int, *,
                  boundary_tokens: bool = False,
-                 backbone_name: str | None = None) -> list[list[int]]:
+                 backbone_name: str | None = None,
+                 has_bos: bool | None = None) -> list[list[int]]:
     """Encode in chunks to bound temporary tokenizer objects (raw text kept).
 
     With ``boundary_tokens=True`` each passage becomes
@@ -142,7 +150,8 @@ def encode_texts(tokenizer: Any, texts: Sequence[str], max_len: int, *,
     a missing EOS id degrades gracefully to plain body encoding.  The
     default ``boundary_tokens=False`` is the legacy tokenization.
     """
-    has_bos = resolve_has_bos(tokenizer, backbone_name, boundary_tokens)
+    has_bos = resolve_has_bos(tokenizer, backbone_name, boundary_tokens,
+                              has_bos=has_bos)
     bos_id = getattr(tokenizer, "bos_token_id", None) if has_bos else None
     eos_id = getattr(tokenizer, "eos_token_id", None)
     suffix = [int(eos_id)] if (boundary_tokens and eos_id is not None) else []
@@ -261,6 +270,32 @@ def _model_size(config: Any, inner: nn.Module) -> tuple[int, int]:
     return hidden, layers
 
 
+def _prepare_mm_cfg(_cfg: Any, keep_layers: int) -> bool:
+    """Strip multimodal towers / truncate layers in a loaded HF config.
+
+    For multimodal configs (``text_config`` present) the audio/vision
+    sub-configs are nulled so ``from_pretrained`` never materializes the
+    unused towers; the text config's ``num_hidden_layers``/``layer_types``
+    are truncated to ``keep_layers`` when requested.  Returns True when
+    the config was modified (caller should pass ``config=_cfg`` with
+    ``low_cpu_mem_usage=True``).  Pure config-object manipulation.
+    """
+    modified = False
+    _tcfg = getattr(_cfg, "text_config", None) or _cfg
+    if getattr(_cfg, "text_config", None) is not None:
+        _cfg.audio_config = None
+        _cfg.vision_config = None
+        modified = True
+    kl = int(keep_layers or 0)
+    if kl > 0 and int(getattr(_tcfg, "num_hidden_layers", 0) or 0) > kl:
+        _tcfg.num_hidden_layers = kl
+        layer_types = getattr(_tcfg, "layer_types", None)
+        if layer_types is not None:
+            _tcfg.layer_types = list(layer_types)[:kl]
+        modified = True
+    return modified
+
+
 def load_backbone(backbone_name: str, *, quant: str = "none",
                   compute_dtype: torch.dtype = torch.bfloat16,
                   device: torch.device | str = "cuda:0",
@@ -278,12 +313,18 @@ def load_backbone(backbone_name: str, *, quant: str = "none",
     except Exception:  # pragma: no cover - very old transformers
         kwargs["torch_dtype"] = compute_dtype
     is_prequant = False
+    _cfg = None
     try:
         from transformers import AutoConfig
         _cfg = AutoConfig.from_pretrained(backbone_name, local_files_only=bool(local_files_only))
         is_prequant = getattr(_cfg, "quantization_config", None) is not None
     except Exception:
         is_prequant = False
+        _cfg = None
+    if _cfg is not None and _prepare_mm_cfg(_cfg, keep_layers):
+        # Pre-stripped/truncated config: avoid loading unused towers.
+        kwargs["config"] = _cfg
+        kwargs["low_cpu_mem_usage"] = True
     if quant == "nf4" and not is_prequant:
         from transformers import BitsAndBytesConfig
         kwargs["quantization_config"] = BitsAndBytesConfig(
@@ -629,7 +670,7 @@ class PerLayerPoolHead(nn.Module):
         return mixed
 
     def forward(self, hidden_states: Sequence[torch.Tensor],
-                attention_mask: torch.Tensor) -> dict[str, torch.Tensor]:
+                attention_mask: torch.Tensor) -> dict[str, Any]:
         self._check_layers(hidden_states)
         lengths = attention_mask.sum(dim=1).clamp(min=1)
         lengths_list = [int(x) for x in lengths.tolist()]
@@ -641,7 +682,6 @@ class PerLayerPoolHead(nn.Module):
         mean_list: list[torch.Tensor] = []
         eos_list: list[torch.Tensor] = []
         span_list: list[torch.Tensor] = []
-        mixed_list: list[torch.Tensor] = []
         for li, idx in enumerate(self.layer_indices):
             norm_mu, norm_eos = self.norms_mu[li], self.norms_eos[li]
             x = hidden_states[idx].to(norm_mu.weight.device).float()
@@ -656,17 +696,15 @@ class PerLayerPoolHead(nn.Module):
             spans_l = self._span_means(x, bounds)
             span_list.append(w * norm_mu(spans_l.reshape(-1, spans_l.shape[-1]))
                              .reshape(spans_l.shape))
-            mixed_list.append(w * x)
         pooled = sum(pooled_list)
         mean_pool = sum(mean_list)
         last = sum(eos_list)
         style_tokens = sum(span_list)
-        mixed = mixed_list[0]
-        for term in mixed_list[1:]:
-            mixed = mixed + term.to(mixed.device)
         h = self.dropout(self.style_proj(pooled))
+        # "mixed" stays None: no caller reads it (checked in train/infer
+        # readers), and materializing L FP32 [B, T, H] copies only burns VRAM.
         return {"h": h, "logits_single": z, "style_tokens": style_tokens,
-                "mean_pool": mean_pool, "last_token": last, "mixed": mixed}
+                "mean_pool": mean_pool, "last_token": last, "mixed": None}
 
     def embed_spans(self, hidden_states: Sequence[torch.Tensor],
                     spans: Sequence[Sequence[int]]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1039,7 +1077,8 @@ def build_reader(*, backbone_name: str, mode: str = "single", quant: str = "none
                  pool_fractions: Sequence[float] = DEFAULT_POOL_FRACTIONS,
                  labels: Sequence[str] = LABELS, max_len: int = 384,
                  max_packed_len: int = 2048, head_type: str = "legacy_mix",
-                 boundary_tokens: bool = False) -> tuple[NextGenReader, Any]:
+                 boundary_tokens: bool = False,
+                 has_bos: bool | None = None) -> tuple[NextGenReader, Any]:
     """Build tokenizer + reader; returns (reader, tokenizer)."""
     if tuple(labels) != tuple(sorted(labels)):
         raise ValueError("labels must be in alphabetical order")
@@ -1074,7 +1113,8 @@ def build_reader(*, backbone_name: str, mode: str = "single", quant: str = "none
         lora_targets=tuple(targets_found), max_len=max_len, max_packed_len=max_packed_len,
         keep_layers=int(keep_layers), head_type=str(head_type),
         boundary_tokens=bool(boundary_tokens),
-        has_bos=resolve_has_bos(tokenizer, backbone_name, bool(boundary_tokens)))
+        has_bos=resolve_has_bos(tokenizer, backbone_name, bool(boundary_tokens),
+                                has_bos=has_bos))
     autocast = compute_dtype if quant == "none" and compute_dtype in (torch.bfloat16, torch.float16) else (
         torch.bfloat16 if quant == "nf4" and compute_dtype == torch.bfloat16 else compute_dtype)
     reader = NextGenReader(backbone, outer=outer, config=config, device=dev, autocast_dtype=autocast)
@@ -1210,7 +1250,8 @@ class PassageData:
     @classmethod
     def from_frame(cls, frame: pd.DataFrame, tokenizer: Any, labels: Sequence[str],
                    max_len: int, *, boundary_tokens: bool = False,
-                   backbone_name: str | None = None) -> "PassageData":
+                   backbone_name: str | None = None,
+                   has_bos: bool | None = None) -> "PassageData":
         label_col = "model" if "model" in frame else ("label" if "label" in frame else None)
         if label_col is None:
             raise ValueError("training csv needs a 'model' (or 'label') column")
@@ -1232,7 +1273,8 @@ class PassageData:
                    word_lens=np.array([len(t.split()) for t in texts], dtype=np.int64),
                    token_ids=encode_texts(tokenizer, texts, max_len,
                                           boundary_tokens=boundary_tokens,
-                                          backbone_name=backbone_name), texts=texts)
+                                          backbone_name=backbone_name,
+                                          has_bos=has_bos), texts=texts)
 
 
 def make_folds(prompt_ids: np.ndarray, n_splits: int = 5) -> np.ndarray:
@@ -2310,7 +2352,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--init-from", default=None,
                    help="checkpoint dir to warm-start LoRA+heads (e.g. Stage-1 -> Stage-2)")
     p.add_argument("--eval-only", action="store_true",
-                   help="score --init-from checkpoint out-of-sample on --train-csv -> oof_s15_oos.npz")
+                   help="score --init-from checkpoint out-of-sample on --train-csv -> --eval-out-name (default: oof_s1_oos.npz for --mode single, else oof_s15_oos.npz)")
+    p.add_argument("--eval-out-name", default=None,
+                   help="filename for --eval-only OOF output (default None = oof_s1_oos.npz in single mode, else oof_s15_oos.npz)")
     p.add_argument("--resume", default=None, help="checkpoint dir with latest/resume.pt")
     args = p.parse_args(argv)
     if int(getattr(args, "effective_batch_size", 0)) < 0:
@@ -2322,6 +2366,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.head_type = "per_layer_v2"
     if args.kl_anchor is None:
         args.kl_anchor = 0.5 if (args.mode != "single" and args.init_from) else 0.0
+    if getattr(args, "eval_out_name", None) is None:
+        args.eval_out_name = "oof_s1_oos.npz" if args.mode == "single" else "oof_s15_oos.npz"
+    elif Path(str(args.eval_out_name)).name != str(args.eval_out_name):
+        p.error("--eval-out-name must be a plain filename (no directories)")
     return args
 
 
@@ -2375,6 +2423,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.boundary_tokens = bool(_ckpt_cfg.boundary_tokens) if _ckpt_cfg is not None else True
     if getattr(args, "head_type", None) is None:
         args.head_type = _ckpt_cfg.head_type if _ckpt_cfg is not None else "per_layer_v2"
+    # Inherited BOS flag: stored has_bos wins, with legacy derivation for
+    # checkpoints whose stored has_bos is False under boundary+Gemma.
+    args._inherited_has_bos = None
+    if _ckpt_cfg is not None:
+        args._inherited_has_bos = bool(getattr(_ckpt_cfg, "has_bos", False)) or (
+            bool(getattr(_ckpt_cfg, "boundary_tokens", False))
+            and "gemma" in str(getattr(_ckpt_cfg, "backbone", "") or "").lower())
 
     if args.eval_only:
         if not init_tensors:
@@ -2387,14 +2442,16 @@ def main(argv: Sequence[str] | None = None) -> None:
             lora_targets=targets, embed_dim=args.embed_dim, set_dim=args.set_dim,
             dropout=args.dropout, pool_fractions=fractions, labels=labels,
             max_len=args.max_len, max_packed_len=args.max_packed_len,
-            head_type=args.head_type, boundary_tokens=args.boundary_tokens)
+            head_type=args.head_type, boundary_tokens=args.boundary_tokens,
+            has_bos=getattr(args, "_inherited_has_bos", None))
         loaded, missing = load_reader_tensors(reader, init_tensors)
         _log_line(eval_only=True, loaded=loaded, missing=len(missing), mode=args.mode)
         pad_id = ensure_pad_token(tokenizer)
         eos_id, sep_id = separator_ids(tokenizer)
         data = PassageData.from_frame(frame, tokenizer, labels, args.max_len,
                                       boundary_tokens=args.boundary_tokens,
-                                      backbone_name=args.base)
+                                      backbone_name=args.base,
+                                      has_bos=bool(reader.config.has_bos))
         folds = make_folds(data.prompt_ids, n_splits=args.folds)
         all_idx = np.arange(len(data), dtype=np.int64)
         logits, embeds, single_logits = predict_rows(
@@ -2414,15 +2471,20 @@ def main(argv: Sequence[str] | None = None) -> None:
             labels[c]: round(float((logits.argmax(axis=1)[data.label_codes == c] == c).mean()), 4)
             for c in range(len(labels)) if (data.label_codes == c).any()
         }
-        np.savez(out_dir / "oof_s15_oos.npz", ids=data.ids, lp=lp.astype(np.float32),
+        eval_out_name = getattr(args, "eval_out_name", None) or (
+            "oof_s1_oos.npz" if args.mode == "single" else "oof_s15_oos.npz")
+        np.savez(out_dir / eval_out_name, ids=data.ids, lp=lp.astype(np.float32),
                  logits=logits.astype(np.float32), embeds=embeds.astype(np.float32),
                  labels=data.label_codes, folds=folds, label_names=np.array(list(labels)),
                  **extra_npz)
         summary = {"eval_only": True, "init_from": str(args.init_from), "mode": args.mode,
+                   "eval_out": eval_out_name,
                    "pooled_ba": pooled_ba, "pooled_single_ba": pooled_single_ba,
                    "group_ba": pooled_ba, "single_ba": pooled_single_ba,
                    "rows": int(len(data)), "per_class_recall": per_class}
-        (out_dir / "metrics_s15_oos.json").write_text(json.dumps(summary, indent=2) + "\n")
+        metrics_name = ("metrics_" + eval_out_name[:-4] + ".json"
+                        if eval_out_name.endswith(".npz") else "metrics_s15_oos.json")
+        (out_dir / metrics_name).write_text(json.dumps(summary, indent=2) + "\n")
         _log_line(eval_only_done=True, pooled_ba=round(pooled_ba, 4),
                   pooled_single_ba=None if pooled_single_ba is None else round(pooled_single_ba, 4),
                   group_ba=round(pooled_ba, 4),
@@ -2439,7 +2501,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             lora_targets=targets, embed_dim=args.embed_dim, set_dim=args.set_dim,
             dropout=args.dropout, pool_fractions=fractions, labels=labels,
             max_len=args.max_len, max_packed_len=args.max_packed_len,
-            head_type=args.head_type, boundary_tokens=args.boundary_tokens)
+            head_type=args.head_type, boundary_tokens=args.boundary_tokens,
+            has_bos=getattr(args, "_inherited_has_bos", None))
 
     if args.stage2 and not args.full:
         # Encode once with a standalone tokenizer; fold backbones reuse it.

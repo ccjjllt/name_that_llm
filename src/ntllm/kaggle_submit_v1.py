@@ -22,11 +22,13 @@ one family-mass-preserving call when train OOF is available
 (ATLAS-only checkpoint first; sequential 1-DOF scalars as fallback).
 Stage 6s then adds sanpier's public class-tagged GPT4 LM (when its
 assets are attached) as a 1-DOF GPT4 sub-family mass-preserving offset
-on the post-ATLAS/CLM base, immediately before the Stage-7 DP decode.
+on the post-ATLAS/CLM base, followed by Stage-6x XFam, Stage-6t 1-DOF
+post-F2 length-temperature calibration, Stage-6k Kimi INT3 + layer-69
+probe, and the Stage-7 DP decode.
 Stage 4 uses only real public assets:
 glm_stage.py/pbfeat.py with GLM-5.3 INT4, the ntl-segrun binary over the
-Flash IQ3 segments, our cols4 cnn3/cnn18 trajectory readers, and the
-optional Kimi INT3 stage with its layer-69 probe. Stage 6 is gated by
+Flash IQ3 segments (decoupled with GLM-5.3-only fallback), and our cols4
+cnn3/cnn18 trajectory readers. Stage 6 is gated by
 exact top-k=2 routing. Missing assets skip a stage (loud log).
 """
 from __future__ import annotations
@@ -647,6 +649,362 @@ def infer_lora_one(name, script_name, state_name, base, test_csv, test_ids, args
             log("stage2", reader=name, status="run-failed"); return None
     return load_lp_npy(out, len(test_ids))
 
+
+_Q38R_DUAL_WORKER_SRC = r"""import argparse, json, os, shutil, sys, tempfile, time
+import numpy as np, pandas as pd, torch, torch.nn as nn
+
+LABELS = [
+    "claude-fable-5", "claude-opus-4-6", "claude-opus-4-8", "claude-opus-5",
+    "claude-sonnet-5", "gemini-3.1-pro-preview", "gemini-3.6-flash",
+    "gemini-3.7-flash", "gemini-3.8-flash", "glm-5.3", "glm-5.3-flash",
+    "gpt-5.5", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra",
+    "kimi-k3", "qwen3.8-max",
+]
+
+
+class Clf(nn.Module):
+    def __init__(self, bb, hidden, layers, n_cls=18):
+        super().__init__()
+        self.bb, self.layers = bb, layers
+        self.norms = nn.ModuleList([nn.LayerNorm(hidden) for _ in layers])
+        self.lw = nn.Parameter(torch.zeros(len(layers)))
+        self.drop = nn.Dropout(0.1)
+        self.head = nn.Linear(hidden, n_cls)
+
+    def forward(self, ids, mask):
+        hs = self.bb(input_ids=ids, attention_mask=mask, output_hidden_states=True,
+                     use_cache=False).hidden_states
+        dev = self.head.weight.device
+        m = mask.to(dev).clone()
+        m[:, 0] = 0
+        m = m.unsqueeze(-1).float()
+        w = torch.softmax(self.lw.float(), 0)
+        z = 0
+        for i, l in enumerate(self.layers):
+            p = (hs[l].to(dev).float() * m).sum(1) / m.sum(1).clamp(min=1)
+            z = z + w[i] * self.norms[i](p)
+        return self.head(z)
+
+
+def _load_state_cpu(path):
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        return torch.load(path, map_location="cpu", weights_only=False)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--spec", required=True)
+    a_cli = ap.parse_args()
+    spec = json.load(open(a_cli.spec))
+    t0 = time.time()
+    t_mono0 = time.monotonic()
+    deadline_s = float(spec.get("deadline_s", 0.0) or 0.0)
+    deadline_at = (t_mono0 + deadline_s) if deadline_s > 0.0 else None
+    args = json.load(open(spec["args"]))
+    if spec.get("eos") is not None:
+        args["eos_id"] = int(spec["eos"])
+    bs = int(args.get("infer_bs", spec.get("bs", 16)))
+    base_path = spec["base"]
+    targets = list(spec["targets"])
+    if not targets:
+        return
+
+    from transformers import AutoConfig, AutoModel, AutoTokenizer
+    from peft import LoraConfig, get_peft_model
+
+    staged_dir = None
+    try:
+        if args.get("stage"):
+            dst = spec.get("stage_dir") or (
+                "/kaggle/temp/base_q38r" if os.path.exists("/kaggle")
+                else os.path.join(tempfile.gettempdir(), "base_q38r")
+            )
+            try:
+                os.makedirs(dst, exist_ok=True)
+                fs = [f for f in os.listdir(base_path) if os.path.isfile(os.path.join(base_path, f))]
+                tot = sum(os.path.getsize(os.path.join(base_path, f)) for f in fs)
+                if shutil.disk_usage(dst).free > tot + 3 * 2 ** 30:
+                    staged_dir = dst
+                    for f in fs:
+                        src_f = os.path.join(base_path, f)
+                        dst_f = os.path.join(dst, f)
+                        if not (os.path.exists(dst_f) and os.path.getsize(dst_f) == os.path.getsize(src_f)):
+                            with open(src_f, "rb") as r_, open(dst_f, "wb") as w_:
+                                shutil.copyfileobj(r_, w_, 64 * 2 ** 20)
+                    print("q38r-dual base staged to local disk: %.1f GiB in %.0f s" % (
+                        tot / 2 ** 30, time.time() - t0), flush=True)
+                    base_path = dst
+                else:
+                    shutil.rmtree(dst, ignore_errors=True)
+                    print("q38r-dual not enough local disk to stage base, loading from mount", flush=True)
+            except Exception as e:
+                shutil.rmtree(dst, ignore_errors=True)
+                staged_dir = None
+                print("q38r-dual staging failed, loading from mount:", repr(e)[:200], flush=True)
+
+        try:
+            from ntllm.infer_nextgen_reader import install_t4_gated_delta_fallback
+            install_t4_gated_delta_fallback()
+        except Exception as exc:
+            print("q38r-dual t4 fallback note:", repr(exc)[:140], flush=True)
+
+        tok = AutoTokenizer.from_pretrained(base_path, local_files_only=True)
+        cfg = AutoConfig.from_pretrained(base_path, local_files_only=True)
+        keep = args.get("keep") or cfg.num_hidden_layers
+        cfg.num_hidden_layers = keep
+        if getattr(cfg, "layer_types", None):
+            cfg.layer_types = cfg.layer_types[:keep]
+        cfg.use_cache = False
+        if getattr(cfg, "text_config", None) is not None:
+            cfg.text_config.use_cache = False
+
+        ngpu = torch.cuda.device_count()
+        assert ngpu >= 1, "CUDA GPU required for q38r dual worker"
+        from accelerate import init_empty_weights
+        with init_empty_weights():
+            mm = AutoModel.from_config(cfg)
+        emb = sum(p.numel() for p in mm.embed_tokens.parameters())
+        lay = [sum(p.numel() for p in l.parameters()) for l in mm.layers]
+        del mm
+        quant = args.get("quant", "")
+        if quant:
+            emb, lay = (emb * 2.0, [v * 0.56 for v in lay])
+        target = (emb + sum(lay)) / ngpu
+        dmap = {"embed_tokens": 0, "norm": ngpu - 1, "rotary_emb": 0}
+        g, used = 0, emb
+        for i in range(keep):
+            if used + lay[i] > target * 1.02 and g < ngpu - 1:
+                g, used = g + 1, 0
+            dmap[f"layers.{i}"] = g
+            used += lay[i]
+        print("q38r-dual layers per gpu", [
+            sum(1 for k, v in dmap.items() if k.startswith("layers.") and v == j)
+            for j in range(ngpu)
+        ], flush=True)
+
+        qkw = {}
+        if quant:
+            from transformers import BitsAndBytesConfig
+            assert quant == "nf4", quant
+            qkw = {"quantization_config": BitsAndBytesConfig(
+                load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True)}
+        bb = AutoModel.from_pretrained(
+            base_path, config=cfg, torch_dtype=torch.float16,
+            device_map=dmap, local_files_only=True, **qkw)
+        bb.config.use_cache = False
+        print("q38r-dual loaded in %.0f s | GPU memory" % (time.time() - t0), [
+            round(torch.cuda.memory_allocated(i) / 2 ** 30, 1) for i in range(ngpu)
+        ], flush=True)
+
+        lora_targets = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+        if "qwen3_5" in str(getattr(cfg, "model_type", "")):
+            lora_targets += ["in_proj_qkv", "in_proj_z", "out_proj"]
+        lcfg = LoraConfig(
+            r=args.get("r", 16), lora_alpha=2 * args.get("r", 16),
+            lora_dropout=0.0, target_modules=lora_targets)
+        bb = get_peft_model(bb, lcfg)
+        K = keep
+        layers = sorted(set([max(1, round(K * f)) for f in (0.25, 0.4, 0.55, 0.7, 0.85)] + [K - 1]))
+        model = Clf(bb, cfg.hidden_size, layers)
+        hdev = torch.device(f"cuda:{ngpu - 1}")
+        model.norms.to(hdev)
+        model.head.to(hdev)
+        model.lw.data = model.lw.data.to(hdev)
+        expected_keys = {k for k, _ in model.named_parameters()
+                         if "lora_" in k or not k.startswith("bb.")}
+        assert expected_keys, "expected_keys must be non-empty"
+
+        dec = bb.base_model.model.layers
+        dev0 = next(dec[0].parameters()).device
+        devs = sorted({next(l.parameters()).device for l in dec} | {hdev}, key=str)
+        mcache, pooled, cur = {}, {}, {}
+        if len(devs) > 1:
+            from accelerate.hooks import remove_hook_from_module
+
+            def mover(dev):
+                def mv(t):
+                    if isinstance(t, torch.Tensor) and t.device != dev:
+                        k = (id(t), dev)
+                        if k not in mcache:
+                            mcache[k] = (t, t.to(dev))
+                        return mcache[k][1]
+                    if isinstance(t, (tuple, list)):
+                        return type(t)(mv(u) for u in t)
+                    return t
+
+                def pre(mod, a, kw):
+                    for k in [k for k, v in pooled.items() if v.device != dev and dev == hdev]:
+                        pooled[k] = pooled[k].to(dev)
+                    return (tuple(mv(x) for x in a), {k: mv(v) for k, v in kw.items()})
+                return pre
+
+            for layer in dec:
+                dv = next(layer.parameters()).device
+                if dv != dev0:
+                    remove_hook_from_module(layer)
+                    layer.register_forward_pre_hook(mover(dv), with_kwargs=True)
+
+        def pool_hook(l):
+            def hook(mod, a, out):
+                h = out[0] if isinstance(out, tuple) else out
+                m = cur["m"][h.device]
+                pooled[l] = (h.float() * m).sum(1) / m.sum(1).clamp(min=1)
+            return hook
+
+        for l in layers:
+            dec[l - 1].register_forward_hook(pool_hook(l))
+
+        test_df = pd.read_csv(spec["test_csv"])
+        texts = test_df["text"].fillna("").astype(str).tolist()
+        max_len = args.get("max_len", 384)
+        nb = 1 if args.get("bos", 0) and tok.bos_token_id is not None else 0
+        enc = tok(texts, truncation=True, max_length=max_len - 1 - nb, add_special_tokens=False)["input_ids"]
+        eos = int(args["eos_id"]) if args.get("eos_id") is not None else tok.eos_token_id
+        print("q38r-dual eos id", eos, "(tokenizer says", tok.eos_token_id, ")", flush=True)
+        enc = [[tok.bos_token_id] * nb + e + [eos] for e in enc]
+        order = np.argsort([len(e) for e in enc])
+        pad_tok = tok.pad_token_id or tok.eos_token_id
+        oom_types = (torch.cuda.OutOfMemoryError, torch.OutOfMemoryError) if hasattr(torch, "OutOfMemoryError") else (torch.cuda.OutOfMemoryError,)
+
+        def score(b):
+            L = max(len(enc[j]) for j in b)
+            ids = torch.full((len(b), L), pad_tok, dtype=torch.long)
+            mask = torch.zeros((len(b), L), dtype=torch.long)
+            for r, j in enumerate(b):
+                ids[r, :len(enc[j])] = torch.tensor(enc[j])
+                mask[r, :len(enc[j])] = 1
+            mp = mask.clone()
+            mp[:, 0] = 0
+            mp = mp.unsqueeze(-1).float().pin_memory()
+            cur["m"] = {d: mp.to(d, non_blocking=True) for d in devs}
+            mcache.clear()
+            pooled.clear()
+            bb(input_ids=ids.pin_memory().to(dev0, non_blocking=True),
+               attention_mask=mask.pin_memory().to(dev0, non_blocking=True),
+               use_cache=False)
+            w = torch.softmax(model.lw.float(), 0)
+            z = 0
+            for i, l in enumerate(model.layers):
+                z = z + w[i] * model.norms[i](pooled[l].to(hdev))
+            return torch.log_softmax(model.head(z).float(), -1)
+
+        def score_safe(b, t_name):
+            try:
+                return [(b, score(b))]
+            except oom_types:
+                if len(b) == 1:
+                    raise
+                mcache.clear()
+                pooled.clear()
+                torch.cuda.empty_cache()
+                print(t_name, "out of memory at batch size", len(b), "-> two halves", flush=True)
+                h = len(b) // 2
+                return score_safe(b[:h], t_name) + score_safe(b[h:], t_name)
+
+        for t_idx, tgt in enumerate(targets):
+            t_name, state_path, out_path = tgt["name"], tgt["state"], tgt["out"]
+            if t_idx > 0 and deadline_at is not None and time.monotonic() >= deadline_at:
+                print(f"q38r-dual soft-deadline reached before {t_name}, stopping cleanly", flush=True)
+                break
+            t_c = time.time()
+            sd = _load_state_cpu(state_path)
+            sd_keys = set(sd.keys())
+            missing_expected = expected_keys - sd_keys
+            assert not missing_expected, f"{t_name}: missing expected keys ({len(missing_expected)}), sample={sorted(missing_expected)[:5]}"
+            missing, unexpected = model.load_state_dict(sd, strict=False)
+            lora_loaded = sum("lora_" in k for k in sd_keys)
+            del sd
+            print(t_name, "state keys", len(sd_keys), "lora", lora_loaded, "unexpected", len(unexpected), flush=True)
+            assert lora_loaded > 0 and not unexpected and not (expected_keys & set(missing)), f"{t_name}: state dict mismatch"
+            model.eval()
+            out = np.zeros((len(texts), len(LABELS)), np.float32)
+            with torch.inference_mode():
+                for s in range(0, len(order), bs):
+                    for b_sub, lp in score_safe(order[s:s + bs], t_name):
+                        out[b_sub] = lp.cpu().numpy()
+            mcache.clear()
+            pooled.clear()
+            cur.clear()
+            torch.cuda.empty_cache()
+            assert np.isfinite(out).all(), f"{t_name}: non-finite output"
+            os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+            tmp_out = out_path + ".tmp.npy"
+            np.save(tmp_out, out)
+            os.replace(tmp_out, out_path)
+            print(t_name, "done in %.1f min (total %.1f min)" % (
+                (time.time() - t_c) / 60, (time.time() - t0) / 60), flush=True)
+
+        del model, bb
+        torch.cuda.empty_cache()
+    finally:
+        if staged_dir is not None:
+            shutil.rmtree(staged_dir, ignore_errors=True)
+            print("q38r-dual cleaned staged dir", staged_dir, flush=True)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def infer_lora5_multi(base, args_name, targets, test_csv, test_ids, bs=16):
+    """Single-load multi-checkpoint NF4 LoRA worker (exact infer_lora5.py parity).
+
+    ``targets`` is a list of ``(name, state_filename, out_path)`` tuples.
+    Loads the 27B NF4 backbone, PEFT adapters, hooks, and tokenization ONCE,
+    then scores every pending checkpoint with ``use_cache=False`` and atomic
+    saves. Returns ``(results_dict, worker_ok)``.
+    """
+    args_p = reader_args_json(args_name)
+    if base is None or args_p is None:
+        log("stage2", reader=args_name, status="dual-missing-asset",
+            base=bool(base), args=bool(args_p))
+        return {}, False
+    resolved, pending = [], []
+    for t_name, state_name, out_p in targets:
+        out_path = Path(out_p)
+        resolved.append((t_name, out_path))
+        if out_path.exists():
+            continue
+        state_p = find_file(state_name)
+        if state_p is None:
+            log("stage2", reader=t_name, status="dual-missing-state", state=state_name)
+            return {}, False
+        pending.append({"name": t_name, "state": str(state_p), "out": str(out_path)})
+    worker_ok = True
+    if pending:
+        work_d = SCRATCH / "q38r_dual"
+        work_d.mkdir(parents=True, exist_ok=True)
+        script_p = work_d / "q38r_dual_worker.py"
+        script_p.write_text(_Q38R_DUAL_WORKER_SRC)
+        spec_p = work_d / "q38r_dual_spec.json"
+        cap_s = min(7200.0, max(600.0, remaining_s() - RESERVE_S))
+        soft_deadline_s = max(300.0, cap_s - 600.0)
+        stage_dir = kaggle_temp("base_q38r")
+        spec = {
+            "base": str(base),
+            "args": str(args_p),
+            "test_csv": str(test_csv),
+            "bs": int(bs),
+            "stage_dir": str(stage_dir),
+            "deadline_s": float(soft_deadline_s),
+            "targets": pending,
+        }
+        spec_p.write_text(json.dumps(spec))
+        cmd = [sys.executable, "-u", str(script_p), "--spec", str(spec_p)]
+        try:
+            worker_ok = run_cmd(cmd, [Path(t["out"]) for t in pending], cap_s=cap_s)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if not worker_ok:
+            log("stage2", reader=args_name, status="dual-worker-failed",
+                targets=[t["name"] for t in pending])
+    results = {t_name: load_lp_npy(out_path, len(test_ids)) for t_name, out_path in resolved}
+    return results, worker_ok
+
 def assemble_q27() -> Path | None:
     """Assemble 27B NF4 shards into /kaggle/temp/q27_nf4 (cached)."""
     dest = kaggle_temp("q27_nf4")
@@ -1233,19 +1591,34 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
         else:
             base = assemble_q27()
             if prefer_oos_q38 and find_file("q38r__stage1.pt") is not None:
-                lp_s1 = infer_lora_one("q38r_stage1", "infer_lora5.py", "q38r__stage1.pt",
-                                       base, test_csv, test_ids, args_name="q38r") if base else None
+                s2_oof_p = find_file("oof__q38r4__oof.npz") if resid_sink is not None else None
+                s2_oof = align_scores(s2_oof_p, train_ids) if s2_oof_p is not None else None
+                s2_state = find_file("q38r__full.pt") if s2_oof is not None else None
+                lp_s1 = lp_s2 = None
+                if base is not None and s2_state is not None:
+                    dual_res, dual_ok = infer_lora5_multi(
+                        base, "q38r",
+                        [("q38r_stage1", "q38r__stage1.pt", WORK / "lp_q38r_stage1.npy"),
+                         ("q38r", "q38r__full.pt", WORK / "lp_q38r.npy")],
+                        test_csv, test_ids)
+                    lp_s1 = dual_res.get("q38r_stage1")
+                    lp_s2 = dual_res.get("q38r")
+                    if lp_s1 is None:
+                        log("stage2", reader="q38r", status="dual-fallback-to-infer-lora-one")
+                        lp_s1 = infer_lora_one("q38r_stage1", "infer_lora5.py", "q38r__stage1.pt",
+                                               base, test_csv, test_ids, args_name="q38r")
+                    if lp_s1 is not None and lp_s2 is None and not dual_ok and has_time(120):
+                        lp_s2 = infer_lora_one("q38r", "infer_lora5.py", "q38r__full.pt",
+                                               base, test_csv, test_ids)
+                elif base is not None:
+                    lp_s1 = infer_lora_one("q38r_stage1", "infer_lora5.py", "q38r__stage1.pt",
+                                           base, test_csv, test_ids, args_name="q38r")
                 if lp_s1 is not None:
                     oof_d["q38r"], test_d["q38r"] = oof, lp_s1
-                if resid_sink is not None and base is not None and lp_s1 is not None and has_time(120):
-                    s2_oof_p = find_file("oof__q38r4__oof.npz")
-                    s2_oof = align_scores(s2_oof_p, train_ids) if s2_oof_p is not None else None
-                    lp_s2 = infer_lora_one("q38r", "infer_lora5.py", "q38r__full.pt",
-                                           base, test_csv, test_ids) if s2_oof is not None else None
-                    if s2_oof is not None and lp_s2 is not None:
-                        resid_sink.append({"name": "q38r4", "s1_oof": oof, "s2_oof": s2_oof,
-                                           "s1_test": lp_s1, "s2_test": lp_s2})
-                        log("stage2", reader="q38r4", status="resid-pair-collected-s1-s2")
+                if resid_sink is not None and s2_oof is not None and lp_s1 is not None and lp_s2 is not None:
+                    resid_sink.append({"name": "q38r4", "s1_oof": oof, "s2_oof": s2_oof,
+                                       "s1_test": lp_s1, "s2_test": lp_s2})
+                    log("stage2", reader="q38r4", status="resid-pair-collected-s1-s2")
             else:
                 lp = infer_lora_one("q38r", "infer_lora5.py", "q38r__full.pt",
                                     base, test_csv, test_ids) if base else None
@@ -1447,21 +1820,25 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
             return (d / "adapter_and_head.safetensors").is_file()
         has_full = _done(root / "full_best") and (root / "oof_logits.npz").is_file()
         has_s15 = _done(root / "stage15_best") and (root / "oof_s15_oos.npz").is_file()
-        has_s1 = _done(root / "stage1_best") and (root / "oof_s1_oos.npz").is_file()
+        s1_oof = (root / "oof_s1_oos.npz" if (root / "oof_s1_oos.npz").is_file()
+                  else (root / "oof_s15_oos.npz"
+                        if (not _done(root / "stage15_best") and (root / "oof_s15_oos.npz").is_file())
+                        else None))
+        has_s1 = _done(root / "stage1_best") and s1_oof is not None
         if prefer_oos:
             if has_s15:
                 extra = root / "full_best" if has_full else None
                 return root / "stage15_best", root / "oof_s15_oos.npz", extra
             if has_s1:
                 extra = root / "full_best" if has_full else None
-                return root / "stage1_best", root / "oof_s1_oos.npz", extra
+                return root / "stage1_best", s1_oof, extra
             return None  # S2-only: never fall back into Stage-A (logged by caller)
         if has_full:
             return root / "full_best", root / "oof_logits.npz", None
         if has_s15:
             return root / "stage15_best", root / "oof_s15_oos.npz", None
         if has_s1:
-            return root / "stage1_best", root / "oof_s1_oos.npz", None
+            return root / "stage1_best", s1_oof, None
         return None
 
     nextgen: dict[str, tuple[Path, Path]] = {}
@@ -1474,13 +1851,16 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
             # only NextGen-like roots get the loud skip (S2-only guard).
             _ng_like = ((root / "full_best" / "adapter_and_head.safetensors").is_file()
                         or (root / "stage15_best" / "adapter_and_head.safetensors").is_file()
+                        or (root / "stage1_best" / "adapter_and_head.safetensors").is_file()
                         or (root / "oof_s15_oos.npz").is_file())
             if _ng_like:
                 log("stage2", reader=root.name,
                     status="SKIPPED-no-pure-nextgen-pair-not-admitted-to-stageA",
                     prefer_oos=prefer_oos,
                     has_s15_pair=((root / "stage15_best" / "adapter_and_head.safetensors").is_file()
-                                  and (root / "oof_s15_oos.npz").is_file()))
+                                  and (root / "oof_s15_oos.npz").is_file()),
+                    has_s1_pair=((root / "stage1_best" / "adapter_and_head.safetensors").is_file()
+                                 and ((root / "oof_s1_oos.npz").is_file() or (root / "oof_s15_oos.npz").is_file())))
             continue
         key = re.sub(r"[^0-9A-Za-z]+", "_", root.name).strip("_") or "nextgen"
         nextgen.setdefault(key, pair)
@@ -1513,11 +1893,13 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
                     or find_model_dir(["qwen3-embedding"])
                     or find_model_dir(["embedding"]))
         if "gemma-4-e4b" in bn or "gemma4e4b" in bn or "e4b" in bn:
-            return base_for(["gemma-4", "e4b"], ["gemma", "e4b"])
-        if "gemma-4-12b" in bn or "gemma4" in bn:
-            return base_for(["gemma-4", "12b"], ["gemma", "12b"])
-        if "gemma-4-31b" in bn:
-            return base_for(["gemma-4", "31b"], ["gemma", "31b"])
+            return base_for(["gemma-4", "e4b"], ["gemma4", "e4b"], ["gemma", "e4b"])
+        if "gemma-4-e2b" in bn or "gemma4e2b" in bn or "e2b" in bn:
+            return base_for(["gemma-4", "e2b"], ["gemma4", "e2b"], ["gemma", "e2b"])
+        if ("gemma" in bn and "31b" in bn) or "gemma-4-31b" in bn or "gemma4-31b" in bn:
+            return base_for(["gemma-4", "31b"], ["gemma4", "31b"], ["gemma", "31b"])
+        if ("gemma" in bn and "12b" in bn) or "gemma4" in bn:
+            return base_for(["gemma-4", "12b"], ["gemma4", "12b"], ["gemma", "12b"])
         if "27b" in bn or "qwen3.8" in bn or "qwen3_5" in bn:
             return assemble_q27()
         if "14b" in bn and "2.5" not in bn:
@@ -1768,7 +2150,12 @@ def _clip_feats(X: np.ndarray) -> np.ndarray:
                                   nan=0.0, posinf=1e4, neginf=-1e4), -1e4, 1e4)
 
 def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp):
-    """Real public GLM INT4 + Flash IQ3 (pbfeat/CNN) and optional Kimi INT3."""
+    """Real public GLM-5.3 INT4 + decoupled Flash IQ3 (pbfeat/CNN + GLM-only fallback).
+
+    Persists per-row GLM-5.3 INT4 ``[mean, tail16]`` stats into
+    ``SCRATCH/stage4_glm/glm_int4_stats.npz`` right after GLM-5.3 INT4 finishes so
+    standalone ``stage6k_kimi`` always has matched GLM features even if Flash fails.
+    """
     if test_lp is None or oof_lp is None:
         log("stage4", status="skipped-no-base"); return oof_lp, test_lp
     cur_oof, cur_test = oof_lp, np.asarray(test_lp, dtype=np.float64).copy()
@@ -1795,54 +2182,64 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
     flash_segs = sorted([p for p in index_files()
                          if p.name.startswith("flash_iq3xxs-seg") and p.suffix == ".gguf"],
                         key=lambda p: (_seg_num(p), p.name))  # ASCENDING seg00..seg05
+    has_flash = (segrun_src is not None and bool(flash_segs))
     kimi_attached = (find_file("kimi_stage.py") is not None
                      and any("kimi-k3-int3-t4" in str(p) for p in index_files()))
     missing = dict(glm_stage=bool(glm_stage), pbfeat=bool(pbfeat_path),
                    prefix=bool(glm_prefix), pb_train=bool(pb_train_path),
                    segrun=bool(segrun_src), int4_roots=len(int4_roots),
-                   flash_segs=len(flash_segs), kimi=kimi_attached)
+                   flash_segs=len(flash_segs), has_flash=has_flash, kimi=kimi_attached)
     if glm_stage is None or pbfeat_path is None or glm_prefix is None \
-            or pb_train_path is None or segrun_src is None or not flash_segs \
-            or tokenizer_json is None or not has_time(900):
+            or pb_train_path is None or tokenizer_json is None or not has_time(900):
         log("stage4", status="skipped-missing-assets", **missing); return cur_oof, cur_test
-    # Candidate rows: topk=3 covering GLM cols + Fable; Kimi topk=4 (or env) too if attached
-    # so every Kimi-routed row has matched GLM-5.3 likelihood features for the 4-feat fusion.
-    cand_cols = [IDX["glm-5.3"], IDX["glm-5.3-flash"], IDX["claude-fable-5"]]
+    # Separate GLM/Fable routing (for BOTH GLM-5.3 INT4 and Flash IQ3) from
+    # Kimi top-k extra rows (GLM-5.3 INT4 ONLY, higher token cap so Kimi rank-3/4
+    # rows are never starved of sg and Flash skips Kimi-only rows).
+    glm_cols = [IDX["glm-5.3"], IDX["glm-5.3-flash"], IDX["claude-fable-5"]]
     kimi_topk = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "4")))
-    cand_set = set(_topk_rows(cur_test, cand_cols, k=3).tolist())
-    if kimi_attached:
-        cand_cols.append(KIMI_COL)
-        cand_set.update(_topk_rows(cur_test, [KIMI_COL], k=kimi_topk).tolist())
-    cand = np.array(sorted(cand_set), dtype=np.int64)
-    priority = cur_test[:, cand_cols].max(axis=1)
+    glm_cand = _topk_rows(cur_test, glm_cols, k=3).tolist()
+    kimi_cand = _topk_rows(cur_test, [KIMI_COL], k=kimi_topk).tolist() if kimi_attached else []
+    all_cand = sorted(set(glm_cand) | set(kimi_cand))
     tok, est = None, {}
     try:
         from tokenizers import Tokenizer
         tok = Tokenizer.from_file(str(tokenizer_json))
     except Exception as exc:
         log("stage4", tokenizer=repr(exc)[:120])
-    for i in cand.tolist():
+    for i in all_cand:
         if tok is not None:
             est[i] = min(512, len(tok.encode(texts[i], add_special_tokens=False).ids))
         else:
             est[i] = max(1, min(512, len(texts[i]) // 4))
-    order = sorted(cand.tolist(), key=lambda i: -float(priority[i]))
-    selected, total = [], 0
-    for i in order:
-        if total + est[i] > 184_000:
+    glm_prio = cur_test[:, glm_cols].max(axis=1)
+    flash_tok_cap = int(os.environ.get("NTLLM_FLASH_TOK_CAP", "184000"))
+    glm_tok_cap = max(flash_tok_cap, int(os.environ.get("NTLLM_GLM_TOK_CAP", "220000")))
+    glm_sel, glm_tok = [], 0
+    for i in sorted(glm_cand, key=lambda idx: -float(glm_prio[idx])):
+        if glm_tok + est[i] > flash_tok_cap:
             continue
-        selected.append(i); total += est[i]
-    selected.sort()
-    if not selected:
-        log("stage4", status="skipped-no-candidates", cand=len(cand)); return cur_oof, cur_test
+        glm_sel.append(i); glm_tok += est[i]
+    glm_sel_set = set(glm_sel)
+    kimi_extra = sorted((i for i in kimi_cand if i not in glm_sel_set),
+                        key=lambda idx: -float(cur_test[idx, KIMI_COL]))
+    glm_int4_sel = list(glm_sel)
+    kimi_sel, glm_int4_tok = [], glm_tok
+    for i in kimi_extra:
+        if glm_int4_tok + est[i] > glm_tok_cap:
+            continue
+        glm_int4_sel.append(i); kimi_sel.append(i); glm_int4_tok += est[i]
+    flash_sel = sorted(glm_sel)
+    if not glm_int4_sel:
+        log("stage4", status="skipped-no-candidates", glm_cand=len(glm_cand), kimi_cand=len(kimi_cand))
+        return cur_oof, cur_test
     work4 = SCRATCH / "stage4_glm"; work4.mkdir(parents=True, exist_ok=True)
     try:
         pbfeat = _load_pbfeat(pbfeat_path)
     except Exception as exc:
         log("stage4", status="skipped-pbfeat-import", err=repr(exc)[:140]); return cur_oof, cur_test
-    # a) GLM-5.3 INT4 via glm_stage.py --cols4
+    # a) GLM-5.3 INT4 via glm_stage.py --cols4 (priority order: GLM/Fable first, then Kimi extra)
     texts_tsv = work4 / "texts.tsv"
-    texts_tsv.write_text("".join(f"{i}\t{_escape_tsv(texts[i])}\n" for i in selected))
+    texts_tsv.write_text("".join(f"{i}\t{_escape_tsv(texts[i])}\n" for i in glm_int4_sel))
     glm_out = work4 / "glm_out.tsv"
     if not glm_out.exists():
         glm_bud = int(max(600.0, min(3600.0, remaining_s() - RESERVE_S - 1800.0)))
@@ -1850,7 +2247,7 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                "--prefix", str(glm_prefix), "--cols4", "--max_tokens", "512",
                "--budget", str(glm_bud)]
         if not run_cmd(cmd, [glm_out], cap_s=glm_bud + 600):
-            log("stage4", status="glm-stage-failed", rows=len(selected)); return cur_oof, cur_test
+            log("stage4", status="glm-stage-failed", rows=len(glm_int4_sel)); return cur_oof, cur_test
     sg: dict[int, np.ndarray] = {}
     for line in glm_out.read_text().splitlines():
         if not line.strip():
@@ -1869,265 +2266,251 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                 sg[int(line.split("\t", 1)[0].split()[0])] = np.asarray(r, dtype=np.float64)
             except Exception:
                 continue
-    # Flash IQ3 via ntl-segrun over NTLK tokens, segments ASCENDING.
-    prefix = list(map(int, glm_prefix.read_text().split()))
-    seqs_ids = []
-    for i in selected:
-        ids = tok.encode(texts[i], add_special_tokens=False).ids[:512] if tok is not None else []
-        seqs_ids.append(prefix + list(ids))
-    ctk = work4 / "flash_tokens.ntlk"
-    _write_ntlk(ctk, seqs_ids, len(prefix))
-    v1_bin = (Path("/kaggle/temp") / "v1_bin") if Path("/kaggle").exists() else (SCRATCH / "v1_bin")
-    v1_bin.mkdir(parents=True, exist_ok=True)
-    segrun = v1_bin / "ntl-segrun"
-    shutil.copy2(segrun_src, segrun); os.chmod(segrun, 0o755)
-    lib_dir = segrun_src.parent / "lib"
-    ld = str(lib_dir) + (":" + os.environ.get("LD_LIBRARY_PATH", "") if os.environ.get("LD_LIBRARY_PATH") else "")
+    # Persist GLM-5.3 INT4 per-row [mean_lp, tail16_lp] immediately for stage6k_kimi
+    # (independent of whether Flash IQ3 succeeds or fails).
     try:
-        import torch as _torch
-        n_gpu = int(_torch.cuda.device_count())
-    except Exception:
-        n_gpu = 0
-    st_paths = [work4 / "flash_state_0.bin", work4 / "flash_state_1.bin"]
-    sc_path = work4 / "flash_scores.ntlp"
-    seq_batch = 8
-    flash_ok = True
-    for k, seg in enumerate(flash_segs):
-        last = k == len(flash_segs) - 1
-        st_in = st_paths[(k - 1) % 2]
-        out_path = sc_path if last else st_paths[k % 2]
-        while True:
-            cmd = [str(segrun), "run", "--model", str(seg), "--tokens", str(ctk),
-                   "--threads", "4", "--seq-batch", str(seq_batch),
-                   "--state-dtype", "bf16", "--pack", "--ubatch-div", "2",
-                   *(["--split-mid"] if n_gpu >= 2 else []),
-                   *(["--state-in", str(st_in)] if k > 0 else []),
-                   "--out", str(out_path)]
-            if run_cmd(cmd, [out_path], cap_s=3600, env_extra={"LD_LIBRARY_PATH": ld}):
-                if k > 0 and st_in.exists():
-                    st_in.unlink(missing_ok=True)
-                break
-            if seq_batch > 1:
-                seq_batch //= 2; continue  # retry halved: 8 -> 4 -> 2 -> 1
-            flash_ok = False; break
-        if not flash_ok:
-            break
-    for _sp in st_paths:
-        _sp.unlink(missing_ok=True)
-    if not flash_ok or not sc_path.exists():
-        log("stage4", status="flash-failed", segs=len(flash_segs)); return cur_oof, cur_test
-    try:
-        raw_sf = _read_ntlp(sc_path)
+        tail_k = 16
+        _f_p = find_file("kint3_fusion_d9i_top3_kp69.json")
+        if _f_p is not None:
+            try:
+                tail_k = int(json.loads(_f_p.read_text()).get("tail_from", 16))
+            except Exception:
+                tail_k = 16
+        st_rows, st_vals = [], []
+        for ridx in sorted(sg):
+            col0 = np.asarray(sg[ridx], dtype=np.float64)[:, 0]
+            if col0.size > 0 and np.isfinite(col0).all():
+                m_val = float(col0.mean())
+                t_val = float(col0[tail_k:].mean()) if col0.size > tail_k else m_val
+                st_rows.append(int(ridx)); st_vals.append([m_val, t_val])
+        stats_p = work4 / "glm_int4_stats.npz"
+        tmp_st = stats_p.with_suffix(".tmp.npz")
+        np.savez(tmp_st,
+                 rows=np.asarray(st_rows, dtype=np.int64),
+                 stats=np.asarray(st_vals, dtype=np.float64).reshape(-1, 2),
+                 tail_from=np.int64(tail_k))
+        os.replace(tmp_st, stats_p)
+        log("stage4", status="glm-int4-ok", sg_rows=len(sg), stats_rows=len(st_rows),
+            glm_sel=len(flash_sel), kimi_extra=len(kimi_sel),
+            flash_tok=glm_tok, glm_int4_tok=glm_int4_tok)
     except Exception as exc:
-        log("stage4", status="bad-ntlp", err=repr(exc)[:120]); return cur_oof, cur_test
-    sf = {selected[pos]: arr for pos, arr in raw_sf.items() if 0 <= pos < len(selected)}
-    matched = [i for i in selected if i in sg and i in sf and len(sg[i]) == len(sf[i]) > 0]
-    if not matched:
-        log("stage4", status="skipped-no-matched", glm=len(sg), flash=len(sf)); return cur_oof, cur_test
-    matched = sorted(matched)
-    # PB115 strictly regularized 2-column GLM offset, fit on train OOF only.
-    try:
-        pb_df = pd.read_parquet(pb_train_path)
-        if "id" not in pb_df:
-            raise ValueError("pb_train parquet needs id")
-        pb_df = pb_df.set_index(pb_df["id"].astype(str))
-        names = list(pbfeat.NAMES)
-        Xtr = _clip_feats(pb_df.loc[train_ids, names].to_numpy(np.float64))
-        rows_x = []
-        for i in matched:
-            out = pbfeat.features(sf[i], sg[i], len(texts[i]), max_tokens=512)
-            if hasattr(out, "columns") and hasattr(out, "loc"):
-                vals = out.loc[:, names].to_numpy(np.float64).ravel()
-            elif isinstance(out, dict):
-                vals = np.concatenate([np.asarray(out[k], dtype=np.float64).ravel() for k in names])
-            else:
-                vals = np.asarray(out, dtype=np.float64).ravel()
-            if vals.size != len(names):
-                raise ValueError("pbfeat.features size mismatch vs pbfeat.NAMES")
-            rows_x.append(vals)
-        Xpb = _clip_feats(np.stack(rows_x))
-        W_pb, pb_oof = F["fit_offset_stage"](cur_oof, Xtr, y, prompts,
-                                             allowed_cols=GLM_COLS, lam=0.01)
-        m = np.array(matched, dtype=np.int64)
-        cur_test = cur_test.copy()
-        cur_test[m] = F["apply_offset_stage"](cur_test[m], Xpb, W_pb)
-        cur_oof = pb_oof
-        write_submission(test_ids, cur_test, "stage4-pb115")
-        log("stage4", status="pb115-ok", matched=len(matched))
-    except Exception as exc:
-        log("stage4", status="pb115-failed", err=repr(exc)[:160]); return cur_oof, cur_test
-    # Bit-identical cols4 12-channel CNNs, trained layout (INT4=a, Flash=b).
-    try:
-        seqs_a = [_bin_top1(sg[i]) for i in matched]
-        seqs_b = [_bin_top1(sf[i]) for i in matched]
-        seqs, _names, _swap, _flip = F["build_pair_channels"](
-            seqs_a, seqs_b, columns_a=("lp", "ent", "m2", "top1"),
-            columns_b=("lp", "ent", "m2", "top1"))
-        import torch
-        dev = "cuda:0" if torch.cuda.is_available() else "cpu"
-        for kind, lams, pos in (("cnn3", (1e-3, float("inf"), float("inf")), 0),
-                                ("cnn18", (float("inf"), 1e-2, float("inf")), 1)):
-            if not has_time(120):
-                break
-            fin = cnn_final(kind)
-            coof = cnn_oof(kind, train_ids)
-            if fin is None or coof is None:
-                log("stage4", cnn=kind, status="skipped-no-assets"); continue
-            model, _meta = F["load_reader"](fin, device=dev)
-            lp_cnn = F["predict_logprobs"](model, seqs, mode="multiclass")
-            ctest = expand_cnn3(lp_cnn) if kind == "cnn3" else to_logprobs(lp_cnn)
-            # Strict parity: both tracks take the same single-level
-            # update on the running pair (CNN3:G, then CNN18:B only).
-            # CNN18 fits on cur_oof (post-CNN3:G, or pb_oof if cnn3 was
-            # skipped), never on pb_oof directly, with inf G/W lambdas
-            # so beta_G = beta_W = 0 exactly (cnn3 likewise has
-            # beta_B = beta_W = 0); bt_t below is then exactly the
-            # transformation cross-fitted into _boof.
-            beta, _boof = F["fit_hierarchical_cnn_gbw"](
-                cur_oof, coof, y, prompts,
-                family_cols=FAM_ALL, glm_cols=([9], [10]), lambdas=lams)
-            beta = np.asarray(beta, dtype=np.float64).ravel()
-            assert beta.shape == (3,)
-            assert float(beta[2]) == 0.0  # beta_W = 0 strictly
-            if kind == "cnn3":
-                assert float(beta[1]) == 0.0  # beta_B = 0 strictly (G-only)
-            else:
-                assert float(beta[0]) == 0.0  # beta_G = 0 strictly (B-only)
-            bt = [0.0, 0.0, 0.0]; bt[pos] = float(beta[pos])
-            bt_t = tuple(bt)
-            cur_test = cur_test.copy()
-            cur_test[m] = F["apply_hierarchical_cnn_gbw"](
-                cur_test[m], ctest, bt_t, family_cols=FAM_ALL, glm_cols=([9], [10]))
-            # Strict OOF (P0): train track takes the fitter's prompt-grouped
-            # cross-fitted log-probs (_boof), never the full-fit beta
-            # applied back to train rows. Test rows keep the exact
-            # full-fit bt_t application above.
-            cur_oof = np.asarray(_boof, dtype=np.float64)
-            write_submission(test_ids, cur_test, f"stage4-cnn-{kind}")
-            log("stage4", cnn=kind, beta=round(float(beta[pos]), 4), matched=len(matched),
-                strict_oof=True)
-    except Exception as exc:
-        log("stage4", status="cnn-failed", err=repr(exc)[:160])
+        log("stage4", status="glm-stats-save-failed", err=repr(exc)[:140])
 
-    # b) Kimi-K3 INT3 + layer-69 probe (optional, real public assets only).
-    if kimi_attached and has_time(1200):
+    # Flash IQ3 via ntl-segrun over NTLK tokens (glm_sel ONLY), segments ASCENDING.
+    flash_reserve_s = float(os.environ.get("NTLLM_FLASH_RESERVE_S", "2400"))
+    flash_seg_cap_s = float(os.environ.get("NTLLM_FLASH_SEG_CAP_S", "900"))
+    pb115_ok = False
+    matched: list[int] = []
+    sf: dict[int, np.ndarray] = {}
+    if not has_flash:
+        log("stage4", status="flash-skipped-missing-assets",
+            segrun=bool(segrun_src), flash_segs=len(flash_segs))
+    elif not flash_sel:
+        log("stage4", status="flash-skipped-no-glm-rows")
+    elif (remaining_s() - RESERVE_S - flash_reserve_s) < 300.0:
+        log("stage4", status="flash-skipped-low-budget",
+            remaining_s=round(remaining_s()), reserve_s=round(flash_reserve_s))
+    else:
+        prefix = list(map(int, glm_prefix.read_text().split()))
+        seqs_ids = []
+        for i in flash_sel:
+            ids = tok.encode(texts[i], add_special_tokens=False).ids[:512] if tok is not None else []
+            seqs_ids.append(prefix + list(ids))
+        ctk = work4 / "flash_tokens.ntlk"
+        _write_ntlk(ctk, seqs_ids, len(prefix))
+        v1_bin = (Path("/kaggle/temp") / "v1_bin") if Path("/kaggle").exists() else (SCRATCH / "v1_bin")
+        v1_bin.mkdir(parents=True, exist_ok=True)
+        segrun = v1_bin / "ntl-segrun"
+        shutil.copy2(segrun_src, segrun); os.chmod(segrun, 0o755)
+        lib_dir = segrun_src.parent / "lib"
+        ld = str(lib_dir) + (":" + os.environ.get("LD_LIBRARY_PATH", "") if os.environ.get("LD_LIBRARY_PATH") else "")
         try:
-            kimi_stage = find_file("kimi_stage.py")
-            kimi_prefix = find_file("kimi_prefix.txt")
-            kprobe_path = find_file("kprobe_d9_69_c01.npz")
-            fusion_path = find_file("kint3_fusion_d9i_top3_kp69.json")
-            if kimi_stage is None or kimi_prefix is None or fusion_path is None:
-                log("stage4", status="kimi-skipped-missing-assets")
-            else:
-                kimi_topk_use = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "4")))
-                # Cap at 136k tokens (< 2 GPUs x 70k group_tokens = 140k) so Kimi INT3
-                # ALWAYS finishes in 1 single pass over the 1.19 TB weights while expanding
-                # true Kimi-K3 coverage from 80.0% (top3) -> ~92% (top4).
-                kimi_tok_cap = int(os.environ.get("NTLLM_KIMI_TOK_CAP", "132000"))
-                cand_k = _topk_rows(cur_test, [KIMI_COL], k=kimi_topk_use).tolist()
-                prio_k = {i: float(cur_test[i, KIMI_COL]) for i in cand_k}
-                # Codex §4.2.D: prioritize rows with finite GLM-5.3 features first and
-                # preserve priority order in kimi_texts.tsv so mid-run timeout keeps top rows.
-                valid_sg = {i for i in cand_k if i in sg and np.isfinite(sg[i][:, 0]).all()}
-                cand_k_ordered = (
-                    sorted((i for i in cand_k if i in valid_sg), key=lambda i: -prio_k[i])
-                    + sorted((i for i in cand_k if i not in valid_sg), key=lambda i: -prio_k[i])
-                )
-                total_k, sel_k = 0, []
-                for i in cand_k_ordered:
-                    e = est.get(i, max(1, min(512, len(texts[i]) // 4)))
-                    if total_k + e > kimi_tok_cap:
-                        continue
-                    sel_k.append(i); total_k += e
-                if sel_k:
-                    import hashlib as _hl
-                    k_sig = _hl.sha256(",".join(str(i) for i in sel_k).encode()).hexdigest()[:16]
-                    ktexts = work4 / "kimi_texts.tsv"
-                    ktexts.write_text("".join(f"{i}\t{_escape_tsv(texts[i])}\n" for i in sel_k))
-                    kout = work4 / "kimi_out.tsv"
-                    kmeta = work4 / "kimi_sel.meta.json"
-                    k_cache_ok = (kout.exists() and kmeta.exists()
-                                  and json.loads(kmeta.read_text()).get("sig") == k_sig)
-                    if not k_cache_ok:
-                        for _kf in (kout, work4 / "pooled.npz", kmeta):
-                            try:
-                                if _kf.exists(): _kf.unlink()
-                            except OSError:
-                                pass
-                        kimi_bud = int(max(600.0, min(3600.0, remaining_s() - RESERVE_S - 1200.0)))
-                        cmd = [sys.executable, "-u", str(kimi_stage), str(ktexts), str(kout),
-                               "--prefix", str(kimi_prefix), "--pool_layers", "69",
-                               "--max_tokens", "512", "--budget", str(kimi_bud)]
-                        if run_cmd(cmd, [kout], cap_s=kimi_bud + 600):
-                            try:
-                                kmeta.write_text(json.dumps({"sig": k_sig, "n": len(sel_k)}))
-                            except Exception:
-                                pass
-                    kimi_lp: dict[int, np.ndarray] = {}
-                    if kout.exists():
-                        # kimi_stage writes: <row>\t<lp space-sep>\t<-ent space-sep>\t<var space-sep>
-                        for line in kout.read_text().splitlines():
-                            if not line.strip() or "\t" not in line:
-                                continue
-                            parts = line.split("\t")
-                            try:
-                                ridx = int(parts[0].strip())
-                                vals = np.fromstring(parts[1], sep=" ", dtype=np.float64)
-                                if vals.size > 0 and np.isfinite(vals).all():
-                                    kimi_lp[ridx] = vals
-                            except Exception:
-                                continue
-                    both = [i for i in sel_k if i in kimi_lp and i in sg]
-                    cfg = json.loads(fusion_path.read_text())
-                    tail_from = int(cfg.get("tail_from", 16))
-                    mean4 = np.asarray(cfg.get("mean", np.zeros(4)), dtype=np.float64)
-                    scale4 = np.asarray(cfg.get("scale", np.ones(4)), dtype=np.float64)
-                    W_mat = np.asarray(cfg.get("W"), dtype=np.float64) if "W" in cfg else None
-                    rows_aff = []
-                    def _tail_mean(v: np.ndarray, k0: int) -> float:
-                        return float(v[k0:].mean()) if len(v) > k0 else float(v.mean())
-                    if both and W_mat is not None and W_mat.shape == (4, C):
-                        Xk = np.array([[float(kimi_lp[i].mean()),
-                                        _tail_mean(kimi_lp[i], tail_from),
-                                        float(sg[i][:, 0].mean()),
-                                        _tail_mean(sg[i][:, 0], tail_from)] for i in both])
-                        Zk = (Xk - mean4) / np.where(scale4 == 0, 1.0, scale4)
-                        shift = (Zk @ W_mat)[:, KIMI_COL]
+            import torch as _torch
+            n_gpu = int(_torch.cuda.device_count())
+        except Exception:
+            n_gpu = 0
+        st_paths = [work4 / "flash_state_0.bin", work4 / "flash_state_1.bin"]
+        sc_path = work4 / "flash_scores.ntlp"
+        seq_batch = 8
+        flash_ok = True
+        for k, seg in enumerate(flash_segs):
+            last = k == len(flash_segs) - 1
+            st_in = st_paths[(k - 1) % 2]
+            out_path = sc_path if last else st_paths[k % 2]
+            while True:
+                avail_flash = remaining_s() - RESERVE_S - flash_reserve_s
+                seg_cap = min(flash_seg_cap_s, avail_flash)
+                if seg_cap < 120.0:
+                    log("stage4", status="flash-budget-stop", seg=k,
+                        remaining_s=round(remaining_s()), reserve_s=round(flash_reserve_s))
+                    flash_ok = False; break
+                out_path.unlink(missing_ok=True)
+                cmd = [str(segrun), "run", "--model", str(seg), "--tokens", str(ctk),
+                       "--threads", "4", "--seq-batch", str(seq_batch),
+                       "--state-dtype", "bf16", "--pack", "--ubatch-div", "2",
+                       *(["--split-mid"] if n_gpu >= 2 else []),
+                       *(["--state-in", str(st_in)] if k > 0 else []),
+                       "--out", str(out_path)]
+                t_seg = time.monotonic()
+                ok_seg = run_cmd(cmd, [out_path], cap_s=seg_cap, env_extra={"LD_LIBRARY_PATH": ld})
+                el_seg = time.monotonic() - t_seg
+                if ok_seg:
+                    if k > 0 and st_in.exists():
+                        st_in.unlink(missing_ok=True)
+                    break
+                out_path.unlink(missing_ok=True)
+                if el_seg >= 0.9 * seg_cap:
+                    log("stage4", status="flash-seg-timeout-abort", seg=k,
+                        elapsed_s=round(el_seg, 1), seg_cap=round(seg_cap, 1),
+                        seq_batch=seq_batch)
+                    flash_ok = False; break
+                if seq_batch > 1:
+                    seq_batch //= 2; continue  # retry halved: 8 -> 4 -> 2 -> 1 (non-timeout only)
+                flash_ok = False; break
+            if not flash_ok:
+                break
+        for _sp in st_paths:
+            _sp.unlink(missing_ok=True)
+        if not flash_ok or not sc_path.exists():
+            log("stage4", status="flash-failed", segs=len(flash_segs))
+            pb115_ok = False
+        else:
+            raw_sf = None
+            try:
+                raw_sf = _read_ntlp(sc_path)
+            except Exception as exc:
+                log("stage4", status="bad-ntlp", err=repr(exc)[:120])
+                pb115_ok = False
+            if raw_sf is not None:
+                sf = {flash_sel[pos]: arr for pos, arr in raw_sf.items() if 0 <= pos < len(flash_sel)}
+                matched = sorted(i for i in flash_sel if i in sg and i in sf and len(sg[i]) == len(sf[i]) > 0)
+                if not matched:
+                    log("stage4", status="skipped-no-matched", glm=len(sg), flash=len(sf))
+                    pb115_ok = False
+                else:
+                    # PB115 strictly regularized 2-column GLM offset, fit on train OOF only.
+                    try:
+                        pb_df = pd.read_parquet(pb_train_path)
+                        if "id" not in pb_df:
+                            raise ValueError("pb_train parquet needs id")
+                        pb_df = pb_df.set_index(pb_df["id"].astype(str))
+                        names = list(pbfeat.NAMES)
+                        Xtr = _clip_feats(pb_df.loc[train_ids, names].to_numpy(np.float64))
+                        rows_x = []
+                        for i in matched:
+                            out = pbfeat.features(sf[i], sg[i], len(texts[i]), max_tokens=512)
+                            if hasattr(out, "columns") and hasattr(out, "loc"):
+                                vals = out.loc[:, names].to_numpy(np.float64).ravel()
+                            elif isinstance(out, dict):
+                                vals = np.concatenate([np.asarray(out[k], dtype=np.float64).ravel() for k in names])
+                            else:
+                                vals = np.asarray(out, dtype=np.float64).ravel()
+                            if vals.size != len(names):
+                                raise ValueError("pbfeat.features size mismatch vs pbfeat.NAMES")
+                            rows_x.append(vals)
+                        Xpb = _clip_feats(np.stack(rows_x))
+                        W_pb, pb_oof = F["fit_offset_stage"](cur_oof, Xtr, y, prompts,
+                                                             allowed_cols=GLM_COLS, lam=0.01)
+                        m = np.array(matched, dtype=np.int64)
                         cur_test = cur_test.copy()
-                        cur_test[np.array(both, dtype=np.int64), KIMI_COL] += shift
-                        rows_aff.extend(both)
-                    pooled_path = work4 / "pooled.npz"
-                    if pooled_path.exists() and kprobe_path is not None:
-                        with np.load(pooled_path, allow_pickle=False) as zp:
-                            pool = np.asarray(zp["pool_69"], dtype=np.float64) \
-                                if "pool_69" in zp.files else None
-                            prows = np.asarray(zp["rows"], dtype=np.int64) \
-                                if "rows" in zp.files else np.array(sel_k, dtype=np.int64)
-                        if pool is not None and len(prows) == pool.shape[0] and pool.shape[0] > 0:
-                            with np.load(kprobe_path, allow_pickle=False) as zk:
-                                plogits = None
-                                # PCA format (mu, sd, pmean, comps, coef, icpt).
-                                if {"mu", "sd", "pmean", "comps", "coef", "icpt"} <= set(zk.files):
-                                    std_z = (pool - zk["mu"]) / zk["sd"]
-                                    low = (std_z - zk["pmean"]) @ zk["comps"].T
-                                    plogits = low @ zk["coef"].T + zk["icpt"]
-                                # No-PCA format (mu, sd, coef, icpt).
-                                elif {"mu", "sd", "coef", "icpt"} <= set(zk.files):
-                                    std_z = (pool - zk["mu"]) / zk["sd"]
-                                    plogits = std_z @ zk["coef"].T + zk["icpt"]
-                                if plogits is not None:
-                                    plogits = plogits - plogits.mean(axis=1, keepdims=True)
-                                    if plogits.shape == (len(prows), C) and np.isfinite(plogits).all():
-                                        cur_test = cur_test.copy()
-                                        cur_test[prows] += 0.10 * plogits
-                                        rows_aff.extend(prows.tolist())
-                    if rows_aff:
-                        uniq = np.array(sorted(set(rows_aff)), dtype=np.int64)
-                        cur_test[uniq] = to_logprobs(cur_test[uniq])
-                        write_submission(test_ids, cur_test, "stage4-kimi")
-                        log("stage4", status="kimi-ok", rows=int(uniq.size))
+                        cur_test[m] = F["apply_offset_stage"](cur_test[m], Xpb, W_pb)
+                        cur_oof = pb_oof
+                        pb115_ok = True
+                        write_submission(test_ids, cur_test, "stage4-pb115")
+                        log("stage4", status="pb115-ok", matched=len(matched))
+                    except Exception as exc:
+                        log("stage4", status="pb115-failed", err=repr(exc)[:160])
+                        pb115_ok = False
+
+    # GLM-5.3-only 37-feature OOF fallback when Flash/PB115 failed (strict OOF NLL gate).
+    if not pb115_ok and sg:
+        try:
+            pb_df = pd.read_parquet(pb_train_path)
+            if "id" not in pb_df:
+                raise ValueError("pb_train parquet needs id")
+            pb_df = pb_df.set_index(pb_df["id"].astype(str))
+            g_names = [f"glm53:{k}" for k in pbfeat.F54] + [f"glm53:{k}" for k in pbfeat.X13]
+            Xtr_g = _clip_feats(pb_df.loc[train_ids, g_names].to_numpy(np.float64))
+            g_rows = sorted(i for i in sg if sg[i].ndim == 2 and sg[i].shape[1] >= 4
+                            and len(sg[i]) > 0 and np.isfinite(sg[i]).all())
+            if g_rows:
+                Xg = _clip_feats(np.array([
+                    [float(d1[k]) for k in pbfeat.F54] + [float(d2[k]) for k in pbfeat.X13]
+                    for i in g_rows
+                    for s_arr in (np.asarray(sg[i], dtype=np.float64)[:512],)
+                    for d1, d2 in ((pbfeat.one(s_arr, len(texts[i])), pbfeat.single_extra(s_arr)),)
+                ], dtype=np.float64))
+                W_g, g_oof = F["fit_offset_stage"](cur_oof, Xtr_g, y, prompts,
+                                                   allowed_cols=GLM_COLS, lam=0.01)
+                before_g, after_g = _balanced_nll(cur_oof, y), _balanced_nll(g_oof, y)
+                if np.isfinite(after_g) and after_g < before_g - 1e-12:
+                    gm = np.array(g_rows, dtype=np.int64)
+                    cur_test = cur_test.copy()
+                    cur_test[gm] = F["apply_offset_stage"](cur_test[gm], Xg, W_g)
+                    cur_oof = g_oof
+                    write_submission(test_ids, cur_test, "stage4-glm53-only")
+                    log("stage4", status="glm53-only-fallback-ok", rows=len(g_rows),
+                        nll_before=round(before_g, 6), nll_after=round(after_g, 6))
+                else:
+                    log("stage4", status="glm53-only-fallback-no-cv-gain",
+                        nll_before=round(before_g, 6), nll_after=round(after_g, 6))
         except Exception as exc:
-            log("stage4", status="kimi-failed", err=repr(exc)[:160])
+            log("stage4", status="glm53-only-fallback-failed", err=repr(exc)[:160])
+
+    # Bit-identical cols4 12-channel CNNs, trained layout (INT4=a, Flash=b).
+    if pb115_ok and matched:
+        try:
+            m = np.array(matched, dtype=np.int64)
+            seqs_a = [_bin_top1(sg[i]) for i in matched]
+            seqs_b = [_bin_top1(sf[i]) for i in matched]
+            seqs, _names, _swap, _flip = F["build_pair_channels"](
+                seqs_a, seqs_b, columns_a=("lp", "ent", "m2", "top1"),
+                columns_b=("lp", "ent", "m2", "top1"))
+            import torch
+            dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+            for kind, lams, pos in (("cnn3", (1e-3, float("inf"), float("inf")), 0),
+                                    ("cnn18", (float("inf"), 1e-2, float("inf")), 1)):
+                if not has_time(120):
+                    break
+                fin = cnn_final(kind)
+                coof = cnn_oof(kind, train_ids)
+                if fin is None or coof is None:
+                    log("stage4", cnn=kind, status="skipped-no-assets"); continue
+                model, _meta = F["load_reader"](fin, device=dev)
+                lp_cnn = F["predict_logprobs"](model, seqs, mode="multiclass")
+                ctest = expand_cnn3(lp_cnn) if kind == "cnn3" else to_logprobs(lp_cnn)
+                # Strict parity: both tracks take the same single-level
+                # update on the running pair (CNN3:G, then CNN18:B only).
+                # CNN18 fits on cur_oof (post-CNN3:G, or pb_oof if cnn3 was
+                # skipped), never on pb_oof directly, with inf G/W lambdas
+                # so beta_G = beta_W = 0 exactly (cnn3 likewise has
+                # beta_B = beta_W = 0); bt_t below is then exactly the
+                # transformation cross-fitted into _boof.
+                beta, _boof = F["fit_hierarchical_cnn_gbw"](
+                    cur_oof, coof, y, prompts,
+                    family_cols=FAM_ALL, glm_cols=([9], [10]), lambdas=lams)
+                beta = np.asarray(beta, dtype=np.float64).ravel()
+                assert beta.shape == (3,)
+                assert float(beta[2]) == 0.0  # beta_W = 0 strictly
+                if kind == "cnn3":
+                    assert float(beta[1]) == 0.0  # beta_B = 0 strictly (G-only)
+                else:
+                    assert float(beta[0]) == 0.0  # beta_G = 0 strictly (B-only)
+                bt = [0.0, 0.0, 0.0]; bt[pos] = float(beta[pos])
+                bt_t = tuple(bt)
+                cur_test = cur_test.copy()
+                cur_test[m] = F["apply_hierarchical_cnn_gbw"](
+                    cur_test[m], ctest, bt_t, family_cols=FAM_ALL, glm_cols=([9], [10]))
+                # Strict OOF (P0): train track takes the fitter's prompt-grouped
+                # cross-fitted log-probs (_boof), never the full-fit beta
+                # applied back to train rows. Test rows keep the exact
+                # full-fit bt_t application above.
+                cur_oof = np.asarray(_boof, dtype=np.float64)
+                write_submission(test_ids, cur_test, f"stage4-cnn-{kind}")
+                log("stage4", cnn=kind, beta=round(float(beta[pos]), 4), matched=len(matched),
+                    strict_oof=True)
+        except Exception as exc:
+            log("stage4", status="cnn-failed", err=repr(exc)[:160])
     return cur_oof, cur_test
 
 def json_cfg(name: str) -> dict:
@@ -3262,6 +3645,11 @@ def _resolve_clm_base_and_quant(backbone_name: str, tag: str) -> tuple[Path | No
         base = (find_model_dir(["gemma-4", "e2b"])
                 or find_model_dir(["gemma-4-e2b"])
                 or base_for(["gemma-4-e2b"], ["gemma-4", "e2b"], ["gemma4", "e2b"]))
+        return base, "none"
+    if "gemma-4-12b" in bn or "g412b" in bn or ("gemma" in bn and "12b" in bn):
+        base = (find_model_dir(["gemma-4", "12b"])
+                or find_model_dir(["gemma-4-12b"])
+                or base_for(["gemma-4-12b"], ["gemma-4", "12b"], ["gemma4", "12b"], ["gemma", "12b"]))
         return base, "none"
     if "1.7b" in bn or "clm17b" in bn:
         base = (find_model_dir(["qwen-3", "1.7b"])
@@ -4527,6 +4915,288 @@ def stage6x_xfam(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
         return cur_oof, cur_test
 
 
+def _apply_post_f2_len_temp(oof_lp, test_lp, train_texts, test_texts, y, prompts,
+                            test_ids=None):
+    """Codex Gem C: 1-DOF post-F2 length-temperature calibration (strict CV gate).
+
+    Fits ``gamma in [-0.25, 0.25]`` via 5-fold prompt-grouped CV minimizing
+    balanced NLL of ``log_softmax((1 + gamma * x_len[:, None]) * oof_lp) + 0.05 * gamma**2``
+    where ``x_len = clip(log(max(char_len, 1) / 670), -1, 1)``. Applies deploy
+    ``gamma_full`` to ``test_lp`` ONLY if 5-fold OOF balanced NLL improves by ``>= 1e-4``.
+    """
+    tag = "stage6t"
+    if os.environ.get("NTLLM_POST_F2_LEN_TEMP", "1") != "1":
+        log(tag, status="skipped-disabled"); return oof_lp, test_lp
+    if oof_lp is None or test_lp is None:
+        log(tag, status="skipped-no-base"); return oof_lp, test_lp
+    try:
+        from scipy.optimize import minimize_scalar
+        from sklearn.model_selection import GroupKFold
+
+        oof_arr = to_logprobs(np.asarray(oof_lp, dtype=np.float64))
+        test_arr = to_logprobs(np.asarray(test_lp, dtype=np.float64))
+        y_arr = np.asarray(y, dtype=np.int64).ravel()
+        p_arr = np.asarray(prompts).ravel()
+        tr_lens = np.array([len("" if t is None else str(t)) for t in train_texts], dtype=np.float64)
+        te_lens = np.array([len("" if t is None else str(t)) for t in test_texts], dtype=np.float64)
+        if oof_arr.shape[0] != y_arr.size or tr_lens.size != y_arr.size or te_lens.size != test_arr.shape[0]:
+            log(tag, status="skipped-shape-mismatch"); return oof_lp, test_lp
+        n_uniq = int(np.unique(p_arr).size)
+        if n_uniq < 2:
+            log(tag, status="skipped-too-few-prompts", prompts=n_uniq); return oof_lp, test_lp
+        x_tr = np.clip(np.log(np.maximum(tr_lens, 1.0) / 670.0), -1.0, 1.0)
+        x_te = np.clip(np.log(np.maximum(te_lens, 1.0) / 670.0), -1.0, 1.0)
+
+        def _scale(lp_in: np.ndarray, x_in: np.ndarray, g: float) -> np.ndarray:
+            z = (1.0 + float(g) * x_in[:, None]) * lp_in
+            z = z - z.max(axis=1, keepdims=True)
+            return z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+
+        def _fit_gamma(idx: np.ndarray) -> float:
+            lp_s, x_s, y_s = oof_arr[idx], x_tr[idx], y_arr[idx]
+            res = minimize_scalar(
+                lambda g: _balanced_nll(_scale(lp_s, x_s, float(g)), y_s) + 0.05 * (float(g) ** 2),
+                bounds=(-0.25, 0.25), method="bounded", options={"xatol": 1e-5})
+            return float(np.clip(res.x, -0.25, 0.25)) if np.isfinite(res.fun) else 0.0
+
+        oof_cal = oof_arr.copy()
+        gamma_folds: list[float] = []
+        for tr_i, va_i in GroupKFold(n_splits=int(min(5, n_uniq))).split(np.zeros(y_arr.size), y_arr, p_arr):
+            g_k = _fit_gamma(tr_i)
+            gamma_folds.append(round(g_k, 5))
+            oof_cal[va_i] = _scale(oof_arr[va_i], x_tr[va_i], g_k)
+        gamma_full = _fit_gamma(np.arange(y_arr.size, dtype=np.int64))
+        nll_before, nll_after = _balanced_nll(oof_arr, y_arr), _balanced_nll(oof_cal, y_arr)
+        if not (np.isfinite(nll_after) and np.isfinite(nll_before) and (nll_before - nll_after) >= 1e-4):
+            log(tag, status="skipped-no-cv-gain", gamma_folds=gamma_folds,
+                gamma_full=round(gamma_full, 5), nll_before=round(nll_before, 6),
+                nll_after=round(nll_after, 6))
+            return oof_lp, test_lp
+        test_cal = _scale(test_arr, x_te, gamma_full)
+        if test_ids is not None:
+            write_submission(test_ids, test_cal, "stage6t-lentemp")
+        log(tag, status="ok", gamma_folds=gamma_folds, gamma_full=round(gamma_full, 5),
+            nll_before=round(nll_before, 6), nll_after=round(nll_after, 6))
+        return oof_cal, test_cal
+    except Exception as exc:
+        log(tag, status="failed", err=repr(exc)[:160])
+        return oof_lp, test_lp
+
+
+def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test):
+    """Standalone Kimi-K3 INT3 + layer-69 probe stage (after Stage-6s/6x/6t, before Stage-7 DP).
+
+    Loads persisted GLM-5.3 INT4 stats from ``SCRATCH/stage4_glm/glm_int4_stats.npz``
+    (independent of Flash IQ3) and applies an anti-overfit guard to
+    ``kprobe_d9_69_c01.npz`` via ``NTLLM_KPROBE_MODE`` (default ``"zero_icpt"``,
+    also supporting ``"off"`` and legacy ``"raw"``).
+    """
+    tag = "stage6k"
+    if cur_test is None or cur_oof is None:
+        log(tag, status="skipped-no-base"); return cur_oof, cur_test
+    kimi_stage = find_file("kimi_stage.py")
+    kimi_attached = (kimi_stage is not None
+                     and any("kimi-k3-int3-t4" in str(p) for p in index_files()))
+    if not kimi_attached:
+        log(tag, status="not-attached"); return cur_oof, cur_test
+    kimi_res = float(os.environ.get("NTLLM_KIMI_RESERVE_S", "300"))
+    kimi_avail = remaining_s() - RESERVE_S - kimi_res
+    if kimi_avail < 600.0:
+        log(tag, status="skipped-low-time", remaining_s=round(remaining_s()),
+            reserve_s=round(kimi_res))
+        return cur_oof, cur_test
+    try:
+        kimi_prefix = find_file("kimi_prefix.txt")
+        kprobe_path = find_file("kprobe_d9_69_c01.npz")
+        fusion_path = find_file("kint3_fusion_d9i_top3_kp69.json")
+        if kimi_prefix is None or fusion_path is None:
+            log(tag, status="kimi-skipped-missing-assets",
+                prefix=bool(kimi_prefix), fusion=bool(fusion_path))
+            return cur_oof, cur_test
+        frame = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
+        text_by_id = dict(zip(frame["id"].astype(str), frame["text"].astype(str)))
+        texts = [text_by_id.get(i, "") for i in test_ids]
+        cfg = json.loads(fusion_path.read_text())
+        tail_from = int(cfg.get("tail_from", 16))
+        work4 = SCRATCH / "stage4_glm"; work4.mkdir(parents=True, exist_ok=True)
+        # Load persisted GLM-5.3 INT4 [mean_lp, tail_lp] stats (fallback to glm_out.tsv).
+        sg_stats: dict[int, tuple[float, float]] = {}
+        stats_p = work4 / "glm_int4_stats.npz"
+        if stats_p.is_file():
+            try:
+                with np.load(stats_p, allow_pickle=False) as zs:
+                    saved_tf = int(zs["tail_from"]) if "tail_from" in zs.files else 16
+                    if saved_tf == tail_from and "rows" in zs.files and "stats" in zs.files:
+                        r_arr = np.asarray(zs["rows"], dtype=np.int64).ravel()
+                        s_arr = np.asarray(zs["stats"], dtype=np.float64).reshape(-1, 2)
+                        for r_i, v_i in zip(r_arr.tolist(), s_arr):
+                            if np.isfinite(v_i).all():
+                                sg_stats[int(r_i)] = (float(v_i[0]), float(v_i[1]))
+            except Exception as exc:
+                log(tag, status="glm-stats-load-failed", err=repr(exc)[:120])
+        if not sg_stats and (work4 / "glm_out.tsv").is_file():
+            pbfeat_p = find_file("pbfeat.py")
+            if pbfeat_p is not None:
+                try:
+                    pbfeat = _load_pbfeat(pbfeat_p)
+                    for line in (work4 / "glm_out.tsv").read_text().splitlines():
+                        if not line.strip():
+                            continue
+                        try:
+                            r = pbfeat.parse_m2(line)
+                            ridx = int(r[0]) if isinstance(r, (tuple, list)) and len(r) == 2 else int(line.split("\t", 1)[0].split()[0])
+                            arr = np.asarray(r[1] if isinstance(r, (tuple, list)) and len(r) == 2 else r, dtype=np.float64)
+                            col0 = arr[:, 0]
+                            if col0.size > 0 and np.isfinite(col0).all():
+                                m_v = float(col0.mean())
+                                t_v = float(col0[tail_from:].mean()) if col0.size > tail_from else m_v
+                                sg_stats[ridx] = (m_v, t_v)
+                        except Exception:
+                            continue
+                except Exception as exc:
+                    log(tag, status="glm-out-fallback-failed", err=repr(exc)[:120])
+        tok = None
+        int4_roots = sorted({p.parent for p in index_files()
+                             if p.name == "layer_00.safetensors" and "int4" in str(p).lower()
+                             and (p.parent / "tokenizer.json").exists()}, key=str)
+        tok_json = next((r / "tokenizer.json" for r in int4_roots if "int4-g64-p1" in r.name),
+                        (int4_roots[0] / "tokenizer.json") if int4_roots else None)
+        if tok_json is not None:
+            try:
+                from tokenizers import Tokenizer
+                tok = Tokenizer.from_file(str(tok_json))
+            except Exception:
+                tok = None
+        kimi_topk_use = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "4")))
+        kimi_tok_cap = int(os.environ.get("NTLLM_KIMI_TOK_CAP", "132000"))
+        cur_test = np.asarray(cur_test, dtype=np.float64).copy()
+        cand_k = _topk_rows(cur_test, [KIMI_COL], k=kimi_topk_use).tolist()
+        prio_k = {i: float(cur_test[i, KIMI_COL]) for i in cand_k}
+        cand_k_ordered = (
+            sorted((i for i in cand_k if i in sg_stats), key=lambda i: -prio_k[i])
+            + sorted((i for i in cand_k if i not in sg_stats), key=lambda i: -prio_k[i])
+        )
+        total_k, sel_k = 0, []
+        for i in cand_k_ordered:
+            if tok is not None:
+                e = min(512, len(tok.encode(texts[i], add_special_tokens=False).ids))
+            else:
+                e = max(1, min(512, len(texts[i]) // 4))
+            if total_k + e > kimi_tok_cap:
+                continue
+            sel_k.append(i); total_k += e
+        if not sel_k:
+            log(tag, status="skipped-no-candidates", cand=len(cand_k)); return cur_oof, cur_test
+        import hashlib as _hl
+        k_sig = _hl.sha256(",".join(str(i) for i in sel_k).encode()).hexdigest()[:16]
+        ktexts = work4 / "kimi_texts.tsv"
+        ktexts.write_text("".join(f"{i}\t{_escape_tsv(texts[i])}\n" for i in sel_k))
+        kout = work4 / "kimi_out.tsv"
+        kmeta = work4 / "kimi_sel.meta.json"
+        k_cache_ok = False
+        if kout.exists() and kmeta.exists():
+            try:
+                k_cache_ok = (json.loads(kmeta.read_text()).get("sig") == k_sig)
+            except Exception:
+                k_cache_ok = False
+        if not k_cache_ok:
+            for _kf in (kout, work4 / "pooled.npz", kmeta):
+                try:
+                    if _kf.exists(): _kf.unlink()
+                except OSError:
+                    pass
+            kimi_bud = int(max(600.0, min(3600.0, kimi_avail)))
+            cap_k = min(float(kimi_bud + 300), max(60.0, remaining_s() - RESERVE_S - 60.0))
+            cmd = [sys.executable, "-u", str(kimi_stage), str(ktexts), str(kout),
+                   "--prefix", str(kimi_prefix), "--pool_layers", "69",
+                   "--max_tokens", "512", "--budget", str(kimi_bud)]
+            if run_cmd(cmd, [kout], cap_s=cap_k):
+                try:
+                    kmeta.write_text(json.dumps({"sig": k_sig, "n": len(sel_k)}))
+                except Exception:
+                    pass
+        kimi_lp: dict[int, np.ndarray] = {}
+        if kout.exists():
+            # kimi_stage writes: <row>\t<lp space-sep>\t<-ent space-sep>\t<var space-sep>
+            for line in kout.read_text().splitlines():
+                if not line.strip() or "\t" not in line:
+                    continue
+                parts = line.split("\t")
+                try:
+                    ridx = int(parts[0].strip())
+                    vals = np.fromstring(parts[1], sep=" ", dtype=np.float64)
+                    if vals.size > 0 and np.isfinite(vals).all():
+                        kimi_lp[ridx] = vals
+                except Exception:
+                    continue
+        both = [i for i in sel_k if i in kimi_lp and i in sg_stats]
+        mean4 = np.asarray(cfg.get("mean", np.zeros(4)), dtype=np.float64)
+        scale4 = np.asarray(cfg.get("scale", np.ones(4)), dtype=np.float64)
+        W_mat = np.asarray(cfg.get("W"), dtype=np.float64) if "W" in cfg else None
+        rows_aff: list[int] = []
+
+        def _tail_mean(v: np.ndarray, k0: int) -> float:
+            return float(v[k0:].mean()) if len(v) > k0 else float(v.mean())
+
+        if both and W_mat is not None and W_mat.shape == (4, C):
+            Xk = np.array([[float(kimi_lp[i].mean()),
+                            _tail_mean(kimi_lp[i], tail_from),
+                            sg_stats[i][0],
+                            sg_stats[i][1]] for i in both], dtype=np.float64)
+            Zk = (Xk - mean4) / np.where(scale4 == 0, 1.0, scale4)
+            shift = (Zk @ W_mat)[:, KIMI_COL]
+            cur_test = cur_test.copy()
+            cur_test[np.array(both, dtype=np.int64), KIMI_COL] += shift
+            rows_aff.extend(both)
+        kprobe_mode = os.environ.get("NTLLM_KPROBE_MODE", "zero_icpt").strip().lower()
+        if kprobe_mode not in ("zero_icpt", "off", "raw"):
+            log(tag, status="unknown-kprobe-mode-default-zero-icpt", got=kprobe_mode)
+            kprobe_mode = "zero_icpt"
+        pooled_path = work4 / "pooled.npz"
+        if kprobe_mode != "off" and pooled_path.exists() and kprobe_path is not None:
+            with np.load(pooled_path, allow_pickle=False) as zp:
+                pool = np.asarray(zp["pool_69"], dtype=np.float64) \
+                    if "pool_69" in zp.files else None
+                prows = np.asarray(zp["rows"], dtype=np.int64) \
+                    if "rows" in zp.files else np.array(sel_k, dtype=np.int64)
+            if pool is not None and len(prows) == pool.shape[0] and pool.shape[0] > 0:
+                with np.load(kprobe_path, allow_pickle=False) as zk:
+                    plogits = None
+                    # PCA format (mu, sd, pmean, comps, coef, icpt).
+                    if {"mu", "sd", "pmean", "comps", "coef", "icpt"} <= set(zk.files):
+                        icpt = np.asarray(zk["icpt"], dtype=np.float64)
+                        if kprobe_mode == "zero_icpt":
+                            icpt = np.zeros_like(icpt)
+                        std_z = (pool - zk["mu"]) / zk["sd"]
+                        low = (std_z - zk["pmean"]) @ zk["comps"].T
+                        plogits = low @ zk["coef"].T + icpt
+                    # No-PCA format (mu, sd, coef, icpt).
+                    elif {"mu", "sd", "coef", "icpt"} <= set(zk.files):
+                        icpt = np.asarray(zk["icpt"], dtype=np.float64)
+                        if kprobe_mode == "zero_icpt":
+                            icpt = np.zeros_like(icpt)
+                        std_z = (pool - zk["mu"]) / zk["sd"]
+                        plogits = std_z @ zk["coef"].T + icpt
+                    if plogits is not None:
+                        plogits = plogits - plogits.mean(axis=1, keepdims=True)
+                        if plogits.shape == (len(prows), C) and np.isfinite(plogits).all():
+                            cur_test = cur_test.copy()
+                            cur_test[prows] += 0.10 * plogits
+                            rows_aff.extend(prows.tolist())
+        if rows_aff:
+            uniq = np.array(sorted(set(rows_aff)), dtype=np.int64)
+            cur_test[uniq] = to_logprobs(cur_test[uniq])
+            write_submission(test_ids, cur_test, "stage6k-kimi")
+            log(tag, status="kimi-ok", rows=int(uniq.size), both=len(both),
+                sg_stats=len(sg_stats), kprobe_mode=kprobe_mode)
+        else:
+            log(tag, status="kimi-no-rows-updated", sel=len(sel_k),
+                kimi_lp=len(kimi_lp), sg_stats=len(sg_stats), kprobe_mode=kprobe_mode)
+    except Exception as exc:
+        log(tag, status="kimi-failed", err=repr(exc)[:160])
+    return cur_oof, cur_test
+
+
 def _dp_joint_ba_probs(F, unary_groups, rho, kappa, min_group_size=None):
     """One joint soft-DP decode over all groups; returns per-group BA probs.
 
@@ -4977,6 +5647,8 @@ def main(argv=None) -> None:
         raise ValueError("train.csv needs id,prompt_id,text,model")
     train_ids = train["id"].astype(str).tolist()
     test_ids = test["id"].astype(str).tolist()
+    train_texts = train["text"].fillna("").astype(str).tolist()
+    test_texts = test["text"].fillna("").astype(str).tolist()
     y = np.array([IDX[m] for m in train["model"].astype(str)], dtype=np.int64)
     prompts = train["prompt_id"].astype(str).to_numpy()
     log("start", train=len(train_ids), test=len(test_ids), budget_h=round(HARD_BUDGET_S / 3600, 2))
@@ -5022,6 +5694,10 @@ def main(argv=None) -> None:
             F, train_path, test_path, train_ids, test_ids, y, prompts,
             oof_lp, test_lp)
         oof_lp, test_lp = stage6x_xfam(
+            F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
+        oof_lp, test_lp = _apply_post_f2_len_temp(
+            oof_lp, test_lp, train_texts, test_texts, y, prompts, test_ids=test_ids)
+        oof_lp, test_lp = stage6k_kimi(
             F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
         if test_lp is not None:
             # Stage-7 Soft-DP uses its own decoupled zero-feedback clustering
