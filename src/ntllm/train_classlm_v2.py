@@ -1532,6 +1532,8 @@ def split_external_holdout(frame, max_rows=5000, seed=0, *,
 
     by_source = {s: [] for s in eligible}
     for prompt, rows in groups.items():
+        if int(min_source_classes) >= 2 and not all(str(sources[i]) in by_source for i in rows):
+            continue
         s = group_source(rows)
         if s in by_source:
             by_source[s].append(prompt)
@@ -1802,8 +1804,11 @@ def _score_body_lists(model, body_lists, prefix_ids, pad_id, device,
         if not expanded:
             continue
         max_seq = max(len(s) for s in expanded)
-        # ~8192 logit positions per forward (large vocabularies use fewer).
-        rows_per_fwd = max(1, 8192 // max(1, max_seq))
+        cfg_m = getattr(model, "config", None)
+        vocab_sz = int(getattr(cfg_m, "vocab_size", 0)
+                       or getattr(getattr(cfg_m, "text_config", None), "vocab_size", 0) or 0)
+        tok_cap = 1024 if vocab_sz > 180000 else 8192
+        rows_per_fwd = max(1, tok_cap // max(1, max_seq))
         for s in range(0, len(expanded), rows_per_fwd):
             sub = expanded[s:s + rows_per_fwd]
             sub_p = exp_prefix_lens[s:s + rows_per_fwd]
@@ -1826,17 +1831,18 @@ def _score_body_lists(model, body_lists, prefix_ids, pad_id, device,
                 valid_counts.append(len(positions))
             if valid_pos:
                 v_logits = logits[torch.as_tensor(valid_rows, device=logits.device),
-                                  torch.as_tensor(valid_pos, device=logits.device)].float()
+                                  torch.as_tensor(valid_pos, device=logits.device)]
                 v_targets = input_ids[torch.as_tensor(valid_rows, device=logits.device),
                                       torch.as_tensor(valid_pos, device=logits.device) + 1]
                 lp_parts, ent_parts, top1_parts = [], [], []
-                chunk_tok = 4096
+                chunk_tok = 512 if v_logits.shape[-1] > 180000 else 4096
                 for cs in range(0, v_logits.shape[0], chunk_tok):
-                    logp = F.log_softmax(v_logits[cs:cs + chunk_tok], dim=-1)
+                    logp = F.log_softmax(v_logits[cs:cs + chunk_tok].float(), dim=-1)
                     lp_parts.append(logp.gather(
                         -1, v_targets[cs:cs + chunk_tok].unsqueeze(-1)).squeeze(-1))
                     ent_parts.append(-(logp.exp() * logp).sum(dim=-1))
                     top1_parts.append(logp.amax(dim=-1).exp())
+                del v_logits, logits
                 lp_v = torch.cat(lp_parts).cpu().numpy().astype(np.float32)
                 ent_v = torch.cat(ent_parts).cpu().numpy().astype(np.float32)
                 top1_v = torch.cat(top1_parts).cpu().numpy().astype(np.float32)
@@ -2529,7 +2535,7 @@ def _main(argv=None):
                 external_pool, max_rows=args.eval_external_max_rows,
                 seed=args.seed, exclude_prompt_ids=excl_prompts,
                 exclude_texts=excl_texts, candidates=candidates,
-                min_source_classes=2)
+                min_source_classes=int(min_source_classes if args.source_balance else 2))
             holdout_prompts = set(manifest["holdout_prompt_ids"])
             holdout_texts = {normalize_text(t)
                              for t in holdout_frame["text"].astype(str)}
@@ -2548,7 +2554,8 @@ def _main(argv=None):
             train_frame, holdout_frame, manifest = split_external_holdout(
                 frame_all, max_rows=args.eval_external_max_rows, seed=args.seed,
                 exclude_prompt_ids=excl_prompts, exclude_texts=excl_texts,
-                candidates=candidates, min_source_classes=2)
+                candidates=candidates,
+                min_source_classes=int(min_source_classes if args.source_balance else 2))
         source_info = None
         if args.source_balance:
             train_frame, source_info = apply_source_balance_filter(

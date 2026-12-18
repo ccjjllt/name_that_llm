@@ -3093,6 +3093,7 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
 
 CLM_FAM_COLS = {"gemini": [5, 6, 7, 8], "claude": [0, 1, 2, 3, 4],
                 "gpt": [11, 12, 13, 14, 15]}
+CLM_FAMILIES = CLM_FAM_COLS
 CLM_LAM = 1e-3  # L2 (mean-NLL scale) on the 1-DOF family scalars
 
 def _clm_variant_and_ver(slug: str, prefix: str, fam: str) -> tuple[str, int]:
@@ -3148,7 +3149,7 @@ def _discover_clm_packages() -> list[dict]:
     adapter_names = ("clm_v2_adapter.safetensors", "clm_adapter.safetensors")
     all_adapters = [p for p in index_files() if p.name in adapter_names]
     for fam in ("gemini", "claude", "gpt"):
-        want_set = set(LABELS[c] for c in CLM_FAMILIES[fam])
+        want_set = set(LABELS[c] for c in CLM_FAM_COLS[fam])
         for prefix in ("ntl-clm", "ntl-clm17b"):
             # Match ntl-clm-{fam}[-<variant>][-vN]-dec2026
             pat = re.compile(rf"{re.escape(prefix)}-{fam}(?:-[a-z0-9]+)*-dec2026")
@@ -3204,7 +3205,7 @@ def _discover_clm_packages() -> list[dict]:
             continue
         cset = set(cands)
         matched_fam = next((f for f in ("gemini", "claude", "gpt")
-                            if cset == set(LABELS[c] for c in CLM_FAMILIES[f])), None)
+                            if cset == set(LABELS[c] for c in CLM_FAM_COLS[f])), None)
         if matched_fam is None:
             continue
         seen_dirs.add(str(adapter_dir))
@@ -4081,7 +4082,11 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
     """
     if oof_lp is None or test_lp is None:
         log("stage5b", status="skipped-no-base"); return oof_lp, test_lp
-    pkgs = _discover_clm_packages()
+    try:
+        pkgs = _discover_clm_packages()
+    except Exception as exc:
+        log("stage5b", status="discover-failed", err=repr(exc)[:160])
+        pkgs = []
     if not pkgs:
         log("stage5b", status="skipped-no-packages")
         if atlas_channels and atlas_channels.get("train") \
@@ -4251,7 +4256,13 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
             scored = np.asarray(scored, dtype=np.int64)
             scored_by_fam.setdefault(fam, []).append(
                 {"pkg": pkg, "chunk_dicts": chunk_dicts, "scored": scored})
-            traj_block = _align_traj_oof(pkg["traj_dir"], eval_ids, train_ids, fam_cols)
+            _td_only = (
+                collect_joint
+                and os.environ.get("NTLLM_STAGE5B_TAGDIFF_ONLY", "1") == "1"
+                and td_head is not None
+                and j.get("td_delta_train") is not None
+            )
+            traj_block = None if _td_only else _align_traj_oof(pkg["traj_dir"], eval_ids, train_ids, fam_cols)
             cnn_test = _traj_cnn_test_block(F, pkg["traj_dir"], chunk_dicts, fam_cols) \
                 if traj_block is not None else None
             cnn_ok = cnn_test is not None \
@@ -4684,6 +4695,11 @@ def _apply_soft_dp_decode(F, base_lp, rows_list, rho, kappa, rho_d,
     )
     cov_frac = clean_active_rows / float(total_rows)
     cov_scale = min(1.0, (cov_frac / 0.45) ** 2) if min_group_size >= 3 else 1.0
+    pg_blocked_cnt = sum(1 for r, rg in zip(rows_list, r_list) if len(r) >= min_group_size and rg > 0.5)
+    pg_blocked_rows = sum(len(r) for r, rg in zip(rows_list, r_list) if len(r) >= min_group_size and rg > 0.5)
+    log("stage7_pg", clean_active_rows=int(clean_active_rows), total_rows=int(total_rows),
+        cov_frac=round(float(cov_frac), 4), cov_scale=round(float(cov_scale), 4),
+        pg_blocked_clusters=int(pg_blocked_cnt), pg_blocked_rows=int(pg_blocked_rows))
     if cov_scale <= 1e-4 or clean_active_rows == 0:
         return out_lp
     em_rows: list[list[int]] = []
