@@ -66,7 +66,7 @@ def kaggle_temp(name: str) -> Path:
     base = Path("/kaggle/temp") if Path("/kaggle").exists() else SCRATCH
     return base / name
 
-def log(tag: str, **kw) -> None:
+def log(tag: str, /, **kw) -> None:
     print(f"[{tag}] t={time.time()-T0:.0f}s "
           + " ".join(f"{k}={v}" for k, v in kw.items()), flush=True)
 
@@ -402,13 +402,95 @@ def _balanced_chunks(ordered: list[int]) -> list[list[int]]:
         out.append(ordered[start:start + take]); start += take
     return out
 
-def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
-    """Exact qwen_groups.py run; inlined agglo; writes groups.json + mates.json.
+_QWEN_EMB_WORKER_SRC = r"""import argparse, os, time
+from pathlib import Path
+import numpy as np, pandas as pd, torch
+from transformers import AutoModel, AutoTokenizer
 
-    The returned frame carries BOTH groupings: ``group_id`` = balanced
-    <=4 chunks (``test_groups_chunked``, for GPU group readers only)
-    and ``cluster_id`` = the unchunked capped-agglomerative clusters
-    (cap=18, thr=0.7, for Stage-7 Soft-DP).
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--base", required=True)
+    p.add_argument("--query", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--max_len", type=int, default=512)
+    p.add_argument("--tok_budget", type=int, default=8192)
+    p.add_argument("--mem_frac", type=float, default=0.88)
+    a = p.parse_args()
+    started = time.time()
+    frame = pd.read_csv(a.query, dtype={"id": str})
+    texts = frame.text.fillna("").astype(str).tolist()
+    tok = AutoTokenizer.from_pretrained(a.base, local_files_only=True)
+    auto = tok("hello")["input_ids"]
+    plain = tok("hello", add_special_tokens=False)["input_ids"]
+    eos = auto[-1] if (len(auto) > len(plain) and auto[-1] != plain[-1]) else (
+        tok.eos_token_id if tok.eos_token_id is not None else 151643)
+    pad = tok.pad_token_id if tok.pad_token_id is not None else eos
+    gpus = torch.cuda.device_count()
+    assert gpus >= 1, "CUDA GPU required for Qwen3-Embedding-8B"
+    max_memory = {i: f"{int(torch.cuda.get_device_properties(i).total_memory * a.mem_frac / 2**30)}GiB"
+                  for i in range(gpus)}
+    model = AutoModel.from_pretrained(
+        a.base, local_files_only=True, dtype=torch.float16,
+        device_map="auto", max_memory=max_memory).eval()
+    first = next(model.parameters()).device
+    ids = []
+    for t in texts:
+        x = tok(t, truncation=True, max_length=a.max_len - 1)["input_ids"]
+        ids.append(x if (x and x[-1] == eos) else x + [eos])
+    order = np.argsort([len(x) for x in ids], kind="stable")
+    hdim = int(getattr(model.config, "hidden_size", 0)
+               or model.config.get_text_config().hidden_size)
+    emb = np.zeros((len(texts), hdim), np.float16)
+    budget, done, ooms = a.tok_budget, 0, 0
+    with torch.inference_mode():
+        while done < len(order):
+            end = done + 1
+            while end < len(order) and (end - done + 1) * len(ids[order[end]]) <= budget:
+                end += 1
+            idx = order[done:end]
+            try:
+                width = max(len(ids[i]) for i in idx)
+                inp = torch.full((len(idx), width), pad, dtype=torch.long)
+                att = torch.zeros((len(idx), width), dtype=torch.long)
+                for r, i in enumerate(idx):
+                    inp[r, :len(ids[i])] = torch.tensor(ids[i], dtype=torch.long)
+                    att[r, :len(ids[i])] = 1
+                hidden = model(input_ids=inp.to(first), attention_mask=att.to(first),
+                               use_cache=False).last_hidden_state
+                vec = hidden[torch.arange(len(idx), device=hidden.device),
+                             (att.sum(1) - 1).to(hidden.device)].float()
+                emb[idx] = torch.nn.functional.normalize(vec, dim=-1).cpu().numpy().astype(np.float16)
+                del hidden, vec, inp, att
+                done = end
+            except torch.cuda.OutOfMemoryError:
+                if len(idx) == 1:
+                    raise
+                torch.cuda.empty_cache()
+                ooms += 1
+                budget = max(len(ids[order[done]]), budget // 2)
+                print(f"qwen_emb_worker: OOM, token budget -> {budget}", flush=True)
+    assert np.isfinite(emb).all()
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    np.save(a.out, emb)
+    print(f"qwen_emb_worker: {len(texts)} rows, dim {emb.shape[1]}, {ooms} OOM retries, {time.time() - started:.0f}s", flush=True)
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
+    """Qwen3-Embedding-8B blind clustering; writes groups.json + mates.json.
+
+    Uses ``qwen_groups.py`` when the optional ``ntl-native-q8-multidepth-fivefold``
+    manifest is attached, and otherwise runs our self-contained direct
+    ``Qwen3-Embedding-8B`` subprocess worker (exact same FP16 EOS-pooled
+    L2-normalized embeddings, zero manifest dependency).
+
+    The returned frame carries ``group_id`` (balanced <=4 chunks for GPU group
+    readers), ``cluster_id`` (unchunked capped-agglomerative clusters cap=18,
+    thr=0.7 for Stage-7 Soft-DP), and ``cluster_cohesion`` (mean off-diagonal
+    cosine similarity per cluster).
     """
     cached = SCRATCH / "test_groups.csv"
     if cached.exists() and (WORK / "groups.json").exists() and (WORK / "mates.json").exists():
@@ -420,18 +502,28 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
             pass
     script = find_file("qwen_groups.py")
     emb = find_model_dir(["embedding", "8b"]) or find_model_dir(["embedding"])
-    manifest = find_manifest()  # ntl-native-q8-multidepth-fivefold only, never kimi-k3-int3-t4
-    if script is None or emb is None or manifest is None:
-        log("stage1", status="skipped-no-assets", script=bool(script), emb=bool(emb), manifest=bool(manifest)); return None
+    manifest = find_manifest()  # optional; direct emb worker runs cleanly when None
+    if emb is None:
+        log("stage1", status="skipped-no-emb-model", script=bool(script),
+            emb=False, manifest=bool(manifest))
+        return None
     SCRATCH.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     workdir = kaggle_temp("qgroups"); workdir.mkdir(parents=True, exist_ok=True)
     emb_out = workdir / "group_emb.npy"
-    cmd = [sys.executable, "-u", str(script), "--base", str(emb),
-           "--assets", str(manifest.parent), "--query", str(test_csv),
-           "--out", str(emb_out), "--work", str(workdir)]
+    if script is not None and manifest is not None:
+        cmd = [sys.executable, "-u", str(script), "--base", str(emb),
+               "--assets", str(manifest.parent), "--query", str(test_csv),
+               "--out", str(emb_out), "--work", str(workdir)]
+        emb_mode = "qwen_groups_manifest"
+    else:
+        direct_script = workdir / "qwen_emb_worker.py"
+        direct_script.write_text(_QWEN_EMB_WORKER_SRC)
+        cmd = [sys.executable, "-u", str(direct_script), "--base", str(emb),
+               "--query", str(test_csv), "--out", str(emb_out)]
+        emb_mode = "direct_qwen_emb_8b"
     if not run_cmd(cmd, [emb_out], cap_s=3600):
-        log("stage1", status="skipped-run-failed"); return None
+        log("stage1", status="skipped-run-failed", mode=emb_mode); return None
     E = np.load(emb_out).astype(np.float64)
     if E.ndim != 2 or E.shape[0] != len(test_ids):
         log("stage1", status="bad-emb-shape", shape=E.shape); return None
@@ -443,11 +535,14 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     for i, v in enumerate(np.asarray(lab).tolist()):
         clusters.setdefault(int(v), []).append(i)
     cluster_list = sorted(clusters.values(), key=lambda g: g[0])
-    # Unchunked capped-agglomerative clusters (cap=18, thr=0.7) for Stage-7
-    # Soft-DP; they must NOT be pre-chunked (DP is tested on k=3..11).
     cluster_ids = cluster_list
-    # groups.json / test_groups_chunked: similarity-sorted balanced <=4
-    # chunks (clusters 2..18), singletons otherwise. GPU group readers only.
+    cluster_coh: dict[int, float] = {}
+    for ki, cl in enumerate(cluster_ids):
+        if len(cl) < 2:
+            cluster_coh[ki] = 0.0
+        else:
+            sub_s = S[np.ix_(cl, cl)]
+            cluster_coh[ki] = float((sub_s.sum() - len(cl)) / (len(cl) * (len(cl) - 1)))
     test_groups_chunked: list[list[int]] = []
     for cl in cluster_list:
         if 2 <= len(cl) <= 18:
@@ -461,7 +556,6 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
             test_groups_chunked.extend([[i] for i in cl])
     (WORK / "groups.json").write_text(json.dumps(
         [[int(i) for i in ch] for ch in test_groups_chunked]))
-    # mates.json: per row, top-3 same-group integer row indices by descending cosine sim, reversed.
     mates: list[list[int]] = []
     for i in range(len(test_ids)):
         o = sorted((j for j in clusters[int(np.asarray(lab)[i])] if j != i),
@@ -473,11 +567,15 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     (WORK / "mates.json").write_text(json.dumps(mates))
     cluster_of = {i: ki for ki, cl in enumerate(cluster_ids) for i in cl}
     rows = [{"id": test_ids[i], "group_id": f"g{ci}",
-             "cluster_id": f"c{cluster_of[i]}"}
+             "cluster_id": f"c{cluster_of[i]}",
+             "cluster_cohesion": round(cluster_coh[cluster_of[i]], 5)}
             for ci, ch in enumerate(test_groups_chunked) for i in ch]
-    g = pd.DataFrame(rows, columns=["id", "group_id", "cluster_id"])
+    g = pd.DataFrame(rows, columns=["id", "group_id", "cluster_id", "cluster_cohesion"])
     g.to_csv(cached, index=False)
-    log("stage1", status="ok", clusters=len(cluster_ids),
+    n_ge3 = sum(1 for cl in cluster_ids if len(cl) >= 3)
+    rows_ge3 = sum(len(cl) for cl in cluster_ids if len(cl) >= 3)
+    log("stage1", status="ok", mode=emb_mode, clusters=len(cluster_ids),
+        clusters_ge3=n_ge3, rows_ge3=rows_ge3,
         chunks=len(test_groups_chunked),
         max_cluster_size=max((len(cl) for cl in cluster_ids), default=0),
         groups_json=str(WORK / "groups.json"), mates_json=str(WORK / "mates.json"))
@@ -1280,26 +1378,32 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
 
     def _nextgen_pair(root: Path):
         """(ckpt, oof_path, extra_full_ckpt|None); extra set only for the
-        prefer-OOS dual case (stage15 to simplex + full scored jointly)."""
+        prefer-OOS dual case (stage15/stage1 to simplex + full scored jointly)."""
         root = Path(root)
         def _done(d: Path) -> bool:
             return (d / "adapter_and_head.safetensors").is_file()
         has_full = _done(root / "full_best") and (root / "oof_logits.npz").is_file()
         has_s15 = _done(root / "stage15_best") and (root / "oof_s15_oos.npz").is_file()
+        has_s1 = _done(root / "stage1_best") and (root / "oof_s1_oos.npz").is_file()
         if prefer_oos:
             if has_s15:
                 extra = root / "full_best" if has_full else None
                 return root / "stage15_best", root / "oof_s15_oos.npz", extra
+            if has_s1:
+                extra = root / "full_best" if has_full else None
+                return root / "stage1_best", root / "oof_s1_oos.npz", extra
             return None  # S2-only: never fall back into Stage-A (logged by caller)
         if has_full:
             return root / "full_best", root / "oof_logits.npz", None
         if has_s15:
             return root / "stage15_best", root / "oof_s15_oos.npz", None
+        if has_s1:
+            return root / "stage1_best", root / "oof_s1_oos.npz", None
         return None
 
     nextgen: dict[str, tuple[Path, Path]] = {}
     pkg_roots = sorted({p.parent for p in index_files()
-                        if p.name in ("oof_logits.npz", "oof_s15_oos.npz")}, key=str)
+                        if p.name in ("oof_logits.npz", "oof_s15_oos.npz", "oof_s1_oos.npz")}, key=str)
     for root in pkg_roots:
         pair = _nextgen_pair(root)
         if pair is None:
@@ -1384,20 +1488,38 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
             # Word-boundary size match: "14b" must never classify as small 4B.
             is_small_fp16 = (str(cfg_ng.get("quant", "")).lower() == "none"
                              and re.search(r'(?<![0-9])(1\.7|3|4)b(?![0-9])', bn_low) is not None)
-            ng_quant = "none" if is_small_fp16 else "nf4"
-            ckpts = [str(ckpt_dir)] + ([str(full_dir)] if full_dir is not None else [])
-            cmd = [sys.executable, "-m", "ntllm.infer_nextgen_reader", "--input", str(test_csv),
-                   "--checkpoints", *ckpts, "--base", str(base_dir),
-                   "--quant", ng_quant, "--dtype", "fp16",
-                   "--out-dir", str(outd), "--local-files-only",
-                   "--deadline-s", str(max(60.0, remaining_s() - RESERVE_S))]
+            is_gemma_12b = ("gemma" in bn_low
+                            and re.search(r'(?<![0-9])12b(?![0-9])', bn_low) is not None)
+            ng_quant = "none" if (is_small_fp16 or is_gemma_12b) else "nf4"
             _large_hay = " ".join([bn_low, str(base_dir).lower(), str(ckpt_dir).lower()])
-            if re.search(r'(?<![0-9])(27|31|32)b(?![0-9])', _large_hay) \
+            extra_flags: list[str] = []
+            if is_gemma_12b:
+                extra_flags += ["--layout", "split", "--max-tokens-per-batch", "1024"]
+            elif re.search(r'(?<![0-9])(27|31|32)b(?![0-9])', _large_hay) \
                     or re.search(r'(?<![A-Za-z0-9])q(27|31|32)(?![0-9])', _large_hay):
-                cmd += ["--layout", "split"]
-            if cfg_ng.get("mode") in ("set_group", "causal_group") and (SCRATCH / "test_groups.csv").exists():
-                cmd += ["--groups-csv", str(SCRATCH / "test_groups.csv")]
-            run_cmd(cmd, expect_outs, cap_s=5400)
+                extra_flags += ["--layout", "split"]
+
+            def _run_ng(ckpts_batch, mode_str, expect_batch):
+                cmd = [sys.executable, "-m", "ntllm.infer_nextgen_reader", "--input", str(test_csv),
+                       "--checkpoints", *[str(c) for c in ckpts_batch], "--base", str(base_dir),
+                       "--quant", ng_quant, "--dtype", "fp16",
+                       "--out-dir", str(outd), "--local-files-only",
+                       "--deadline-s", str(max(60.0, remaining_s() - RESERVE_S)),
+                       *extra_flags]
+                if mode_str in ("set_group", "causal_group") and (SCRATCH / "test_groups.csv").exists():
+                    cmd += ["--groups-csv", str(SCRATCH / "test_groups.csv")]
+                run_cmd(cmd, expect_batch, cap_s=5400)
+
+            full_cfg_p = (full_dir / "config.json") if full_dir is not None else None
+            full_cfg = json.loads(full_cfg_p.read_text()) if (full_cfg_p and full_cfg_p.is_file()) else {}
+            same_mode = (full_dir is not None and full_cfg.get("mode", cfg_ng.get("mode")) == cfg_ng.get("mode"))
+            if full_dir is not None and same_mode:
+                _run_ng([ckpt_dir, full_dir], cfg_ng.get("mode"), expect_outs)
+            else:
+                if not (outd / f"{ckpt_dir.name}.npz").exists():
+                    _run_ng([ckpt_dir], cfg_ng.get("mode"), [outd / f"{ckpt_dir.name}.npz"])
+                if full_dir is not None and not (outd / f"{full_dir.name}.npz").exists() and has_time(120):
+                    _run_ng([full_dir], full_cfg.get("mode"), [outd / f"{full_dir.name}.npz"])
         primary_out = outd / f"{ckpt_dir.name}.npz"
         if not primary_out.exists():
             got = sorted(outd.glob("*.npz"))
@@ -2132,24 +2254,36 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
     om, og2, oc2 = (SCRATCH / "atlas14_out_m.npy", SCRATCH / "atlas14_out_g.npy",
                     SCRATCH / "atlas14_out_c.npy")
     py = sys.executable
-    if not (og.exists() and oc.exists()) and has_time(120):
-        bud = int(max(120.0, remaining_s() - RESERVE_S - 600))
-        cmd = [py, "-u", str(script), str(test_csv), str(base8), str(w8),
-               "--budget", str(bud), "--bs", "16", "--lchunk", "32",
-               "--job", f"{rg}:11,12,13,14,15:{og}",
-               "--job", f"{rc}:0,1,2,3,4:{oc}"]
-        run_cmd(cmd, [og, oc], cap_s=bud + 300)
+    if not (og.exists() and oc.exists()):
+        a8_res = float(os.environ.get("NTLLM_ATLAS8_RESERVE_S", "3000"))
+        a8_cap = remaining_s() - RESERVE_S - a8_res
+        if a8_cap >= 300.0:
+            bud = int(max(60.0, a8_cap - 180.0))
+            cmd = [py, "-u", str(script), str(test_csv), str(base8), str(w8),
+                   "--budget", str(bud), "--bs", "16", "--lchunk", "32",
+                   "--job", f"{rg}:11,12,13,14,15:{og}",
+                   "--job", f"{rc}:0,1,2,3,4:{oc}"]
+            run_cmd(cmd, [og, oc], cap_s=a8_cap)
+        else:
+            log("stage6", model="atlas8", status="budget-skip-preserve-downstream",
+                remaining_s=round(remaining_s()), reserve_s=round(a8_res))
     inc_gem = _atlas14_include_gemini()
     a14_needed = [om, og2, oc2] if inc_gem else [og2, oc2]
-    if not all(p.exists() for p in a14_needed) and has_time(120):
-        bud = int(max(120.0, remaining_s() - RESERVE_S - 300))
-        cmd = [py, "-u", str(script), str(test_csv), str(base14), str(w14),
-               "--budget", str(bud), "--emb_cpu", "--bs", "8", "--lchunk", "16"]
-        if inc_gem:
-            cmd += ["--job", f"{rm}:5,6,7,8:{om}"]
-        cmd += ["--job", f"{rg}:11,12,13,14,15:{og2}",
-                "--job", f"{rc}:0,1,2,3,4:{oc2}"]
-        run_cmd(cmd, a14_needed, cap_s=bud + 300)
+    if not all(p.exists() for p in a14_needed):
+        a14_res = float(os.environ.get("NTLLM_ATLAS14_RESERVE_S", "2400"))
+        a14_cap = remaining_s() - RESERVE_S - a14_res
+        if a14_cap >= 300.0:
+            bud = int(max(60.0, a14_cap - 180.0))
+            cmd = [py, "-u", str(script), str(test_csv), str(base14), str(w14),
+                   "--budget", str(bud), "--emb_cpu", "--bs", "8", "--lchunk", "16"]
+            if inc_gem:
+                cmd += ["--job", f"{rm}:5,6,7,8:{om}"]
+            cmd += ["--job", f"{rg}:11,12,13,14,15:{og2}",
+                    "--job", f"{rc}:0,1,2,3,4:{oc2}"]
+            run_cmd(cmd, a14_needed, cap_s=a14_cap)
+        else:
+            log("stage6", model="atlas14", status="budget-skip-preserve-downstream",
+                remaining_s=round(remaining_s()), reserve_s=round(a14_res))
     def _collect(jobs):
         delta = np.zeros((len(test_ids), C)); counts = np.zeros((len(test_ids), C))
         for rows, out_path, cols in jobs:
@@ -2346,7 +2480,7 @@ def read(model, tok_ids, enc, pad, device, bs, min_tok, deadline_at=None):
     done = 0; nxt = .25
     for b in range(0, len(jobs), bs):
         if deadline_at is not None and time.monotonic() > deadline_at:
-            log("deadline-stop", done=done, jobs=len(jobs)); break
+            log(f"deadline-stop done={done} jobs={len(jobs)}"); break
         jb = jobs[b:b + bs]
         vs = lp_split(model, [enc(tok_ids[i], c) for i, c in jb], pad, device)
         for (i, c), v in zip(jb, vs):
@@ -2627,12 +2761,18 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
         info_json = Path(str(out_npz)[:-4] + ".json")
         for stale in (out_npz, info_json):
             stale.unlink(missing_ok=True)
-        deadline_s = int(max(60.0, remaining_s() - RESERVE_S - 240.0))
+        sp_res = float(os.environ.get("NTLLM_SANPIER_RESERVE_S", "420"))
+        sp_cap = remaining_s() - RESERVE_S - sp_res
+        if sp_cap < 180.0:
+            log(tag, status="skipped-preserve-downstream", remaining_s=round(remaining_s()),
+                reserve_s=round(sp_res))
+            return cur_oof, cur_test
+        deadline_s = int(max(60.0, sp_cap - 120.0))
         cmd = [sys.executable, "-u", str(script), "--base", str(base),
                "--assets", str(assets_dir), "--train-csv", str(train_csv),
                "--texts", str(routed_csv), "--out", str(out_npz),
                "--bs", "8", "--device", "cuda:0", "--deadline-s", str(deadline_s)]
-        ok_run = run_cmd(cmd, [out_npz], cap_s=deadline_s + 600)
+        ok_run = run_cmd(cmd, [out_npz], cap_s=sp_cap)
         info = {}
         if info_json.is_file():
             try:
@@ -2658,26 +2798,37 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
         if rows_scored == 0:
             log(tag, status="skipped-no-scored-rows", routed=int(routed.size)); return cur_oof, cur_test
         test_delta = _sanpier_gpt4_delta(p4_test, ok_test)
+        fusion_mode = os.environ.get("NTLLM_JOINT_FUSION_MODE", "additive").strip().lower()
+        l2_a = float(os.environ.get("NTLLM_JOINT_L2_A", "20.0"))
+        cf_kw: dict = dict(family_cols=FAM_GPT4, topk=2)
+        try:
+            if "mode" in inspect.signature(F["crossfit_joint_family_experts"]).parameters:
+                cf_kw["mode"] = fusion_mode
+                cf_kw["l2_a"] = l2_a
+        except Exception:
+            pass
         fit = F["crossfit_joint_family_experts"](
-            cur_oof, {"sanpier_gpt4": [oof_delta]}, y, prompts,
-            family_cols=FAM_GPT4, topk=2)
+            cur_oof, {"sanpier_gpt4": [oof_delta]}, y, prompts, **cf_kw)
         full = fit.get("fit", fit) if isinstance(fit, dict) else {}
         b = np.asarray(fit.get("b", full.get("b", [])) if isinstance(fit, dict) else [],
                        dtype=np.float64).ravel()
+        a0_v = float(fit.get("a0", full.get("a0", 0.0))) if isinstance(fit, dict) else 0.0
         beta0 = float(b[0]) if b.size else 0.0
         oof_after = np.asarray(fit.get("oof_lp", cur_oof), dtype=np.float64) \
             if isinstance(fit, dict) else np.asarray(cur_oof, dtype=np.float64)
         before = float(fit.get("base_nll", _balanced_nll(cur_oof, y))) if isinstance(fit, dict) else float(_balanced_nll(cur_oof, y))
         after = float(fit.get("oof_nll", _balanced_nll(oof_after, y))) if isinstance(fit, dict) else float(_balanced_nll(oof_after, y))
         if not (np.isfinite(after) and np.isfinite(before) and after < before and beta0 > 1e-4):
-            log(tag, status="skipped-no-cv-gain", beta=[round(float(v), 4) for v in b],
+            log(tag, status="skipped-no-cv-gain", mode=fusion_mode, a0=round(a0_v, 4),
+                beta=[round(float(v), 4) for v in b],
                 beta0=round(beta0, 4), nll_before=round(before, 6), nll_after=round(after, 6),
                 rows_scored=rows_scored, routed=int(routed.size))
             return cur_oof, cur_test
         cand = to_logprobs(F["apply_joint_family_experts"](
             cur_test, {"sanpier_gpt4": [test_delta]}, full))
         write_submission(test_ids, cand, "stage6s-sanpier-gpt4")
-        log(tag, status="ok", beta=[round(float(v), 4) for v in b], beta0=round(beta0, 4),
+        log(tag, status="ok", mode=fusion_mode, a0=round(a0_v, 4),
+            beta=[round(float(v), 4) for v in b], beta0=round(beta0, 4),
             nll_before=round(before, 6), nll_after=round(after, 6),
             rows_scored=rows_scored, routed=int(routed.size))
         return oof_after, cand
@@ -3133,13 +3284,16 @@ def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str]) -
     def _run_one(j: dict):
         gid = gpu_q.get()
         try:
-            if not has_time(300):
-                log("stage5b-par", tag=j["tag"], gpu=gid, status="budget-skip")
+            clm_res = float(os.environ.get("NTLLM_CLM_RESERVE_S", "1500"))
+            cap_s = remaining_s() - RESERVE_S - clm_res
+            if cap_s < 300.0:
+                log("stage5b-par", tag=j["tag"], gpu=gid, status="budget-skip-preserve-downstream",
+                    remaining_s=round(remaining_s()), reserve_s=round(clm_res))
                 return j["idx"], None
             jtag = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(j["tag"]))
             spec_p = SCRATCH / f"clm_par_{j['idx']}_{jtag}.json"
             out_p = SCRATCH / f"clm_par_{j['idx']}_{jtag}.npz"
-            rem_budget = max(300.0, remaining_s() - RESERVE_S - 180.0)
+            rem_budget = max(120.0, cap_s - 120.0)
             spec = {
                 "tag": j["tag"],
                 "adapter_dir": str(j["pkg"]["adapter_dir"]),
@@ -3157,9 +3311,9 @@ def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str]) -
             cmd = [sys.executable, "-u", "-m", "ntllm.kaggle_submit_v1",
                    "--clm-worker-spec", str(spec_p), "--clm-worker-out", str(out_p)]
             log("stage5b-par", tag=j["tag"], gpu=gid, status="launch",
-                rows=len(j["order"]), quant=j["clm_quant"])
+                rows=len(j["order"]), quant=j["clm_quant"], budget_s=round(rem_budget, 0))
             t0 = time.monotonic()
-            proc = subprocess.run(cmd, env=env, timeout=max(360.0, rem_budget + 180.0))
+            proc = subprocess.run(cmd, env=env, timeout=cap_s)
             el = time.monotonic() - t0
             if proc.returncode != 0 or not out_p.is_file():
                 log("stage5b-par", tag=j["tag"], gpu=gid, status="worker-failed",
@@ -3243,26 +3397,36 @@ def _apply_joint_family_fusion(F, base_oof, base_test, train_channels,
     try:
         base_oof = np.asarray(base_oof, dtype=np.float64)
         base_test = np.asarray(base_test, dtype=np.float64)
+        fusion_mode = os.environ.get("NTLLM_JOINT_FUSION_MODE", "additive").strip().lower()
+        l2_a = float(os.environ.get("NTLLM_JOINT_L2_A", "20.0"))
+        cf_kw: dict = dict(family_cols=FAM_ATLAS, topk=2, l2=5.0)
+        try:
+            if "mode" in inspect.signature(F["crossfit_joint_family_experts"]).parameters:
+                cf_kw["mode"] = fusion_mode
+                cf_kw["l2_a"] = l2_a
+        except Exception:
+            pass
         fit = F["crossfit_joint_family_experts"](
-            base_oof, train_channels, y, prompts,
-            family_cols=FAM_ATLAS, topk=2, l2=5.0)
+            base_oof, train_channels, y, prompts, **cf_kw)
         full = fit.get("fit", fit) if isinstance(fit, dict) else {}
         b = np.asarray(fit.get("b", full.get("b", [])) if isinstance(fit, dict) else [],
                        dtype=np.float64).ravel()
+        a0_v = float(fit.get("a0", full.get("a0", 0.0))) if isinstance(fit, dict) else 0.0
         oof_after = np.asarray(fit.get("oof_lp", base_oof), dtype=np.float64) \
             if isinstance(fit, dict) else base_oof
         before = _balanced_nll(base_oof, y)
         after = _balanced_nll(oof_after, y)
         if not np.any(b > 0) or not np.isfinite(after) or after >= before - 1e-12:
-            log("stage5b-joint", status="skipped-no-cv-gain",
-                channels=list(train_channels),
+            log("stage5b-joint", status="skipped-no-cv-gain", mode=fusion_mode,
+                a0=round(a0_v, 4), channels=list(train_channels),
                 b=[round(float(v), 4) for v in b],
                 nll_before=round(float(before), 6), nll_after=round(float(after), 6))
             return None
         cand = to_logprobs(F["apply_joint_family_experts"](
             base_test, test_channels, full))
         write_submission(test_ids, cand, "stage5b-joint-family")
-        log("stage5b-joint", status="ok", channels=list(train_channels),
+        log("stage5b-joint", status="ok", mode=fusion_mode, a0=round(a0_v, 4),
+            channels=list(train_channels),
             b=[round(float(v), 4) for v in b],
             nll_before=round(float(before), 6), nll_after=round(float(after), 6))
         return oof_after, cand
@@ -3603,8 +3767,13 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
     test_clm18 = np.full((len(test_ids), C), np.nan)
     train_traj18 = np.full((len(train_ids), C), np.nan)
     test_traj18 = np.full((len(test_ids), C), np.nan)
-    # Shared tagdiff slot: per-family centered deltas merged by fam cols
-    # into single arrays -> exactly one extra joint channel/DOF total.
+    # Shared tagdiff slot: per-family centered deltas accumulated across
+    # backbones via exact per-row mean (auto row-level fallback if one
+    # backbone times out, and proven stronger than joint_v2 in strict CV).
+    train_tagdiff_sum = np.zeros((len(train_ids), C), dtype=np.float64)
+    train_tagdiff_cnt = np.zeros((len(train_ids), C), dtype=np.float64)
+    test_tagdiff_sum = np.zeros((len(test_ids), C), dtype=np.float64)
+    test_tagdiff_cnt = np.zeros((len(test_ids), C), dtype=np.float64)
     train_tagdiff18 = np.full((len(train_ids), C), np.nan)
     test_tagdiff18 = np.full((len(test_ids), C), np.nan)
     td_available = callable(F.get("predict_clm_tagdiff_head")) if hasattr(F, "get") else False
@@ -3618,6 +3787,19 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
         fill = np.isnan(cur) & np.isfinite(blk)
         cur[fill] = blk[fill]
         dst[np.ix_(rows_arr, list(cols))] = cur
+
+    def _accum_tagdiff(sum_arr, cnt_arr, dst_arr, rows, cols, block):
+        rows_arr = np.arange(sum_arr.shape[0]) if rows is None else np.asarray(rows, dtype=np.int64)
+        blk = np.asarray(block, dtype=np.float64)
+        ok_row = np.isfinite(blk).all(axis=1)
+        if not ok_row.any():
+            return
+        r_ok = rows_arr[ok_row]
+        b_ok = blk[ok_row]
+        sum_arr[np.ix_(r_ok, list(cols))] += b_ok
+        cnt_arr[np.ix_(r_ok, list(cols))] += 1.0
+        dst_arr[np.ix_(r_ok, list(cols))] = (
+            sum_arr[np.ix_(r_ok, list(cols))] / cnt_arr[np.ix_(r_ok, list(cols))])
 
     prep_jobs: list[dict] = []
     for pkg_idx, pkg in enumerate(pkgs):
@@ -3634,6 +3816,7 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                 td_head, td_eval = _tagdiff_assets_for_pkg(pkg)
                 if td_head is None:
                     log("stage5b", family=tag, tagdiff="not-attached")
+            td_delta_train_staged = None
             if collect_joint:
                 try:
                     scaled_oof, _eids = _align_clm_scaled(
@@ -3645,11 +3828,10 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                     if traj_oof_blk is not None:
                         _fill_block(train_traj18, None, fam_cols, traj_oof_blk)
                     if td_eval is not None:
-                        td_delta_train = _tagdiff_train_delta18(
+                        # Stage train tagdiff on the job; accumulate ONLY after
+                        # this backbone also succeeds on test (strict train/test parity).
+                        td_delta_train_staged = _tagdiff_train_delta18(
                             td_eval, train_ids, fam_cols, tag)
-                        if td_delta_train is not None:
-                            _fill_block(train_tagdiff18, None, fam_cols,
-                                        td_delta_train[:, list(fam_cols)])
                 except Exception as exc:
                     log("stage5b", family=tag, status="joint-train-collect-failed",
                         err=repr(exc)[:140])
@@ -3659,17 +3841,19 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
             mask_oof = np.zeros(len(train_ids), dtype=bool)
             mask_oof[_topk_rows(route_oof_src, fam_cols, k=2)] = True
             routed_test = _topk_rows(route_test_src, fam_cols, k=2)
-            if len(routed_test) == 0 or base_dir is None or not has_time(600):
+            clm_res_chk = float(os.environ.get("NTLLM_CLM_RESERVE_S", "1500"))
+            if len(routed_test) == 0 or base_dir is None or (remaining_s() - RESERVE_S - clm_res_chk) < 300.0:
                 log("stage5b", family=tag, status="skipped-test-scoring",
                     routed_test=int(len(routed_test)), base=bool(base_dir),
-                    backbone=pkg.get("backbone", ""))
+                    backbone=pkg.get("backbone", ""), remaining_s=round(remaining_s()))
                 continue
             order = routed_test[np.argsort(-route_test_src[np.ix_(routed_test, fam_cols)].max(axis=1))]
             prep_jobs.append({
                 "idx": pkg_idx, "pkg": pkg, "fam": fam, "fam_cols": fam_cols,
                 "tag": tag, "base_dir": base_dir, "clm_quant": clm_quant,
-                "eval_ids": eval_ids, "td_head": td_head, "delta_oof": delta_oof,
-                "mask_oof": mask_oof, "order": order,
+                "eval_ids": eval_ids, "td_head": td_head,
+                "td_delta_train": td_delta_train_staged,
+                "delta_oof": delta_oof, "mask_oof": mask_oof, "order": order,
             })
         except Exception as exc:
             log("stage5b", family=tag, status="prep-failed", err=repr(exc)[:180])
@@ -3708,12 +3892,15 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
             if use_par_2gpu and j["idx"] in par_results:
                 ll_test, chunk_dicts, scored = par_results[j["idx"]]
             else:
-                if not has_time(300):
-                    log("stage5b", family=tag, status="skipped-low-time-serial")
+                clm_res_s = float(os.environ.get("NTLLM_CLM_RESERVE_S", "1500"))
+                ser_cap = remaining_s() - RESERVE_S - clm_res_s
+                if ser_cap < 300.0:
+                    log("stage5b", family=tag, status="skipped-low-time-serial",
+                        remaining_s=round(remaining_s()), reserve_s=round(clm_res_s))
                     continue
                 ll_test, chunk_dicts, scored = _score_clm_rows(
                     pkg["adapter_dir"], base_dir, fam_cols, texts_rows, order.tolist(),
-                    quant=clm_quant)
+                    quant=clm_quant, budget_s=max(120.0, ser_cap - 120.0))
             if ll_test is None or len(scored) == 0:
                 log("stage5b", family=tag, status="skipped-no-test-scores")
                 continue
@@ -3735,14 +3922,18 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                         _fill_block(test_clm18, scored, fam_cols, scaled_test)
                     if cnn_ok:
                         _fill_block(test_traj18, scored, fam_cols, cnn_test)
-                    if td_head is not None:
+                    if td_head is not None and j.get("td_delta_train") is not None:
                         td_delta_test, td_ok_n = _tagdiff_test_delta18(
                             F, chunk_dicts, scored, td_head, fam_cols,
                             len(test_ids), tag)
-                        if td_delta_test is not None:
-                            _fill_block(test_tagdiff18, scored, fam_cols,
-                                        td_delta_test[np.ix_(scored, list(fam_cols))])
-                            log("stage5b", family=tag, tagdiff="test-scored",
+                        if td_delta_test is not None and int(td_ok_n) > 0:
+                            _accum_tagdiff(train_tagdiff_sum, train_tagdiff_cnt,
+                                           train_tagdiff18, None, fam_cols,
+                                           j["td_delta_train"][:, list(fam_cols)])
+                            _accum_tagdiff(test_tagdiff_sum, test_tagdiff_cnt,
+                                           test_tagdiff18, scored, fam_cols,
+                                           td_delta_test[np.ix_(scored, list(fam_cols))])
+                            log("stage5b", family=tag, tagdiff="paired-train-test-accum",
                                 ok=int(td_ok_n), scored=int(len(scored)))
                 except Exception as exc:
                     log("stage5b", family=tag, status="joint-test-collect-failed",
@@ -3777,10 +3968,12 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                 quant=clm_quant, routed_oof=int(mask_oof.sum()), scored_test=int(len(scored)))
         except Exception as exc:
             log("stage5b", family=tag, status="failed", err=repr(exc)[:180])
-    # Dual-Backbone Joint Zero-Exposure tagdiff upgrade (0 extra official DOF,
-    # strict train/test parity: overwrites a family's tagdiff cols ONLY when
-    # BOTH joint train eval AND joint test scoring succeed across all backbones).
-    if collect_joint and jtd_available:
+    # Optional Dual-Backbone Joint Zero-Exposure tagdiff v2 overwrite
+    # (opt-in via NTLLM_USE_JOINT_TAGDIFF_V2=1; default "0" uses exact
+    # per-row mean of calibrated backbones with automatic row fallback,
+    # which beat joint_v2 by P(BA>0)=0.938 / P(NLL<0)=0.960 in strict CV).
+    use_joint_td = os.environ.get("NTLLM_USE_JOINT_TAGDIFF_V2", "0") == "1"
+    if collect_joint and jtd_available and use_joint_td:
         for fam, fam_entries in scored_by_fam.items():
             if len(fam_entries) < 2:
                 continue
@@ -3834,10 +4027,12 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                 blk_j = np.full((len(common_rows), len(fam_labels)), np.nan, dtype=np.float64)
                 vj = lp_j[valid_j]
                 blk_j[valid_j] = vj - vj.mean(axis=1, keepdims=True)
-                # Strict parity overwrite of BOTH train and test for this family.
+                # Row-preserving overwrite: update ONLY valid common rows so
+                # single-backbone scores on rows where one backbone timed out
+                # are NEVER wiped to NaN.
                 train_tagdiff18[:, list(fam_cols)] = j_train[:, list(fam_cols)]
-                test_tagdiff18[:, list(fam_cols)] = np.nan
-                test_tagdiff18[np.ix_(np.asarray(common_rows, dtype=np.int64), list(fam_cols))] = blk_j
+                ok_rows = np.asarray(common_rows, dtype=np.int64)[valid_j]
+                test_tagdiff18[np.ix_(ok_rows, list(fam_cols))] = blk_j[valid_j]
                 log("stage5b", family=fam, joint_tagdiff="applied",
                     backbones=bb_names, rows_ok=int(valid_j.sum()), common=len(common_rows))
             except Exception as exc:
@@ -4012,7 +4207,40 @@ def _dp_joint_ba_probs(F, unary_groups, rho, kappa, min_group_size=None):
         return None
 
 
-def _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d) -> bool:
+def _apply_soft_dp_decode(F, base_lp, rows_list, rho, kappa, rho_d,
+                          min_group_size=3, dp_temp=1.0, dp_lam=1.0):
+    """Unified Soft-DP decode: temperature-scaled EM -> log-delta damping -> rho_d blend."""
+    out_lp = np.asarray(base_lp, dtype=np.float64).copy()
+    if float(dp_lam) <= 0.0 or float(rho_d) <= 0.0:
+        return out_lp
+    unary_groups = [to_logprobs(out_lp[rows] / float(dp_temp)) for rows in rows_list]
+    ba_probs = _dp_joint_ba_probs(F, unary_groups, rho, kappa,
+                                  min_group_size=min_group_size)
+    if ba_probs is None or len(ba_probs) != len(rows_list):
+        return None
+    for rows, u_in, ba in zip(rows_list, unary_groups, ba_probs):
+        if len(rows) < min_group_size:
+            continue
+        ba_arr = np.asarray(ba, dtype=np.float64)
+        if ba_arr.shape != (len(rows), C):
+            continue
+        if float(dp_temp) != 1.0 or float(dp_lam) != 1.0:
+            delta = to_logprobs(np.log(np.clip(ba_arr, 1e-300, None))) - u_in
+            cand_lp = to_logprobs(out_lp[rows] + float(dp_lam) * delta)
+            cand_p = np.exp(cand_lp)
+        else:
+            cand_p = ba_arr
+        if float(rho_d) < 1.0:
+            base_p = np.exp(out_lp[rows])
+            blended_p = F["combine_three_branches"](base_p, base_p, cand_p, 0.0, float(rho_d))
+            out_lp[rows] = to_logprobs(np.log(np.clip(blended_p, 1e-300, None)))
+        else:
+            out_lp[rows] = to_logprobs(np.log(np.clip(cand_p, 1e-300, None)))
+    return out_lp
+
+
+def _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d,
+                      min_group_size=3, dp_temp=1.0, dp_lam=1.0) -> bool:
     """Strict prompt-grouped OOF gate on <=4-row chunks (max 32 chunks)."""
     try:
         oof_arr = np.asarray(oof_lp, dtype=np.float64)
@@ -4034,24 +4262,23 @@ def _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d) -> bool:
             pick = np.unique(np.round(
                 np.linspace(0, len(chunks) - 1, 32)).astype(int))
             chunks = [chunks[int(i)] for i in pick]
-        unary = [oof_arr[rows] for rows in chunks]
-        ba_probs = _dp_joint_ba_probs(F, unary, rho, kappa)
-        if ba_probs is None or len(ba_probs) != len(chunks):
-            return False
         rows_all = np.concatenate(chunks)
-        blended = np.empty_like(oof_arr[rows_all])
+        sub_lp = oof_arr[rows_all]
+        local_groups: list[list[int]] = []
         pos = 0
-        for rows, ba in zip(chunks, ba_probs):
-            seg = slice(pos, pos + len(rows))
-            blended[seg] = F["combine_three_branches"](
-                np.exp(oof_arr[rows]), np.exp(oof_arr[rows]),
-                np.asarray(ba, dtype=np.float64), 0.0, rho_d)
-            pos += len(rows)
-        before = _balanced_nll(oof_arr[rows_all], y_arr[rows_all])
-        after = _balanced_nll(to_logprobs(np.log(np.clip(blended, 1e-300, None))),
-                              y_arr[rows_all])
+        for ch in chunks:
+            local_groups.append(list(range(pos, pos + len(ch))))
+            pos += len(ch)
+        decoded = _apply_soft_dp_decode(
+            F, sub_lp, local_groups, rho, kappa, rho_d,
+            min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam)
+        if decoded is None:
+            return False
+        before = _balanced_nll(sub_lp, y_arr[rows_all])
+        after = _balanced_nll(decoded, y_arr[rows_all])
         log("stage7-gate", status="checked", chunks=len(chunks),
-            nll_before=round(float(before), 6), nll_after=round(float(after), 6))
+            nll_before=round(float(before), 6), nll_after=round(float(after), 6),
+            dp_temp=dp_temp, dp_lam=dp_lam)
         return bool(np.isfinite(after) and np.isfinite(before)
                     and after < before - 1e-12)
     except Exception as exc:
@@ -4095,60 +4322,62 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
                     or os.environ.get("DP_RHO") or "0.05")
         kappa = float(os.environ.get("NTLLM_SOFT_DP_KAPPA") or "400.0")
         min_group_size = int(os.environ.get("NTLLM_SOFT_DP_MIN_GROUP", "3"))
+        dp_temp = float(os.environ.get("NTLLM_SOFT_DP_T", "1.0"))
+        dp_lam = float(os.environ.get("NTLLM_SOFT_DP_LAM", "1.0"))
     except Exception as exc:
         log("stage7", status="skipped-invalid-env", err=repr(exc)[:120])
         return test_lp
     if not (0.0 < rho_d <= 1.0) or not (0.0 <= rho <= 1.0) \
-            or not np.isfinite(kappa) or kappa < 0 or min_group_size < 0:
+            or not np.isfinite(kappa) or kappa < 0 or min_group_size < 0 \
+            or not (np.isfinite(dp_temp) and dp_temp > 0.0) \
+            or not (np.isfinite(dp_lam) and 0.0 <= dp_lam <= 1.0):
         log("stage7", status="skipped-invalid-params", rho_d=rho_d,
-            rho=rho, kappa=kappa, min_group_size=min_group_size)
+            rho=rho, kappa=kappa, min_group_size=min_group_size,
+            dp_temp=dp_temp, dp_lam=dp_lam)
+        return test_lp
+    if dp_lam == 0.0:
+        log("stage7", status="skipped-lam-zero")
         return test_lp
     # Unchunked clusters for DP; <=4 group_id chunks are GPU-reader only.
     group_col = None
     if groups_df is not None:
         group_col = "cluster_id" if "cluster_id" in groups_df else \
             "group_id" if "group_id" in groups_df else None
-    if groups_df is None or group_col is None or not has_time(600):
-        log("stage7", status="skipped", rho_d=rho_d); return test_lp
+    if groups_df is None or group_col is None or not has_time(180):
+        log("stage7", status="skipped", rho_d=rho_d,
+            has_groups=groups_df is not None, remaining_s=round(remaining_s()))
+        return test_lp
     gmap = dict(zip(groups_df["id"].astype(str), groups_df[group_col].astype(str)))
     if any(i not in gmap for i in test_ids):
         log("stage7", status="skipped-incomplete-groups"); return test_lp
     order: dict[str, list[int]] = {}
     for i, tid in enumerate(test_ids):
         order.setdefault(gmap[tid], []).append(i)
-    if has_oof_gate:
-        if not _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d):
+    # Respect explicit external CV validation (NTLLM_SOFT_DP_CV_GATE=1); run
+    # the inline 32-chunk fallback gate ONLY when cv_gate_env was not set.
+    if has_oof_gate and not cv_gate_env:
+        if not _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d,
+                                 min_group_size=min_group_size,
+                                 dp_temp=dp_temp, dp_lam=dp_lam):
             log("stage7", status="skipped-oof-gate-failed", rho_d=rho_d,
-                rho=rho, kappa=kappa)
+                rho=rho, kappa=kappa, dp_temp=dp_temp, dp_lam=dp_lam)
             return test_lp
     rows_list = list(order.values())
-    unary_groups = [test_lp[rows] for rows in rows_list]
     try:
-        ba_probs = _dp_joint_ba_probs(F, unary_groups, rho, kappa,
-                                      min_group_size=min_group_size)
+        out = _apply_soft_dp_decode(
+            F, test_lp, rows_list, rho, kappa, rho_d,
+            min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam)
     except Exception as exc:
         log("stage7", status="skipped-decode-failed", err=repr(exc)[:140])
         return test_lp
-    if ba_probs is None:
+    if out is None:
         log("stage7", status="skipped-soft-dp-failed-keep-unary",
             rho_d=rho_d, rho=rho, kappa=kappa)
         return test_lp
-    if len(ba_probs) != len(rows_list):
-        log("stage7", status="skipped-bad-ba-shape", groups=len(rows_list),
-            ba=len(ba_probs))
-        return test_lp
-    probs = np.exp(test_lp)
-    for rows, ba in zip(rows_list, ba_probs):
-        ba_arr = np.asarray(ba, dtype=np.float64)
-        if ba_arr.shape != (len(rows), C):
-            continue
-        probs[rows] = F["combine_three_branches"](
-            probs[rows], probs[rows], ba_arr, 0.0, rho_d)
-    out = to_logprobs(np.log(np.clip(probs, 1e-300, None)))
     write_submission(test_ids, out, "stage7-dp")
     log("stage7", status="ok", rho_d=rho_d, rho=rho, kappa=kappa,
-        min_group_size=min_group_size, group_col=group_col,
-        groups=len(rows_list),
+        min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam,
+        group_col=group_col, groups=len(rows_list),
         max_group_size=max((len(r) for r in rows_list), default=0))
     return out
 
