@@ -168,6 +168,7 @@ def ntllm_imports() -> dict:
         fit_orthogonal_stage2_residual,
         crossfit_multi_orthogonal_stage2_residual,
         apply_multi_orthogonal_stage2_residual,
+        fit_joint_family_experts,
         crossfit_joint_family_experts, apply_joint_family_experts)
     try:
         from ntllm.offset_fusion import (  # noqa: F401, E402
@@ -2738,22 +2739,169 @@ def _sanpier_gpt4_delta(p4, ok):
     return d
 
 
+def _sanpier_train_feats(path, target_ids):
+    """(feats [len(target_ids), D] aligned, ok) from sanpier train OOF .npz, or (None, None)."""
+    if path is None or not Path(path).exists():
+        return None, None
+    try:
+        with _load_npz(path) as z:
+            files = list(z.files)
+            if "feats" not in files:
+                return None, None
+            feats = np.asarray(z["feats"], dtype=np.float64)
+            ids = [_sanpier_id_str(x) for x in z["ids"].tolist()] if "ids" in files else None
+            ok_src = np.asarray(z["ok"]).astype(bool).ravel() if "ok" in files else None
+    except Exception as exc:
+        log("stage6s", status="train-feats-load-failed", file=Path(path).name, err=repr(exc)[:140])
+        return None, None
+    if feats.ndim != 2 or feats.shape[1] < 4:
+        return None, None
+    n = len(target_ids)
+    if ids is not None and len(ids) == feats.shape[0]:
+        pos = {v: i for i, v in enumerate(ids)}
+        if any(t not in pos for t in target_ids):
+            return None, None
+        idx = np.array([pos[t] for t in target_ids], dtype=np.int64)
+        X = feats[idx]
+        ok_al = ok_src[idx] if ok_src is not None and len(ok_src) == len(ids) else None
+    elif feats.shape[0] == n:
+        X = feats
+        ok_al = ok_src if ok_src is not None and len(ok_src) == n else None
+    else:
+        return None, None
+    ok = np.isfinite(X).all(axis=1)
+    if ok_al is not None:
+        ok = ok & np.asarray(ok_al, dtype=bool).ravel()
+    return X, ok
+
+
+def _sanpier_crossfit_p4_from_feats(feats, ok, y, prompts, C_reg: float = 0.03,
+                                    subset_idx=None, n_splits: int = 5):
+    """Strict global-prompt-grouped OOF p4 [N, 4] fit ONLY on GPT4 rows inside each train fold."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import GroupKFold
+    from sklearn.preprocessing import StandardScaler
+
+    n = len(y)
+    idx_sub = np.arange(n, dtype=np.int64) if subset_idx is None else np.asarray(subset_idx, dtype=np.int64)
+    p4_out = np.full((n, 4), np.nan, dtype=np.float64)
+    ok_out = np.zeros(n, dtype=bool)
+    p_sub = np.asarray(prompts).ravel()[idx_sub]
+    n_uniq = int(np.unique(p_sub).size)
+    if n_uniq < 2:
+        return p4_out, ok_out
+    k = int(min(int(n_splits), n_uniq))
+    g4_map = {int(c): j for j, c in enumerate(SANPIER_GPT4_COLS)}
+    is_g4 = np.isin(y, SANPIER_GPT4_COLS) & ok & np.isfinite(feats).all(axis=1)
+    gkf = GroupKFold(n_splits=k)
+    for tr_rel, va_rel in gkf.split(np.zeros(idx_sub.size), np.zeros(idx_sub.size), p_sub):
+        tr_g = idx_sub[tr_rel]
+        va_g = idx_sub[va_rel]
+        tr_g4 = tr_g[is_g4[tr_g]]
+        va_ok = va_g[ok[va_g] & np.isfinite(feats[va_g]).all(axis=1)]
+        if tr_g4.size < 8 or va_ok.size == 0:
+            continue
+        y_tr4 = np.array([g4_map[int(c)] for c in y[tr_g4]], dtype=np.int64)
+        if np.unique(y_tr4).size < 4:
+            continue
+        sc = StandardScaler().fit(feats[tr_g4])
+        clf = LogisticRegression(C=float(C_reg), max_iter=1000).fit(sc.transform(feats[tr_g4]), y_tr4)
+        p4_out[va_ok] = clf.predict_proba(sc.transform(feats[va_ok]))
+        ok_out[va_ok] = True
+    return p4_out, ok_out
+
+
+def _sanpier_fit_nested_and_deploy(F, cur_oof, feats, ok, y, prompts, C_reg: float,
+                                   fusion_mode: str, l2_a: float,
+                                   extra_train_channels: dict | None = None):
+    """Leak-free nested 5x4-fold outer OOF gate + global 5-fold deploy fit for GPT4 sublayer.
+
+    Never uses in-sample train.csv `p_full`. Outer fold k evaluates strictly using
+    inner 4-fold OOF inside tr_k to fit (a4_k, b_k) and a tr_k-only GPT4 head
+    on va_k. Any extra zero-exposure GPT4 classlm_v2 channels enter jointly in the
+    same GPT4 sublayer (3-DOF when 1 v2 channel joins sanpier). Deploy fit uses
+    the global 5-fold OOF p4 on all rows.
+    """
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import GroupKFold
+    from sklearn.preprocessing import StandardScaler
+
+    n = len(y)
+    p_arr = np.asarray(prompts).ravel()
+    k_out = int(min(5, np.unique(p_arr).size))
+    g4_map = {int(c): j for j, c in enumerate(SANPIER_GPT4_COLS)}
+    is_g4 = np.isin(y, SANPIER_GPT4_COLS) & ok & np.isfinite(feats).all(axis=1)
+    fit_kw: dict = dict(family_cols=FAM_GPT4, topk=2, l2=5.0)
+    try:
+        if "mode" in inspect.signature(F["fit_joint_family_experts"]).parameters:
+            fit_kw["mode"] = fusion_mode
+            fit_kw["l2_a"] = l2_a
+    except Exception:
+        pass
+    extra_tr = extra_train_channels or {}
+
+    def _slice_extra(idx):
+        return {k: [arr[idx] for arr in vs] for k, vs in extra_tr.items()}
+
+    # 1) Strict nested 5x4-fold outer OOF (zero leakage from va_k into tr_k head or fusion!)
+    oof_nested = np.asarray(cur_oof, dtype=np.float64).copy()
+    p4_global = np.full((n, 4), np.nan, dtype=np.float64)
+    ok_global = np.zeros(n, dtype=bool)
+    gkf = GroupKFold(n_splits=k_out)
+    for tr_i, va_i in gkf.split(np.zeros(n), np.zeros(n), p_arr):
+        tr_g4 = tr_i[is_g4[tr_i]]
+        va_ok = va_i[ok[va_i] & np.isfinite(feats[va_i]).all(axis=1)]
+        if tr_g4.size < 12 or va_ok.size == 0:
+            continue
+        y_tr4 = np.array([g4_map[int(c)] for c in y[tr_g4]], dtype=np.int64)
+        if np.unique(y_tr4).size < 4:
+            continue
+        sc_o = StandardScaler().fit(feats[tr_g4])
+        clf_o = LogisticRegression(C=float(C_reg), max_iter=1000).fit(sc_o.transform(feats[tr_g4]), y_tr4)
+        p4_va = np.full((len(va_i), 4), np.nan, dtype=np.float64)
+        ok_va = np.zeros(len(va_i), dtype=bool)
+        va_pos = np.isin(va_i, va_ok)
+        if va_pos.any():
+            probs_va = clf_o.predict_proba(sc_o.transform(feats[va_i[va_pos]]))
+            p4_va[va_pos] = probs_va
+            ok_va[va_pos] = True
+            p4_global[va_i[va_pos]] = probs_va
+            ok_global[va_i[va_pos]] = True
+        p4_in, ok_in = _sanpier_crossfit_p4_from_feats(
+            feats, ok, y, p_arr, C_reg=C_reg, subset_idx=tr_i, n_splits=max(2, k_out - 1))
+        d_tr = _sanpier_gpt4_delta(p4_in[tr_i], ok_in[tr_i])
+        ch_tr = {"sanpier_gpt4": [d_tr], **_slice_extra(tr_i)}
+        fit_k = F["fit_joint_family_experts"](
+            cur_oof[tr_i], ch_tr, y[tr_i], p_arr[tr_i], **fit_kw)
+        d_va = _sanpier_gpt4_delta(p4_va, ok_va)
+        ch_va = {"sanpier_gpt4": [d_va], **_slice_extra(va_i)}
+        oof_nested[va_i] = to_logprobs(
+            F["apply_joint_family_experts"](cur_oof[va_i], ch_va, fit_k))
+
+    # 2) Deploy fit using global 5-fold leak-free OOF p4 across all rows
+    d_global = _sanpier_gpt4_delta(p4_global, ok_global)
+    ch_full = {"sanpier_gpt4": [d_global], **extra_tr}
+    full_fit = F["fit_joint_family_experts"](
+        cur_oof, ch_full, y, p_arr, **fit_kw)
+    return oof_nested, full_fit
+
+
 def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts,
                          cur_oof, cur_test):
-    """Optional 1-DOF sanpier GPT4 sub-family offset on the pre-DP base.
+    """Optional Sanpier GPT4 sub-family offset on the pre-DP base (strict nested OOF).
 
     Scores only topk=2 GPT4-routed test rows with the exact public
-    class-tagged LM in a subprocess worker (VRAM freed on exit), fits
-    crossfit_joint_family_experts on the attached Pure-OOS train p_full,
-    and applies/checkpoints only on a strict cross-fitted NLL gain with
-    beta[0] > 1e-4. Any missing asset/time is a loud no-op.
+    class-tagged LM in a subprocess worker (VRAM freed on exit). On train.csv,
+    NEVER uses in-sample `p_full`: fits strict nested 5x4-fold global-prompt-grouped
+    OOF from `feats` (matching the exact head regularization C=0.03) for the CV
+    gate and global 5-fold OOF for final test-deploy (a4, b_sp) calibration.
     """
     tag = "stage6s"
     if cur_oof is None or cur_test is None:
         log(tag, status="skipped-no-base"); return cur_oof, cur_test
     if not has_time(420):
         log(tag, status="skipped-low-time", remaining_s=round(remaining_s())); return cur_oof, cur_test
-    if not all(k in F for k in ("crossfit_joint_family_experts",
+    if not all(k in F for k in ("fit_joint_family_experts", "crossfit_joint_family_experts",
                                 "apply_joint_family_experts", "family_topk_mask")):
         log(tag, status="skipped-no-joint-fitters"); return cur_oof, cur_test
     try:
@@ -2797,10 +2945,12 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
         routed = np.flatnonzero(mask[:, 0]).astype(np.int64) if mask.ndim == 2 else np.empty(0, np.int64)
         if routed.size == 0:
             log(tag, status="skipped-no-gpt4-routed-rows"); return cur_oof, cur_test
-        p4_train, ok_train = _sanpier_p4(oof_p, train_ids)
-        if p4_train is None:
-            log(tag, status="skipped-bad-train-oof"); return cur_oof, cur_test
-        oof_delta = _sanpier_gpt4_delta(p4_train, ok_train)
+        feats_train, ok_feats = _sanpier_train_feats(oof_p, train_ids)
+        if feats_train is None or int(ok_feats.sum()) < 50:
+            log(tag, status="skipped-no-leakfree-train-feats",
+                note="refusing in-sample p_full fallback for anti-overfit purity")
+            return cur_oof, cur_test
+        c_reg = float(head_cfg.get("C", 0.03))
         SCRATCH.mkdir(parents=True, exist_ok=True)
         frame = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
         by_id = dict(zip(frame["id"].astype(str), frame["text"].astype(str)))
@@ -2851,37 +3001,60 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
         if rows_scored == 0:
             log(tag, status="skipped-no-scored-rows", routed=int(routed.size)); return cur_oof, cur_test
         test_delta = _sanpier_gpt4_delta(p4_test, ok_test)
+        # Optionally score & jointly fuse any attached standalone 4-class GPT4 classlm_v2 packages!
+        extra_tr_ch: dict = {}
+        extra_te_ch: dict = {}
+        gpt4_v2_pkgs = _discover_gpt4_clm_v2_packages()
+        if gpt4_v2_pkgs and F.get("predict_clm_tagdiff_head") is not None and has_time(300):
+            texts_all = [by_id.get(i, "") for i in test_ids]
+            g4_order = routed[np.argsort(-cur_test[routed][:, SANPIER_GPT4_COLS].max(axis=1))]
+            v2_tr_list, v2_te_list = [], []
+            for gpkg in gpt4_v2_pkgs:
+                bdir, qmode = _resolve_clm_base_and_quant(gpkg["backbone"], gpkg["tag"])
+                if bdir is None:
+                    log(tag, gpt4_v2=gpkg["tag"], status="skipped-no-base"); continue
+                tr_d18 = _tagdiff_train_delta18(gpkg["eval_path"], train_ids, SANPIER_GPT4_COLS, gpkg["tag"])
+                if tr_d18 is None:
+                    continue
+                rem_b = max(120.0, remaining_s() - RESERVE_S - sp_res)
+                if rem_b < 180.0:
+                    log(tag, gpt4_v2=gpkg["tag"], status="skipped-low-time"); break
+                _ll, _chks, _sc = _score_clm_rows(
+                    gpkg["adapter_dir"], bdir, SANPIER_GPT4_COLS, texts_all,
+                    g4_order.tolist(), quant=qmode, budget_s=rem_b)
+                if _ll is None or not _sc:
+                    continue
+                te_d18, n_ok_v2 = _tagdiff_test_delta18(
+                    F, _chks, _sc, gpkg["head_path"], SANPIER_GPT4_COLS, len(test_ids), gpkg["tag"])
+                if te_d18 is not None and n_ok_v2 > 0:
+                    v2_tr_list.append(tr_d18); v2_te_list.append(te_d18)
+                    log(tag, gpt4_v2=gpkg["tag"], status="scored", rows_ok=n_ok_v2)
+            if v2_tr_list:
+                extra_tr_ch["gpt4_clm_v2"] = v2_tr_list
+                extra_te_ch["gpt4_clm_v2"] = v2_te_list
         fusion_mode = os.environ.get("NTLLM_JOINT_FUSION_MODE", "additive").strip().lower()
         l2_a = float(os.environ.get("NTLLM_JOINT_L2_A", "20.0"))
-        cf_kw: dict = dict(family_cols=FAM_GPT4, topk=2)
-        try:
-            if "mode" in inspect.signature(F["crossfit_joint_family_experts"]).parameters:
-                cf_kw["mode"] = fusion_mode
-                cf_kw["l2_a"] = l2_a
-        except Exception:
-            pass
-        fit = F["crossfit_joint_family_experts"](
-            cur_oof, {"sanpier_gpt4": [oof_delta]}, y, prompts, **cf_kw)
-        full = fit.get("fit", fit) if isinstance(fit, dict) else {}
-        b = np.asarray(fit.get("b", full.get("b", [])) if isinstance(fit, dict) else [],
+        oof_after, full = _sanpier_fit_nested_and_deploy(
+            F, cur_oof, feats_train, ok_feats, y, prompts, c_reg, fusion_mode, l2_a,
+            extra_train_channels=extra_tr_ch)
+        b = np.asarray(full.get("b", []) if isinstance(full, dict) else [],
                        dtype=np.float64).ravel()
-        a0_v = float(fit.get("a0", full.get("a0", 0.0))) if isinstance(fit, dict) else 0.0
+        a0_v = float(full.get("a0", 0.0)) if isinstance(full, dict) else 0.0
         beta0 = float(b[0]) if b.size else 0.0
-        oof_after = np.asarray(fit.get("oof_lp", cur_oof), dtype=np.float64) \
-            if isinstance(fit, dict) else np.asarray(cur_oof, dtype=np.float64)
-        before = float(fit.get("base_nll", _balanced_nll(cur_oof, y))) if isinstance(fit, dict) else float(_balanced_nll(cur_oof, y))
-        after = float(fit.get("oof_nll", _balanced_nll(oof_after, y))) if isinstance(fit, dict) else float(_balanced_nll(oof_after, y))
-        if not (np.isfinite(after) and np.isfinite(before) and after < before and beta0 > 1e-4):
-            log(tag, status="skipped-no-cv-gain", mode=fusion_mode, a0=round(a0_v, 4),
-                beta=[round(float(v), 4) for v in b],
+        before = float(_balanced_nll(cur_oof, y))
+        after = float(_balanced_nll(oof_after, y))
+        if not (np.isfinite(after) and np.isfinite(before) and after < before and (np.any(b > 1e-4))):
+            log(tag, status="skipped-no-cv-gain", mode=fusion_mode, nested_oof=True,
+                a0=round(a0_v, 4), beta=[round(float(v), 4) for v in b],
                 beta0=round(beta0, 4), nll_before=round(before, 6), nll_after=round(after, 6),
                 rows_scored=rows_scored, routed=int(routed.size))
             return cur_oof, cur_test
         cand = to_logprobs(F["apply_joint_family_experts"](
-            cur_test, {"sanpier_gpt4": [test_delta]}, full))
+            cur_test, {"sanpier_gpt4": [test_delta], **extra_te_ch}, full))
         write_submission(test_ids, cand, "stage6s-sanpier-gpt4")
-        log(tag, status="ok", mode=fusion_mode, a0=round(a0_v, 4),
-            beta=[round(float(v), 4) for v in b], beta0=round(beta0, 4),
+        log(tag, status="ok", mode=fusion_mode, nested_oof=True, c_reg=c_reg,
+            channels=["sanpier_gpt4", *list(extra_te_ch.keys())],
+            a0=round(a0_v, 4), beta=[round(float(v), 4) for v in b], beta0=round(beta0, 4),
             nll_before=round(before, 6), nll_after=round(after, 6),
             rows_scored=rows_scored, routed=int(routed.size))
         return oof_after, cand
@@ -2920,27 +3093,52 @@ def _clm_variant_and_ver(slug: str, prefix: str, fam: str) -> tuple[str, int]:
     return "-".join(keep), ver
 
 
+def _clm_pkg_meta(adapter_path: Path) -> tuple[str, list[str], bool]:
+    """Return (backbone_name, candidates, is_v2) from clm_v2_config.json or clm_config.json."""
+    adapter_dir = adapter_path.parent
+    is_v2 = (adapter_path.name == "clm_v2_adapter.safetensors")
+    cfg_p = adapter_dir / ("clm_v2_config.json" if is_v2 else "clm_config.json")
+    backbone_name = ""
+    candidates: list[str] = []
+    if cfg_p.is_file():
+        try:
+            raw = json.loads(cfg_p.read_text())
+            cfg = raw.get("config", raw) if isinstance(raw, dict) else {}
+            backbone_name = str(cfg.get("backbone_name") or raw.get("backbone_name") or "")
+            cand_raw = cfg.get("candidates") or raw.get("candidates") or []
+            candidates = [str(c) for c in cand_raw]
+        except Exception:
+            pass
+    return backbone_name, candidates, is_v2
+
+
 def _discover_clm_packages() -> list[dict]:
-    """Attached ntl-clm-{fam}* & ntl-clm17b-{fam}* packages (supports multi-backbone per family)."""
+    """Attached ntl-clm-{fam}* & ntl-classlm-v2* packages (supports v1 + v2 merged-LoRA & multi-backbone)."""
     pkgs = []
     seen_dirs: set[str] = set()
+    adapter_names = ("clm_v2_adapter.safetensors", "clm_adapter.safetensors")
+    all_adapters = [p for p in index_files() if p.name in adapter_names]
     for fam in ("gemini", "claude", "gpt"):
+        want_set = set(LABELS[c] for c in CLM_FAMILIES[fam])
         for prefix in ("ntl-clm", "ntl-clm17b"):
             # Match ntl-clm-{fam}[-<variant>][-vN]-dec2026
             pat = re.compile(rf"{re.escape(prefix)}-{fam}(?:-[a-z0-9]+)*-dec2026")
-            by_variant: dict[str, list[tuple[int, str, Path]]] = {}
-            for p in index_files():
-                if p.name != "clm_adapter.safetensors":
-                    continue
+            by_variant: dict[str, list[tuple[int, int, str, Path]]] = {}
+            for p in all_adapters:
                 m = pat.search(str(p).lower())
                 if not m:
                     continue
+                _, cands, is_v2 = _clm_pkg_meta(p)
+                if cands and set(cands) != want_set:
+                    # Exclude 4-class GPT4 packages from 5-class Stage-5b GPT channel
+                    continue
                 slug = m.group(0)
                 variant, ver = _clm_variant_and_ver(slug, prefix, fam)
-                by_variant.setdefault(variant, []).append((-ver, str(p), p))
+                by_variant.setdefault(variant, []).append((-ver, 0 if is_v2 else 1, str(p), p))
             for variant in sorted(by_variant):
-                cands = sorted(by_variant[variant], key=lambda item: (item[0], item[1]))
-                adapter_dir = cands[0][2].parent
+                cands_l = sorted(by_variant[variant], key=lambda item: (item[0], item[1], item[2]))
+                ad_file = cands_l[0][3]
+                adapter_dir = ad_file.parent
                 if str(adapter_dir) in seen_dirs:
                     continue
                 seen_dirs.add(str(adapter_dir))
@@ -2959,18 +3157,66 @@ def _discover_clm_packages() -> list[dict]:
                             if p.name == "oof.npz" and p.parent.name == "traj_cnn"
                             and matched_slug in str(p).lower()]
                     traj_dir = cand[0] if cand else None
-                backbone_name = ""
-                cfg_p = adapter_dir / "clm_config.json"
-                if cfg_p.is_file():
-                    try:
-                        backbone_name = str(json.loads(cfg_p.read_text()).get("config", {}).get("backbone_name", ""))
-                    except Exception:
-                        backbone_name = ""
+                backbone_name, _, is_v2 = _clm_pkg_meta(ad_file)
                 tag = f"{prefix}-{fam}" + (f"-{variant}" if variant else "")
                 pkgs.append({"family": fam, "tag": tag, "variant": variant,
-                             "matched_slug": matched_slug,
+                             "matched_slug": matched_slug, "is_v2": is_v2,
                              "adapter_dir": adapter_dir, "backbone": backbone_name,
                              "eval_npz": eval_npz, "traj_dir": traj_dir})
+    # Also discover bundled classlm_v2 datasets (e.g. ntl-classlm-v2-dec2026/<subdir>/clm_v2_adapter.safetensors)
+    for p in all_adapters:
+        if p.name != "clm_v2_adapter.safetensors":
+            continue
+        adapter_dir = p.parent
+        if str(adapter_dir) in seen_dirs:
+            continue
+        backbone_name, cands, _ = _clm_pkg_meta(p)
+        if not cands:
+            continue
+        cset = set(cands)
+        matched_fam = next((f for f in ("gemini", "claude", "gpt")
+                            if cset == set(LABELS[c] for c in CLM_FAMILIES[f])), None)
+        if matched_fam is None:
+            continue
+        seen_dirs.add(str(adapter_dir))
+        eval_npz = next((r / "eval_scores.npz" for r in (adapter_dir, adapter_dir.parent)
+                         if (r / "eval_scores.npz").is_file()), None)
+        rel_tag = f"classlm-v2-{matched_fam}-{adapter_dir.name}"
+        pkgs.append({"family": matched_fam, "tag": rel_tag, "variant": adapter_dir.name,
+                     "matched_slug": adapter_dir.name.lower(), "is_v2": True,
+                     "adapter_dir": adapter_dir, "backbone": backbone_name,
+                     "eval_npz": eval_npz, "traj_dir": None})
+    return pkgs
+
+
+def _discover_gpt4_clm_v2_packages() -> list[dict]:
+    """Discover standalone 4-class GPT4 classlm_v2 packages for the Stage-6s GPT4 sublayer."""
+    want = set(SANPIER_GPT4_CLASSES)
+    pkgs: list[dict] = []
+    seen: set[str] = set()
+    for p in index_files():
+        if p.name != "clm_v2_adapter.safetensors":
+            continue
+        ad_dir = p.parent
+        if str(ad_dir) in seen:
+            continue
+        backbone_name, cands, _ = _clm_pkg_meta(p)
+        if set(cands) != want:
+            continue
+        seen.add(str(ad_dir))
+        head_p = next((d / "tagdiff_head.json" for d in (ad_dir, ad_dir.parent)
+                       if (d / "tagdiff_head.json").is_file()), None)
+        eval_p = next((d / "tagdiff_zero_shot_eval.npz" for d in (ad_dir, ad_dir.parent)
+                       if (d / "tagdiff_zero_shot_eval.npz").is_file()), None)
+        if head_p is None or eval_p is None:
+            continue
+        pkgs.append({
+            "tag": f"classlm-v2-gpt4-{ad_dir.name}",
+            "adapter_dir": ad_dir,
+            "backbone": backbone_name,
+            "head_path": head_p,
+            "eval_path": eval_p,
+        })
     return pkgs
 
 
@@ -3195,21 +3441,31 @@ def _score_clm_rows(adapter_dir: Path, base_dir: Path, fam_cols, texts_rows, row
                     quant: str = "nf4", budget_s: float | None = None):
     """Chunked CLM scoring of routed test rows; returns (ll, chunk_dicts, scored_rows).
 
+    Supports both ``classlm_v2`` (merged 7-proj LoRA, ``clm_v2_adapter.safetensors``)
+    and legacy ``FamilyCLM`` (routed LoRA, ``clm_adapter.safetensors``).
     ``row_order`` is the priority order of global test row indices; scoring
     stops when the remaining global or per-job ``budget_s`` is low (unscored rows keep delta 0).
     """
     if quant == "nf4":
         prep_bnb()
-    from ntllm.train_family_clm import infer_scores, load_family_clm, tokenize_frame
     from transformers import AutoTokenizer
     import torch
     if not torch.cuda.is_available():
         log("stage5b", status="skipped-no-cuda"); return None, [], []
     device = "cuda:0"
     t_start_score = time.time()
-    model, config = load_family_clm(adapter_dir, device=device, dtype_name="float16",
-                                    backbone_name=str(base_dir), quant=quant,
-                                    local_files_only=True)
+    is_v2 = (Path(adapter_dir) / "clm_v2_adapter.safetensors").is_file()
+    if is_v2:
+        from ntllm.train_classlm_v2 import infer_classlm_v2_scores, load_classlm_v2
+        model, config = load_classlm_v2(
+            adapter_dir, backbone_name=str(base_dir), device=device,
+            dtype_name="float16", quant=quant, local_files_only=True,
+            merge=(quant == "none"), cpu_ple=("gemma" in str(base_dir).lower()))
+    else:
+        from ntllm.train_family_clm import infer_scores, load_family_clm, tokenize_frame
+        model, config = load_family_clm(adapter_dir, device=device, dtype_name="float16",
+                                        backbone_name=str(base_dir), quant=quant,
+                                        local_files_only=True)
     target_authors = [LABELS[c] for c in fam_cols]
     ll_parts, chunk_dicts, scored = [], [], []
     try:
@@ -3230,9 +3486,14 @@ def _score_clm_rows(adapter_dir: Path, base_dir: Path, fam_cols, texts_rows, row
             win_rows = sorted(list(row_order[ws:ws + win_n]),
                               key=lambda idx: len(texts_rows[int(idx)]))
             texts = [texts_rows[i] for i in win_rows]
-            tokens = tokenize_frame(tokenizer, texts, int(config.max_len),
-                                    int(tokenizer.eos_token_id))
-            res = infer_scores(model, tokens, list(range(len(tokens))), pad_id, device)
+            if is_v2:
+                res = infer_classlm_v2_scores(
+                    model, tokenizer, config, texts, device,
+                    infer_batch_size=int(getattr(config, "infer_batch_size", 8)))
+            else:
+                tokens = tokenize_frame(tokenizer, texts, int(config.max_len),
+                                        int(tokenizer.eos_token_id))
+                res = infer_scores(model, tokens, list(range(len(tokens))), pad_id, device)
             d = _clm_reorder_authors(res, list(config.candidates), target_authors)
             ll_parts.append(np.asarray(d["ll"], dtype=np.float64))
             chunk_dicts.append(d)
@@ -4342,10 +4603,35 @@ def _dp_geom_content_clusters(texts: list[str], cap: int = 18,
     return sorted(members.values(), key=lambda cl: cl[0])
 
 
+def _cluster_pigeonhole_risk(logp_group: np.ndarray) -> float:
+    """Zero-parameter pigeonhole excess r_G in [0, 1] for a candidate cluster.
+
+    In a true same-prompt cluster (<=1 passage per author), a closed family F
+    cannot legitimately produce >= |F| + 2 high-confidence passages. When it
+    does (e.g. a false topic-merged cluster of same-family singletons),
+    r_G -> 1, automatically excluding the cluster from Soft-DP EM and damping.
+    """
+    k = int(logp_group.shape[0])
+    if k < 6:
+        return 0.0
+    probs = np.exp(to_logprobs(logp_group))
+    r_max = 0.0
+    for cols in FAM_ATLAS.values():
+        need = len(cols) + 2
+        if k < need:
+            continue
+        p_fam = probs[:, list(cols)].sum(axis=1)
+        top_p = np.sort(p_fam)[::-1][:need]
+        excess = 1.0 - float(np.sum(1.0 - top_p))
+        if excess > r_max:
+            r_max = excess
+    return float(np.clip(r_max, 0.0, 1.0))
+
+
 def _apply_soft_dp_decode(F, base_lp, rows_list, rho, kappa, rho_d,
                           min_group_size=3, dp_temp=1.0, dp_lam=1.0,
                           dp_lam_max=None):
-    """Unified Soft-DP decode: temperature-scaled EM -> log-delta damping -> rho_d blend.
+    """Unified Soft-DP decode: pigeonhole guard -> EM -> log-delta damping -> rho_d blend.
 
     When ``dp_lam_max`` is given and exceeds ``dp_lam``, applies size-adaptive
     log-delta damping: ``dp_lam`` for ``k <= 4``, ramping linearly by
@@ -4356,29 +4642,48 @@ def _apply_soft_dp_decode(F, base_lp, rows_list, rho, kappa, rho_d,
     lam_hi = float(dp_lam_max) if dp_lam_max is not None else lam_lo
     if max(lam_lo, lam_hi) <= 0.0 or float(rho_d) <= 0.0:
         return out_lp
-    # Zero-parameter global coverage safety damper: identical 1.0x when >=45% of
-    # rows form k>=min_group_size panels (official/dense/partial/sparse), smoothly
-    # attenuating lam toward 0 on pure-singleton sets with paraphrased-topic collisions.
+    # Zero-parameter pigeonhole protection (Codex §3): detect false multi-duplicate
+    # clusters BEFORE coverage scaling and EM so they never pollute pi_hat or flip rows.
+    r_list = [
+        _cluster_pigeonhole_risk(out_lp[rows]) if len(rows) >= min_group_size else 0.0
+        for rows in rows_list
+    ]
     total_rows = max(len(out_lp), 1)
-    active_rows = sum(len(r) for r in rows_list if len(r) >= min_group_size)
-    cov_frac = active_rows / float(total_rows)
+    clean_active_rows = sum(
+        len(r) for r, rg in zip(rows_list, r_list)
+        if len(r) >= min_group_size and rg <= 0.5
+    )
+    cov_frac = clean_active_rows / float(total_rows)
     cov_scale = min(1.0, (cov_frac / 0.45) ** 2) if min_group_size >= 3 else 1.0
-    if cov_scale <= 1e-4:
+    if cov_scale <= 1e-4 or clean_active_rows == 0:
         return out_lp
-    unary_groups = [to_logprobs(out_lp[rows] / float(dp_temp)) for rows in rows_list]
+    em_rows: list[list[int]] = []
+    clean_pos: dict[int, int] = {}
+    for gi, (rows, rg) in enumerate(zip(rows_list, r_list)):
+        if len(rows) >= min_group_size and rg > 0.5:
+            for idx_r in rows:
+                em_rows.append([int(idx_r)])
+        else:
+            clean_pos[gi] = len(em_rows)
+            em_rows.append(rows)
+    unary_groups = [to_logprobs(out_lp[rows] / float(dp_temp)) for rows in em_rows]
     ba_probs = _dp_joint_ba_probs(F, unary_groups, rho, kappa,
                                   min_group_size=min_group_size)
-    if ba_probs is None or len(ba_probs) != len(rows_list):
+    if ba_probs is None or len(ba_probs) != len(em_rows):
         return None
-    for rows, u_in, ba in zip(rows_list, unary_groups, ba_probs):
+    for gi, (rows, rg) in enumerate(zip(rows_list, r_list)):
         k = len(rows)
-        if k < min_group_size:
+        if k < min_group_size or rg > 0.5 or gi not in clean_pos:
             continue
-        ba_arr = np.asarray(ba, dtype=np.float64)
+        epos = clean_pos[gi]
+        u_in = unary_groups[epos]
+        ba_arr = np.asarray(ba_probs[epos], dtype=np.float64)
         if ba_arr.shape != (k, C):
             continue
         lam_raw = lam_lo if (lam_hi <= lam_lo or k <= 4) else min(lam_hi, lam_lo + 0.05 * (k - 4))
-        lam_eff = lam_raw * cov_scale
+        lam_eff = lam_raw * cov_scale * (1.0 - rg)
+        if lam_eff <= 1e-6:
+            continue
         if float(dp_temp) != 1.0 or lam_eff != 1.0:
             delta = to_logprobs(np.log(np.clip(ba_arr, 1e-300, None))) - u_in
             cand_lp = to_logprobs(out_lp[rows] + lam_eff * delta)

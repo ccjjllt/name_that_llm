@@ -1955,6 +1955,7 @@ def _joint_deltas(base_logp, lists, names, families, mask, w,
     n, C = base_logp.shape
     H = len(names)
     Dstack = np.zeros((H, n, C), dtype=np.float64)
+    has_expert = np.zeros((n, len(families)), dtype=bool)
     scales = {}
     counts = []
     for hi, ch_name in enumerate(names):
@@ -1994,16 +1995,17 @@ def _joint_deltas(base_logp, lists, names, families, mask, w,
                 e_scales[fam_key] = (float(s0), float(se))
                 if valid.any() and se > 1e-12:
                     idx = np.flatnonzero(valid)
+                    has_expert[idx, f] = True
                     if subtractive:
                         d_valid = (s0 / se) * ue[idx] - u0[idx]
                     else:
                         d_valid = (s0 / se) * ue[idx]
                     Dstack[hi][np.ix_(idx, cols_arr)] += d_valid / float(denom)
-    return Dstack, scales, counts
+    return Dstack, scales, counts, has_expert
 
 
 def _joint_apply_from_deltas(base_logp, Dstack, b, families, mask,
-                             base_scale_offset=0.0):
+                             base_scale_offset=0.0, has_expert=None):
     out = np.array(base_logp, dtype=np.float64, copy=True)
     a0 = float(base_scale_offset)
     b = np.asarray(b, dtype=np.float64).ravel() if Dstack.shape[0] else np.empty(0)
@@ -2013,7 +2015,7 @@ def _joint_apply_from_deltas(base_logp, Dstack, b, families, mask,
     for f, (_, cols) in enumerate(families):
         if len(cols) <= 1:
             continue
-        active = mask[:, f]
+        active = mask[:, f] if has_expert is None else (mask[:, f] & has_expert[:, f])
         if not active.any():
             continue
         cols_arr = np.asarray(cols, dtype=np.int64)
@@ -2033,12 +2035,14 @@ def _joint_predict(base_logp, lists, names, families, topk, scales,
     mask = _joint_topk_mask(base_logp, families, topk)
     w_dummy = np.ones(base_logp.shape[0], dtype=np.float64)
     subtractive = (str(mode) != "additive")
-    Dstack, _, _ = _joint_deltas(base_logp, lists, names, families, mask,
-                                 w_dummy, scales_in=scales,
-                                 denom_counts=counts, subtractive=subtractive)
+    Dstack, _, _, has_expert = _joint_deltas(
+        base_logp, lists, names, families, mask,
+        w_dummy, scales_in=scales,
+        denom_counts=counts, subtractive=subtractive)
     return _joint_apply_from_deltas(
         base_logp, Dstack, b, families, mask,
-        base_scale_offset=(0.0 if subtractive else float(a0)))
+        base_scale_offset=(0.0 if subtractive else float(a0)),
+        has_expert=(None if subtractive else has_expert))
 
 
 def _joint_fit_core(base_logp, lists, names, codes, w, families, topk, l2,
@@ -2053,8 +2057,9 @@ def _joint_fit_core(base_logp, lists, names, codes, w, families, topk, l2,
         raise ValueError("l2 and l2_a must be finite and >= 0")
     subtractive = (mode_s != "additive")
     mask = _joint_topk_mask(base_logp, families, topk)
-    Dstack, scales, counts = _joint_deltas(base_logp, lists, names, families,
-                                           mask, w, subtractive=subtractive)
+    Dstack, scales, counts, has_expert = _joint_deltas(
+        base_logp, lists, names, families,
+        mask, w, subtractive=subtractive)
     H = len(names)
     rows = np.arange(n)
     pos_maps = []
@@ -2111,7 +2116,7 @@ def _joint_fit_core(base_logp, lists, names, codes, w, families, topk, l2,
             if len(cols) <= 1:
                 continue
             cols_arr = np.asarray(cols, dtype=np.int64)
-            idx = np.flatnonzero(mask[:, f] & (pos_maps[f][codes] >= 0))
+            idx = np.flatnonzero(mask[:, f] & has_expert[:, f] & (pos_maps[f][codes] >= 0))
             if idx.size == 0:
                 continue
             baseF = base_logp[np.ix_(idx, cols_arr)]
@@ -2154,7 +2159,8 @@ def _joint_fit_core(base_logp, lists, names, codes, w, families, topk, l2,
             b = np.clip(th_opt[1:], 0.0, 4.0)
 
     lp_after = _joint_apply_from_deltas(
-        base_logp, Dstack, b, families, mask, base_scale_offset=a0)
+        base_logp, Dstack, b, families, mask, base_scale_offset=a0,
+        has_expert=(None if subtractive else has_expert))
     loss = float(-(w @ lp_after[rows, codes]) + l2 * float(np.sum(b ** 2))
                  + (0.0 if subtractive else l2_a * (a0 ** 2)))
     return {"b": b, "a0": float(a0), "mode": mode_s, "l2_a": float(l2_a),
