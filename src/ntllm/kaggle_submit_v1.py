@@ -556,6 +556,10 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
         log("stage1", status="bad-emb-shape", shape=E.shape); return None
     norms = np.linalg.norm(E, axis=1, keepdims=True)
     En = E / np.where(norms > 0, norms, 1.0)
+    try:
+        np.save(SCRATCH / "qwen3_emb_test.npy", En.astype(np.float16))
+    except Exception:
+        pass
     S = En @ En.T
     lab = _capped_agglo(S, cap=18, thr=0.7)
     clusters: dict[int, list[int]] = {}
@@ -1183,6 +1187,31 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
     prep_bnb()  # before infer_lora5 / ModernBERT / Gemma (PYTHONPATH in run_cmd)
     oof_d, test_d, dual_d = {}, {}, {}
     oof_d.update(_lex_oof); test_d.update(_lex_test)
+    # Optional zero-slot Qwen3-Embedding-8B linear+diff head (0.05s CPU on Stage-1 embeddings)
+    try:
+        eh_p = find_file("qwen3_emb_head_v1.npz")
+        e_test_p = SCRATCH / "qwen3_emb_test.npy"
+        if eh_p is not None and e_test_p.is_file():
+            eoof_p = eh_p.parent / "oof_s1_oos.npz"
+            if not eoof_p.is_file():
+                eoof_p = eh_p.parent / "qwen3_emb_oof_s1_oos.npz"
+            if eoof_p.is_file():
+                e_oof = align_scores(eoof_p, train_ids)
+                E_te = np.load(e_test_p).astype(np.float64)
+                with _load_npz(eh_p) as zh:
+                    W_e = np.asarray(zh["W"], dtype=np.float64)
+                    b_e = np.asarray(zh["b"], dtype=np.float64).ravel()
+                    lbl_e = [str(x) for x in zh["labels"].tolist()] if "labels" in zh.files else list(LABELS)
+                if e_oof is not None and E_te.shape == (len(test_ids), W_e.shape[1]) and set(lbl_e) == set(LABELS):
+                    perm_e = [lbl_e.index(s) for s in LABELS]
+                    W_e = W_e[perm_e]; b_e = b_e[perm_e]
+                    lp_e = to_logprobs(E_te @ W_e.T + b_e)
+                    if np.isfinite(lp_e).all():
+                        oof_d["qwen3_emb_head"] = e_oof
+                        test_d["qwen3_emb_head"] = lp_e
+                        log("stage2", reader="qwen3_emb_head", status="ok", dim=int(W_e.shape[1]))
+    except Exception as exc:
+        log("stage2", reader="qwen3_emb_head", status="failed", err=repr(exc)[:140])
     for name, wfile, tokens, script, otok in READERS:
         if otok == "q25_v5e2" and os.environ.get("NTLLM_INCLUDE_Q25", "0") != "1":
             log("stage2", reader=name, status="skipped-q25-disabled"); continue
