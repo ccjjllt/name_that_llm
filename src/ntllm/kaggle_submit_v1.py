@@ -196,17 +196,46 @@ def ntllm_imports() -> dict:
         soft_em_injective_ba_decode = None  # noqa: F841
     return locals()
 
+_TORCHAO_GUARD_SRC = '''"""Auto-loaded via PYTHONPATH to block broken Kaggle torchao 0.10.0 (<0.16.0) in peft."""
+import importlib.metadata as _im
+import importlib.util as _iu
+
+_orig_find_spec = _iu.find_spec
+def _guard_find_spec(name, package=None):
+    if name == "torchao" or (isinstance(name, str) and name.startswith("torchao.")):
+        return None
+    return _orig_find_spec(name, package)
+_iu.find_spec = _guard_find_spec
+
+_orig_version = _im.version
+def _guard_version(dist_name):
+    if dist_name == "torchao":
+        raise _im.PackageNotFoundError("torchao")
+    return _orig_version(dist_name)
+_im.version = _guard_version
+'''
+
+
 def prep_bnb() -> Path | None:
-    """Install the offline bitsandbytes wheel; prepend to sys.path/PYTHONPATH."""
+    """Install offline bitsandbytes wheel + torchao-0.10 peft guard; prepend to sys.path/PYTHONPATH."""
     global _BNB_DIR
     if _BNB_DIR is not None:
         return _BNB_DIR
+    target = kaggle_temp("py_bnb")
+    target.mkdir(parents=True, exist_ok=True)
+    # Always write sitecustomize.py so every child subprocess (infer_lora.py,
+    # infer_nextgen_reader.py, etc.) ignores incompatible torchao 0.10.0 in peft.
+    try:
+        sc = target / "sitecustomize.py"
+        if not sc.exists():
+            sc.write_text(_TORCHAO_GUARD_SRC)
+        exec(compile(_TORCHAO_GUARD_SRC, str(sc), "exec"), {})
+    except Exception as exc:
+        log("bnb", status="torchao-guard-failed", err=repr(exc)[:120])
     wheel = next((p for p in find_named("bitsandbytes", (".whl",))), None)
     if wheel is None:
-        log("bnb", status="wheel-not-found"); return None
-    target = kaggle_temp("py_bnb")
-    if not (target / "bitsandbytes").exists():
-        target.mkdir(parents=True, exist_ok=True)
+        log("bnb", status="wheel-not-found")
+    elif not (target / "bitsandbytes").exists():
         try:
             r = subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps",
                                 "--target", str(target), str(wheel)],
@@ -215,10 +244,9 @@ def prep_bnb() -> Path | None:
                 tail=((r.stdout or "") + (r.stderr or "")).replace("\n", " ")[-160:])
         except Exception as exc:
             log("bnb", status="install-failed", err=repr(exc)[:140])
-    if (target / "bitsandbytes").exists():
-        _BNB_DIR = target
-        if str(target) not in sys.path:
-            sys.path.insert(0, str(target))
+    _BNB_DIR = target
+    if str(target) not in sys.path:
+        sys.path.insert(0, str(target))
     return _BNB_DIR
 
 def base_for(*token_sets: Sequence[str]) -> Path | None:

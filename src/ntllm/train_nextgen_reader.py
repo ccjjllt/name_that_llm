@@ -412,6 +412,14 @@ def apply_peft(inner: nn.Module, *, r: int, alpha: int, dropout: float,
         raise ValueError("no LoRA target linear modules found in backbone")
     cfg = LoraConfig(r=int(r), lora_alpha=int(alpha), lora_dropout=float(dropout),
                      bias="none", target_modules=found)
+    # Guard against incompatible preinstalled torchao (e.g. 0.10.0 < 0.16.0 on Kaggle)
+    try:
+        import peft.import_utils as _piu
+        _piu.is_torchao_available = lambda *a, **k: False
+        import peft.tuners.lora.torchao as _ptao
+        _ptao.is_torchao_available = lambda *a, **k: False
+    except Exception:
+        pass
     model = get_peft_model(inner, cfg, autocast_adapter_dtype=True)
     if gradient_checkpointing:
         try:
