@@ -401,6 +401,11 @@ def run_cmd(cmd: list[str], expect, cap_s: float, env_extra: dict | None = None)
     try:
         r = subprocess.run(cmd, timeout=timeout, env=env, capture_output=True, text=True)
         rc, tail = r.returncode, ((r.stdout or "") + (r.stderr or ""))
+    except subprocess.TimeoutExpired as exc:
+        out_s = (exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, (bytes, bytearray)) else (exc.stdout or ""))
+        err_s = (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, (bytes, bytearray)) else (exc.stderr or ""))
+        t_tail = (out_s + "\n" + err_s).replace("\n", " ")[-300:]
+        log("run", script=Path(script).name, err=f"TimeoutExpired({round(timeout)}s)", tail=t_tail); return False
     except Exception as exc:
         log("run", script=Path(script).name, err=repr(exc)[:140]); return False
     ok = any(Path(e).exists() and Path(e).stat().st_size > 0 for e in expect)
@@ -5958,11 +5963,14 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                     if _kf.exists(): _kf.unlink()
                 except OSError:
                     pass
-            kimi_bud = int(max(600.0, min(3600.0, kimi_avail)))
-            cap_k = min(float(kimi_bud + 300), max(60.0, remaining_s() - RESERVE_S - 60.0))
+            kimi_max_b = float(os.environ.get("NTLLM_KIMI_MAX_BUDGET_S", "6000"))
+            kimi_bud = int(max(600.0, min(kimi_max_b, kimi_avail)))
+            cap_k = min(float(kimi_bud + 600), max(60.0, remaining_s() - RESERVE_S - 180.0))
             cmd = [sys.executable, "-u", str(kimi_stage), str(ktexts), str(kout),
                    "--prefix", str(kimi_prefix), "--pool_layers", "69",
                    "--max_tokens", "512", "--budget", str(kimi_bud)]
+            log(tag, status="launch-kimi", sel=len(sel_k), est_tok=total_k,
+                budget_s=kimi_bud, cap_s=round(cap_k), use_live=use_live)
             if run_cmd(cmd, [kout], cap_s=cap_k):
                 try:
                     kmeta.write_text(json.dumps({"sig": k_sig, "n": len(sel_k)}))
