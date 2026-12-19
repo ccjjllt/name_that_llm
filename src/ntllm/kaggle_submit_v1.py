@@ -544,17 +544,19 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
         cache_sig = _sig_h.hexdigest()[:24]
     except Exception:
         cache_sig = None
-    if cache_sig is not None and cached.exists() and (WORK / "groups.json").exists() and (WORK / "mates.json").exists():
+    emb_cache = SCRATCH / "qwen3_emb_test.npy"
+    if cache_sig is not None and cached.exists() and (WORK / "groups.json").exists() and (WORK / "mates.json").exists() and emb_cache.exists():
         try:
             meta_obj = json.loads(meta_p.read_text()) if meta_p.exists() else {}
             meta_ok = (meta_obj.get("sig") == cache_sig and meta_obj.get("mode") == emb_mode)
             g = pd.read_csv(cached, dtype={"id": str})
-            if meta_ok and "group_id" in g and "cluster_id" in g and set(g["id"]) == set(test_ids):
+            e_hdr = np.load(emb_cache, mmap_mode="r")
+            if meta_ok and e_hdr.ndim == 2 and e_hdr.shape[0] == len(test_ids) and "group_id" in g and "cluster_id" in g and set(g["id"]) == set(test_ids):
                 return g
         except Exception:
             pass
     # Invalidate stale cache artifacts before recomputing so downstream never reads stale files on failure.
-    for _stale in (cached, meta_p, WORK / "groups.json", WORK / "mates.json"):
+    for _stale in (cached, meta_p, WORK / "groups.json", WORK / "mates.json", emb_cache):
         try:
             if _stale.exists():
                 _stale.unlink()
@@ -3868,7 +3870,7 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
         info_json = Path(str(out_npz)[:-4] + ".json")
         for stale in (out_npz, info_json):
             stale.unlink(missing_ok=True)
-        sp_res = float(os.environ.get("NTLLM_SANPIER_RESERVE_S", "420"))
+        sp_res = float(os.environ.get("NTLLM_SANPIER_RESERVE_S", "1200"))
         sp_cap = remaining_s() - RESERVE_S - sp_res
         if sp_cap < 180.0:
             log(tag, status="skipped-preserve-downstream", remaining_s=round(remaining_s()),
