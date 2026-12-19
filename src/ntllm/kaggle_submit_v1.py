@@ -2152,7 +2152,7 @@ def _clip_feats(X: np.ndarray) -> np.ndarray:
 def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp):
     """Real public GLM-5.3 INT4 + decoupled Flash IQ3 (pbfeat/CNN + GLM-only fallback).
 
-    Persists per-row GLM-5.3 INT4 ``[mean, tail16]`` stats into
+    Persists per-row GLM-5.3 INT4 ``[mean, tail16, tail32]`` stats into
     ``SCRATCH/stage4_glm/glm_int4_stats.npz`` right after GLM-5.3 INT4 finishes so
     standalone ``stage6k_kimi`` always has matched GLM features even if Flash fails.
     """
@@ -2193,10 +2193,10 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
             or pb_train_path is None or tokenizer_json is None or not has_time(900):
         log("stage4", status="skipped-missing-assets", **missing); return cur_oof, cur_test
     # Separate GLM/Fable routing (for BOTH GLM-5.3 INT4 and Flash IQ3) from
-    # Kimi top-k extra rows (GLM-5.3 INT4 ONLY, higher token cap so Kimi rank-3/4
+    # Kimi top-k extra rows (GLM-5.3 INT4 ONLY, higher token cap so Kimi rank-3/4/5
     # rows are never starved of sg and Flash skips Kimi-only rows).
     glm_cols = [IDX["glm-5.3"], IDX["glm-5.3-flash"], IDX["claude-fable-5"]]
-    kimi_topk = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "4")))
+    kimi_topk = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "5")))
     glm_cand = _topk_rows(cur_test, glm_cols, k=3).tolist()
     kimi_cand = _topk_rows(cur_test, [KIMI_COL], k=kimi_topk).tolist() if kimi_attached else []
     all_cand = sorted(set(glm_cand) | set(kimi_cand))
@@ -2266,8 +2266,8 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                 sg[int(line.split("\t", 1)[0].split()[0])] = np.asarray(r, dtype=np.float64)
             except Exception:
                 continue
-    # Persist GLM-5.3 INT4 per-row [mean_lp, tail16_lp] immediately for stage6k_kimi
-    # (independent of whether Flash IQ3 succeeds or fails).
+    # Persist GLM-5.3 INT4 per-row [mean_lp, tail16_lp, tail32_lp] immediately for stage6k_kimi
+    # (independent of whether Flash IQ3 succeeds or fails; tail32_lp matches pbfeat.one).
     try:
         tail_k = 16
         _f_p = find_file("kint3_fusion_d9i_top3_kp69.json")
@@ -2282,12 +2282,13 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
             if col0.size > 0 and np.isfinite(col0).all():
                 m_val = float(col0.mean())
                 t_val = float(col0[tail_k:].mean()) if col0.size > tail_k else m_val
-                st_rows.append(int(ridx)); st_vals.append([m_val, t_val])
+                t32_val = float(col0[32:].mean()) if col0.size > 32 else m_val
+                st_rows.append(int(ridx)); st_vals.append([m_val, t_val, t32_val])
         stats_p = work4 / "glm_int4_stats.npz"
         tmp_st = stats_p.with_suffix(".tmp.npz")
         np.savez(tmp_st,
                  rows=np.asarray(st_rows, dtype=np.int64),
-                 stats=np.asarray(st_vals, dtype=np.float64).reshape(-1, 2),
+                 stats=np.asarray(st_vals, dtype=np.float64).reshape(-1, 3),
                  tail_from=np.int64(tail_k))
         os.replace(tmp_st, stats_p)
         log("stage4", status="glm-int4-ok", sg_rows=len(sg), stats_rows=len(st_rows),
@@ -3416,11 +3417,12 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
         # Optionally score & jointly fuse any attached standalone 4-class GPT4 classlm_v2 packages!
         extra_tr_ch: dict = {}
         extra_te_ch: dict = {}
+        v2_scored_tags: list[str] = []
         gpt4_v2_pkgs = _discover_gpt4_clm_v2_packages()
         if gpt4_v2_pkgs and F.get("predict_clm_tagdiff_head") is not None and has_time(300):
             texts_all = [by_id.get(i, "") for i in test_ids]
             g4_order = routed[np.argsort(-cur_test[routed][:, SANPIER_GPT4_COLS].max(axis=1))]
-            v2_tr_list, v2_te_list = [], []
+            v2_jobs: list[dict] = []
             for gpkg in gpt4_v2_pkgs:
                 bdir, qmode = _resolve_clm_base_and_quant(gpkg["backbone"], gpkg["tag"])
                 if bdir is None:
@@ -3428,22 +3430,70 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
                 tr_d18 = _tagdiff_train_delta18(gpkg["eval_path"], train_ids, SANPIER_GPT4_COLS, gpkg["tag"])
                 if tr_d18 is None:
                     continue
-                rem_b = max(120.0, remaining_s() - RESERVE_S - sp_res)
-                if rem_b < 180.0:
-                    log(tag, gpt4_v2=gpkg["tag"], status="skipped-low-time"); break
-                _ll, _chks, _sc = _score_clm_rows(
-                    gpkg["adapter_dir"], bdir, SANPIER_GPT4_COLS, texts_all,
-                    g4_order.tolist(), quant=qmode, budget_s=rem_b)
+                v2_jobs.append({
+                    "idx": len(v2_jobs), "pkg": gpkg, "tag": gpkg["tag"],
+                    "base_dir": bdir, "clm_quant": qmode,
+                    "fam_cols": list(SANPIER_GPT4_COLS), "order": g4_order,
+                    "tr_d18": tr_d18,
+                })
+            n_gpu_s6 = int(_torch.cuda.device_count()) if cuda_ok else 0
+            use_par_v2 = (
+                n_gpu_s6 >= 2 and len(v2_jobs) >= 2
+                and os.environ.get("NTLLM_CLM_PARALLEL_2GPU", "1") == "1"
+            )
+            par_v2: dict[int, tuple] = {}
+            if use_par_v2:
+                log(tag, status="gpt4-v2-parallel-2gpu-dispatch",
+                    jobs=[j["tag"] for j in v2_jobs], n_gpu=n_gpu_s6)
+                par_v2 = _score_clm_jobs_parallel_2gpu(
+                    v2_jobs, texts_all, reserve_s=sp_res, log_tag="stage6s-par")
+            v2_tr_sum = np.zeros((len(train_ids), C), dtype=np.float64)
+            v2_tr_cnt = np.zeros((len(train_ids), C), dtype=np.float64)
+            v2_te_sum = np.zeros((len(test_ids), C), dtype=np.float64)
+            v2_te_cnt = np.zeros((len(test_ids), C), dtype=np.float64)
+            v2_tr_avg = np.full((len(train_ids), C), np.nan, dtype=np.float64)
+            v2_te_avg = np.full((len(test_ids), C), np.nan, dtype=np.float64)
+
+            def _accum_v2(sum_a, cnt_a, dst_a, arr18):
+                blk = np.asarray(arr18[:, SANPIER_GPT4_COLS], dtype=np.float64)
+                ok_r = np.isfinite(blk).all(axis=1)
+                if not ok_r.any():
+                    return
+                idx_r = np.flatnonzero(ok_r)
+                sum_a[np.ix_(idx_r, SANPIER_GPT4_COLS)] += blk[idx_r]
+                cnt_a[np.ix_(idx_r, SANPIER_GPT4_COLS)] += 1.0
+                dst_a[np.ix_(idx_r, SANPIER_GPT4_COLS)] = (
+                    sum_a[np.ix_(idx_r, SANPIER_GPT4_COLS)]
+                    / cnt_a[np.ix_(idx_r, SANPIER_GPT4_COLS)])
+
+            for j in v2_jobs:
+                gpkg = j["pkg"]
+                if use_par_v2:
+                    if j["idx"] not in par_v2:
+                        log(tag, gpt4_v2=j["tag"], status="skipped-par-worker-no-result")
+                        continue
+                    _ll, _chks, _sc = par_v2[j["idx"]]
+                else:
+                    rem_b = max(120.0, remaining_s() - RESERVE_S - sp_res)
+                    if rem_b < 180.0:
+                        log(tag, gpt4_v2=j["tag"], status="skipped-low-time"); break
+                    _ll, _chks, _sc = _score_clm_rows(
+                        gpkg["adapter_dir"], j["base_dir"], SANPIER_GPT4_COLS, texts_all,
+                        g4_order.tolist(), quant=j["clm_quant"], budget_s=rem_b)
                 if _ll is None or not _sc:
                     continue
                 te_d18, n_ok_v2 = _tagdiff_test_delta18(
-                    F, _chks, _sc, gpkg["head_path"], SANPIER_GPT4_COLS, len(test_ids), gpkg["tag"])
+                    F, _chks, _sc, gpkg["head_path"], SANPIER_GPT4_COLS, len(test_ids), j["tag"])
                 if te_d18 is not None and n_ok_v2 > 0:
-                    v2_tr_list.append(tr_d18); v2_te_list.append(te_d18)
-                    log(tag, gpt4_v2=gpkg["tag"], status="scored", rows_ok=n_ok_v2)
-            if v2_tr_list:
-                extra_tr_ch["gpt4_clm_v2"] = v2_tr_list
-                extra_te_ch["gpt4_clm_v2"] = v2_te_list
+                    _accum_v2(v2_tr_sum, v2_tr_cnt, v2_tr_avg, j["tr_d18"])
+                    _accum_v2(v2_te_sum, v2_te_cnt, v2_te_avg, te_d18)
+                    v2_scored_tags.append(j["tag"])
+                    log(tag, gpt4_v2=j["tag"], status="scored",
+                        rows_ok=n_ok_v2, quant=j["clm_quant"])
+            if v2_scored_tags and np.isfinite(v2_tr_avg).any() and np.isfinite(v2_te_avg).any():
+                # Exact per-row mean across all scored GPT4 ClassLM v2 backbones (0 extra DOF).
+                extra_tr_ch["gpt4_clm_v2"] = [v2_tr_avg]
+                extra_te_ch["gpt4_clm_v2"] = [v2_te_avg]
         fusion_mode = os.environ.get("NTLLM_JOINT_FUSION_MODE", "additive").strip().lower()
         l2_a = float(os.environ.get("NTLLM_JOINT_L2_A", "20.0"))
         oof_after, full = _sanpier_fit_nested_and_deploy(
@@ -3457,6 +3507,7 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
         after = float(_balanced_nll(oof_after, y))
         if not (np.isfinite(after) and np.isfinite(before) and after < before and (np.any(b > 1e-4))):
             log(tag, status="skipped-no-cv-gain", mode=fusion_mode, nested_oof=True,
+                gpt4_v2_tags=v2_scored_tags,
                 a0=round(a0_v, 4), beta=[round(float(v), 4) for v in b],
                 beta0=round(beta0, 4), nll_before=round(before, 6), nll_after=round(after, 6),
                 rows_scored=rows_scored, routed=int(routed.size))
@@ -3466,6 +3517,7 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
         write_submission(test_ids, cand, "stage6s-sanpier-gpt4")
         log(tag, status="ok", mode=fusion_mode, nested_oof=True, c_reg=c_reg,
             channels=["sanpier_gpt4", *list(extra_te_ch.keys())],
+            gpt4_v2_tags=v2_scored_tags,
             a0=round(a0_v, 4), beta=[round(float(v), 4) for v in b], beta0=round(beta0, 4),
             nll_before=round(before, 6), nll_after=round(after, 6),
             rows_scored=rows_scored, routed=int(routed.size))
@@ -3525,18 +3577,38 @@ def _clm_pkg_meta(adapter_path: Path) -> tuple[str, list[str], bool]:
     return backbone_name, candidates, is_v2
 
 
+_CLM_SKIP_SUBDIRS = frozenset({
+    "latest", "epoch1", "epoch2", "epoch3", "checkpoints", "ckpt", "resume",
+})
+
+
+def _is_clm_ckpt_dir(ad_dir: Path) -> bool:
+    """True for intermediate/duplicate checkpoint dirs (epoch1/latest/step_N or redundant final/)."""
+    for name in (ad_dir.name.lower(), ad_dir.parent.name.lower()):
+        if name in _CLM_SKIP_SUBDIRS or re.fullmatch(r"(?:epoch|step|ckpt)[_-]?[0-9]+", name):
+            return True
+    if ad_dir.name.lower() == "final" and (ad_dir.parent / "clm_v2_adapter.safetensors").is_file():
+        return True
+    return False
+
+
 def _discover_clm_packages() -> list[dict]:
     """Attached ntl-clm-{fam}* & ntl-classlm-v2* packages (supports v1 + v2 merged-LoRA & multi-backbone)."""
     pkgs = []
     seen_dirs: set[str] = set()
+    seen_slugs: set[str] = set()
     adapter_names = ("clm_v2_adapter.safetensors", "clm_adapter.safetensors")
-    all_adapters = [p for p in index_files() if p.name in adapter_names]
+    all_adapters = sorted(
+        (p for p in index_files()
+         if p.name in adapter_names and not _is_clm_ckpt_dir(p.parent)),
+        key=str,
+    )
     for fam in ("gemini", "claude", "gpt"):
         want_set = set(LABELS[c] for c in CLM_FAM_COLS[fam])
         for prefix in ("ntl-clm", "ntl-clm17b"):
             # Match ntl-clm-{fam}[-<variant>][-vN]-dec2026
             pat = re.compile(rf"{re.escape(prefix)}-{fam}(?:-[a-z0-9]+)*-dec2026")
-            by_variant: dict[str, list[tuple[int, int, str, Path]]] = {}
+            by_variant: dict[str, list[tuple[int, int, int, str, Path]]] = {}
             for p in all_adapters:
                 m = pat.search(str(p).lower())
                 if not m:
@@ -3547,16 +3619,22 @@ def _discover_clm_packages() -> list[dict]:
                     continue
                 slug = m.group(0)
                 variant, ver = _clm_variant_and_ver(slug, prefix, fam)
-                by_variant.setdefault(variant, []).append((-ver, 0 if is_v2 else 1, str(p), p))
+                is_final_sub = 1 if p.parent.name.lower() == "final" else 0
+                by_variant.setdefault(variant, []).append(
+                    (-ver, 0 if is_v2 else 1, is_final_sub, str(p), p))
             for variant in sorted(by_variant):
-                cands_l = sorted(by_variant[variant], key=lambda item: (item[0], item[1], item[2]))
-                ad_file = cands_l[0][3]
+                cands_l = sorted(by_variant[variant],
+                                 key=lambda item: (item[0], item[1], item[2], item[3]))
+                ad_file = cands_l[0][4]
                 adapter_dir = ad_file.parent
-                if str(adapter_dir) in seen_dirs:
+                pkg_root = adapter_dir.parent if adapter_dir.name.lower() in ("final", "adapter") else adapter_dir
+                if str(adapter_dir) in seen_dirs or str(pkg_root) in seen_dirs:
                     continue
                 seen_dirs.add(str(adapter_dir))
+                seen_dirs.add(str(pkg_root))
                 matched_slug = pat.search(str(adapter_dir).lower()).group(0)
-                roots = [adapter_dir.parent, adapter_dir]
+                seen_slugs.add(matched_slug)
+                roots = [adapter_dir, adapter_dir.parent] if adapter_dir.parent != adapter_dir else [adapter_dir]
                 eval_npz = next((r / "eval_scores.npz" for r in roots
                                  if (r / "eval_scores.npz").is_file()), None)
                 if eval_npz is None:
@@ -3566,24 +3644,32 @@ def _discover_clm_packages() -> list[dict]:
                 traj_dir = next((r / "traj_cnn" for r in roots
                                  if (r / "traj_cnn" / "oof.npz").is_file()), None)
                 if traj_dir is None:
+                    traj_dir = next((r / "traj_cnn" for r in roots
+                                     if (r / "traj_cnn" / "tagdiff_head.json").is_file()), None)
+                if traj_dir is None:
                     cand = [p.parent for p in index_files()
-                            if p.name == "oof.npz" and p.parent.name == "traj_cnn"
+                            if p.name in ("oof.npz", "tagdiff_head.json")
+                            and p.parent.name == "traj_cnn"
                             and matched_slug in str(p).lower()]
                     traj_dir = cand[0] if cand else None
                 backbone_name, _, is_v2 = _clm_pkg_meta(ad_file)
                 tag = f"{prefix}-{fam}" + (f"-{variant}" if variant else "")
                 pkgs.append({"family": fam, "tag": tag, "variant": variant,
                              "matched_slug": matched_slug, "is_v2": is_v2,
+                             "is_bundled": False,
                              "adapter_dir": adapter_dir, "backbone": backbone_name,
                              "eval_npz": eval_npz, "traj_dir": traj_dir})
     # Also discover bundled classlm_v2 datasets (e.g. ntl-classlm-v2-dec2026/<subdir>/clm_v2_adapter.safetensors)
+    used_tags = {pk["tag"] for pk in pkgs}
     for p in all_adapters:
         if p.name != "clm_v2_adapter.safetensors":
             continue
-        adapter_dir = p.parent
-        if adapter_dir.name.lower() in ("final", "epoch1", "epoch2", "latest", "checkpoints"):
+        p_low = str(p).lower()
+        if any(s in p_low for s in seen_slugs):
             continue
-        if str(adapter_dir) in seen_dirs:
+        adapter_dir = p.parent
+        pkg_root = adapter_dir.parent if adapter_dir.name.lower() == "final" else adapter_dir
+        if str(adapter_dir) in seen_dirs or str(pkg_root) in seen_dirs:
             continue
         backbone_name, cands, _ = _clm_pkg_meta(p)
         if not cands:
@@ -3594,13 +3680,22 @@ def _discover_clm_packages() -> list[dict]:
         if matched_fam is None:
             continue
         seen_dirs.add(str(adapter_dir))
-        eval_npz = next((r / "eval_scores.npz" for r in (adapter_dir, adapter_dir.parent)
+        seen_dirs.add(str(pkg_root))
+        search_roots = [adapter_dir, pkg_root] if pkg_root != adapter_dir else [adapter_dir]
+        eval_npz = next((r / "eval_scores.npz" for r in search_roots
                          if (r / "eval_scores.npz").is_file()), None)
-        rel_tag = f"classlm-v2-{matched_fam}-{adapter_dir.name}"
-        pkgs.append({"family": matched_fam, "tag": rel_tag, "variant": adapter_dir.name,
-                     "matched_slug": adapter_dir.name.lower(), "is_v2": True,
+        traj_dir = next((r / "traj_cnn" for r in search_roots
+                         if (r / "traj_cnn" / "oof.npz").is_file()
+                         or (r / "traj_cnn" / "tagdiff_head.json").is_file()), None)
+        rel_tag = f"classlm-v2-{matched_fam}-{pkg_root.name}"
+        if rel_tag in used_tags:
+            rel_tag = f"classlm-v2-{matched_fam}-{pkg_root.parent.name}-{pkg_root.name}"
+        used_tags.add(rel_tag)
+        pkgs.append({"family": matched_fam, "tag": rel_tag, "variant": pkg_root.name,
+                     "matched_slug": pkg_root.name.lower(), "is_v2": True,
+                     "is_bundled": True,
                      "adapter_dir": adapter_dir, "backbone": backbone_name,
-                     "eval_npz": eval_npz, "traj_dir": None})
+                     "eval_npz": eval_npz, "traj_dir": traj_dir})
     return pkgs
 
 
@@ -3608,25 +3703,48 @@ def _discover_gpt4_clm_v2_packages() -> list[dict]:
     """Discover standalone 4-class GPT4 classlm_v2 packages for the Stage-6s GPT4 sublayer."""
     want = set(SANPIER_GPT4_CLASSES)
     pkgs: list[dict] = []
-    seen: set[str] = set()
-    for p in index_files():
-        if p.name != "clm_v2_adapter.safetensors":
-            continue
+    seen_roots: set[str] = set()
+    seen_pairs: set[tuple[str, str]] = set()
+    used_tags: set[str] = set()
+    all_v2 = sorted(
+        (p for p in index_files()
+         if p.name == "clm_v2_adapter.safetensors" and not _is_clm_ckpt_dir(p.parent)),
+        key=str,
+    )
+    for p in all_v2:
         ad_dir = p.parent
-        if str(ad_dir) in seen:
+        pkg_root = ad_dir.parent if ad_dir.name.lower() == "final" else ad_dir
+        if str(ad_dir) in seen_roots or str(pkg_root) in seen_roots:
             continue
         backbone_name, cands, _ = _clm_pkg_meta(p)
         if set(cands) != want:
             continue
-        seen.add(str(ad_dir))
-        head_p = next((d / "tagdiff_head.json" for d in (ad_dir, ad_dir.parent)
-                       if (d / "tagdiff_head.json").is_file()), None)
-        eval_p = next((d / "tagdiff_zero_shot_eval.npz" for d in (ad_dir, ad_dir.parent)
-                       if (d / "tagdiff_zero_shot_eval.npz").is_file()), None)
+        search_roots = [ad_dir, pkg_root] if pkg_root != ad_dir else [ad_dir]
+        cand_dirs: list[Path] = []
+        for r in search_roots:
+            for d in (r, r / "traj_cnn"):
+                if d not in cand_dirs:
+                    cand_dirs.append(d)
+        head_p = eval_p = None
+        for d in cand_dirs:
+            hp, ep = d / "tagdiff_head.json", d / "tagdiff_zero_shot_eval.npz"
+            if hp.is_file() and ep.is_file():
+                head_p, eval_p = hp, ep
+                break
         if head_p is None or eval_p is None:
             continue
+        pair_key = (str(head_p.resolve()), str(eval_p.resolve()))
+        if pair_key in seen_pairs:
+            continue
+        seen_roots.add(str(ad_dir))
+        seen_roots.add(str(pkg_root))
+        seen_pairs.add(pair_key)
+        g_tag = f"classlm-v2-gpt4-{pkg_root.name}"
+        if g_tag in used_tags:
+            g_tag = f"classlm-v2-gpt4-{pkg_root.parent.name}-{pkg_root.name}"
+        used_tags.add(g_tag)
         pkgs.append({
-            "tag": f"classlm-v2-gpt4-{ad_dir.name}",
+            "tag": g_tag,
             "adapter_dir": ad_dir,
             "backbone": backbone_name,
             "head_path": head_p,
@@ -3875,12 +3993,13 @@ def _score_clm_rows(adapter_dir: Path, base_dir: Path, fam_cols, texts_rows, row
     device = "cuda:0"
     t_start_score = time.time()
     is_v2 = (Path(adapter_dir) / "clm_v2_adapter.safetensors").is_file()
+    is_gemma = ("gemma" in str(base_dir).lower())
     if is_v2:
         from ntllm.train_classlm_v2 import infer_classlm_v2_scores, load_classlm_v2
         model, config = load_classlm_v2(
             adapter_dir, backbone_name=str(base_dir), device=device,
             dtype_name="float16", quant=quant, local_files_only=True,
-            merge=(quant == "none"), cpu_ple=("gemma" in str(base_dir).lower()))
+            merge=(quant == "none"), cpu_ple=is_gemma)
     else:
         from ntllm.train_family_clm import infer_scores, load_family_clm, tokenize_frame
         model, config = load_family_clm(adapter_dir, device=device, dtype_name="float16",
@@ -3907,9 +4026,11 @@ def _score_clm_rows(adapter_dir: Path, base_dir: Path, fam_cols, texts_rows, row
                               key=lambda idx: len(texts_rows[int(idx)]))
             texts = [texts_rows[i] for i in win_rows]
             if is_v2:
+                infer_bs = min(max(1, int(getattr(config, "infer_batch_size", 8))),
+                               4 if is_gemma else 16)
                 res = infer_classlm_v2_scores(
                     model, tokenizer, config, texts, device,
-                    infer_batch_size=int(getattr(config, "infer_batch_size", 8)))
+                    infer_batch_size=infer_bs)
             else:
                 tokens = tokenize_frame(tokenizer, texts, int(config.max_len),
                                         int(tokenizer.eos_token_id))
@@ -3958,7 +4079,7 @@ def _pack_clm_chunks_single(chunk_dicts, scored) -> dict:
 
 
 def _run_clm_worker_from_spec(spec_path: Path, out_npz: Path) -> None:
-    """Isolated subprocess entry point for single-GPU CLM scoring (2xT4 parallel Stage-5b)."""
+    """Isolated subprocess entry point for single-GPU CLM scoring (2xT4 parallel Stage-5b/6s)."""
     global START, HARD_BUDGET_S
     spec = json.loads(Path(spec_path).read_text())
     budget_s = float(spec.get("budget_s", 3600.0))
@@ -3970,6 +4091,7 @@ def _run_clm_worker_from_spec(spec_path: Path, out_npz: Path) -> None:
         [int(c) for c in spec["fam_cols"]],
         texts_rows, [int(r) for r in spec["row_order"]],
         quant=str(spec.get("quant", "nf4")),
+        budget_s=budget_s,
     )
     if ll_test is None or not chunk_dicts or not scored:
         log("stage5b-worker", tag=spec.get("tag", "?"), status="no-scores")
@@ -3984,7 +4106,9 @@ def _run_clm_worker_from_spec(spec_path: Path, out_npz: Path) -> None:
         scored=int(len(scored)), quant=spec.get("quant", "nf4"))
 
 
-def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str]) -> dict[int, tuple]:
+def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str],
+                                  reserve_s: float | None = None,
+                                  log_tag: str = "stage5b-par") -> dict[int, tuple]:
     """Score multiple single-T4 CLM jobs across 2 GPUs in isolated subprocesses.
 
     Returns ``{job_idx: (ll_test, [packed_dict], scored_list)}`` for every job
@@ -3995,7 +4119,8 @@ def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str]) -
     import queue
 
     SCRATCH.mkdir(parents=True, exist_ok=True)
-    texts_file = SCRATCH / "stage5b_parallel_texts.json"
+    tag_slug = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(log_tag))
+    texts_file = SCRATCH / f"{tag_slug}_parallel_texts.json"
     texts_file.write_text(json.dumps(texts_rows))
     gpu_q: queue.Queue[int] = queue.Queue()
     gpu_q.put(0); gpu_q.put(1)
@@ -4010,7 +4135,7 @@ def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str]) -
     base_pypath = os.pathsep.join(py_paths)
 
     def _job_cost(j: dict) -> tuple[int, int]:
-        tl = str(j["tag"]).lower()
+        tl = f"{j['tag']} {j.get('base_dir', '')}".lower()
         is_heavy = 1 if ("gemma" in tl or "g4e4b" in tl or j["clm_quant"] == "nf4") else 0
         return (is_heavy, len(j["order"]) * len(j["fam_cols"]))
 
@@ -4020,16 +4145,18 @@ def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str]) -
     def _run_one(j: dict):
         gid = gpu_q.get()
         try:
-            clm_res = float(os.environ.get("NTLLM_CLM_RESERVE_S", "1500"))
+            clm_res = (float(os.environ.get("NTLLM_CLM_RESERVE_S", "1500"))
+                       if reserve_s is None else float(reserve_s))
             cap_s = remaining_s() - RESERVE_S - clm_res
-            if cap_s < 300.0:
-                log("stage5b-par", tag=j["tag"], gpu=gid, status="budget-skip-preserve-downstream",
+            min_cap = 180.0 if reserve_s is not None else 300.0
+            if cap_s < min_cap:
+                log(log_tag, tag=j["tag"], gpu=gid, status="budget-skip-preserve-downstream",
                     remaining_s=round(remaining_s()), reserve_s=round(clm_res))
                 return j["idx"], None
             jtag = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(j["tag"]))
-            spec_p = SCRATCH / f"clm_par_{j['idx']}_{jtag}.json"
-            out_p = SCRATCH / f"clm_par_{j['idx']}_{jtag}.npz"
-            rem_budget = max(120.0, cap_s - 120.0)
+            spec_p = SCRATCH / f"{tag_slug}_{j['idx']}_{jtag}.json"
+            out_p = SCRATCH / f"{tag_slug}_{j['idx']}_{jtag}.npz"
+            rem_budget = max(60.0, cap_s - 90.0) if cap_s < 300.0 else max(120.0, cap_s - 120.0)
             spec = {
                 "tag": j["tag"],
                 "adapter_dir": str(j["pkg"]["adapter_dir"]),
@@ -4046,24 +4173,24 @@ def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str]) -
             env["PYTHONPATH"] = base_pypath
             cmd = [sys.executable, "-u", "-m", "ntllm.kaggle_submit_v1",
                    "--clm-worker-spec", str(spec_p), "--clm-worker-out", str(out_p)]
-            log("stage5b-par", tag=j["tag"], gpu=gid, status="launch",
+            log(log_tag, tag=j["tag"], gpu=gid, status="launch",
                 rows=len(j["order"]), quant=j["clm_quant"], budget_s=round(rem_budget, 0))
             t0 = time.monotonic()
             proc = subprocess.run(cmd, env=env, timeout=cap_s)
             el = time.monotonic() - t0
             if proc.returncode != 0 or not out_p.is_file():
-                log("stage5b-par", tag=j["tag"], gpu=gid, status="worker-failed",
+                log(log_tag, tag=j["tag"], gpu=gid, status="worker-failed",
                     rc=proc.returncode, elapsed_s=round(el, 1))
                 return j["idx"], None
             with np.load(out_p, allow_pickle=True) as z:
                 packed = {k: z[k] for k in z.files if k != "scored"}
                 scored_l = [int(r) for r in np.asarray(z["scored"], dtype=np.int64).ravel().tolist()]
             ll_arr = np.asarray(packed["ll"], dtype=np.float64)
-            log("stage5b-par", tag=j["tag"], gpu=gid, status="done",
+            log(log_tag, tag=j["tag"], gpu=gid, status="done",
                 scored=len(scored_l), elapsed_s=round(el, 1))
             return j["idx"], (ll_arr, [packed], scored_l)
         except Exception as exc:
-            log("stage5b-par", tag=j["tag"], gpu=gid, status="exception",
+            log(log_tag, tag=j["tag"], gpu=gid, status="exception",
                 err=repr(exc)[:160])
             return j["idx"], None
         finally:
@@ -4186,18 +4313,24 @@ def _tagdiff_assets_for_pkg(pkg):
                 dirs.append(pp)
 
     traj_dir, adapter_dir = pkg.get("traj_dir"), pkg.get("adapter_dir")
+    is_bundled = bool(pkg.get("is_bundled"))
     if traj_dir is not None:
-        _add(traj_dir); _add(Path(traj_dir).parent)
+        _add(traj_dir)
     if adapter_dir is not None:
-        _add(Path(adapter_dir).parent / "traj_cnn")
-        _add(Path(adapter_dir) / "traj_cnn")
-        _add(Path(adapter_dir).parent); _add(adapter_dir)
+        ad_p = Path(adapter_dir)
+        _add(ad_p / "traj_cnn")
+        _add(ad_p)
+        if not is_bundled or ad_p.name.lower() in ("final", "adapter"):
+            _add(ad_p.parent / "traj_cnn")
+            _add(ad_p.parent)
+    if traj_dir is not None and not is_bundled:
+        _add(Path(traj_dir).parent)
     for d in dirs:
         h, e = d / "tagdiff_head.json", d / "tagdiff_zero_shot_eval.npz"
         if h.is_file() and e.is_file():
             return h, e
     slug = str(pkg.get("matched_slug") or "").lower()
-    if slug:
+    if slug and not is_bundled:
         heads = [p for p in index_files()
                  if p.name == "tagdiff_head.json" and slug in str(p).lower()]
         for h in heads:
@@ -4502,7 +4635,8 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
     joint_base_oof = base_oof if base_oof is not None else oof_lp
     joint_base_test = base_test if base_test is not None else test_lp
     collect_joint = bool(atlas_channels and atlas_channels.get("train")) or any(
-        p.get("eval_npz") is not None or p.get("traj_dir") is not None for p in pkgs)
+        p.get("eval_npz") is not None or p.get("traj_dir") is not None
+        or _tagdiff_assets_for_pkg(p)[0] is not None for p in pkgs)
     train_clm18 = np.full((len(train_ids), C), np.nan)
     test_clm18 = np.full((len(test_ids), C), np.nan)
     train_traj18 = np.full((len(train_ids), C), np.nan)
@@ -4548,9 +4682,6 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
         base_dir, clm_quant = _resolve_clm_base_and_quant(pkg.get("backbone", ""), tag)
         try:
             ll_oof, eval_ids = _align_clm_ll(pkg["eval_npz"], train_ids, fam_cols)
-            if ll_oof is None:
-                log("stage5b", family=tag, status="skipped-no-aligned-ll")
-                continue
             td_head = td_eval = None
             if collect_joint and td_available:
                 td_head, td_eval = _tagdiff_assets_for_pkg(pkg)
@@ -4575,7 +4706,15 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                 except Exception as exc:
                     log("stage5b", family=tag, status="joint-train-collect-failed",
                         err=repr(exc)[:140])
-            delta_oof = ll_oof - ll_oof.mean(axis=1, keepdims=True)
+            if ll_oof is None:
+                if td_head is not None and td_delta_train_staged is not None:
+                    delta_oof = np.nan_to_num(
+                        td_delta_train_staged[:, list(fam_cols)], nan=0.0)
+                else:
+                    log("stage5b", family=tag, status="skipped-no-aligned-ll")
+                    continue
+            else:
+                delta_oof = ll_oof - ll_oof.mean(axis=1, keepdims=True)
             route_oof_src = joint_base_oof if collect_joint else cur_oof
             route_test_src = joint_base_test if collect_joint else cur_test
             mask_oof = np.zeros(len(train_ids), dtype=bool)
@@ -4629,7 +4768,10 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
             if not improved:
                 log("stage5b", family=tag, status="clm-no-cv-gain-collecting-for-joint",
                     w=round(float(w_clm), 4), routed=int(mask_oof.sum()))
-            if use_par_2gpu and j["idx"] in par_results:
+            if use_par_2gpu:
+                if j["idx"] not in par_results:
+                    log("stage5b", family=tag, status="skipped-par-worker-no-result")
+                    continue
                 ll_test, chunk_dicts, scored = par_results[j["idx"]]
             else:
                 clm_res_s = float(os.environ.get("NTLLM_CLM_RESERVE_S", "1500"))
@@ -4986,13 +5128,203 @@ def _apply_post_f2_len_temp(oof_lp, test_lp, train_texts, test_texts, y, prompts
         return oof_lp, test_lp
 
 
+def _kimi_binary_offset(lp: np.ndarray, kcol: int = KIMI_COL) -> np.ndarray:
+    """Binary Kimi-vs-rest log-odds offset ``B_{i,k} - LSE_{c!=k} B_{ic}``."""
+    lp = np.asarray(lp, dtype=np.float64)
+    other = [c for c in range(lp.shape[1]) if c != int(kcol)]
+    return lp[:, int(kcol)] - _lse(lp[:, other], axis=1)
+
+
+def _fit_kimi_binary_offset_ridge(X: np.ndarray, y_bin: np.ndarray,
+                                  offset: np.ndarray,
+                                  pen_diag: np.ndarray) -> np.ndarray:
+    """Minimize ``sum_i [softplus(o_i + X_i b) - y_i(o_i + X_i b)] + sum_j pen_j b_j^2``."""
+    from scipy.optimize import minimize
+    from scipy.special import expit
+
+    X = np.asarray(X, dtype=np.float64)
+    y_bin = np.asarray(y_bin, dtype=np.float64)
+    offset = np.asarray(offset, dtype=np.float64)
+    pen = np.asarray(pen_diag, dtype=np.float64)
+
+    def fun_grad(beta: np.ndarray):
+        eta = offset + X @ beta
+        val = float(np.sum(np.logaddexp(0.0, eta) - y_bin * eta)
+                    + np.dot(pen, beta * beta))
+        grad = X.T @ (expit(eta) - y_bin) + 2.0 * pen * beta
+        return val, grad
+
+    res = minimize(fun_grad, np.zeros(X.shape[1], dtype=np.float64),
+                   jac=True, method="L-BFGS-B",
+                   options={"maxiter": 400, "ftol": 1e-12, "gtol": 1e-8})
+    return np.asarray(res.x, dtype=np.float64)
+
+
+def _fit_kimi_k1_oof_and_deploy(base_oof: np.ndarray, X4_train: np.ndarray,
+                                k_rows: np.ndarray, y, prompts,
+                                X4_test: np.ndarray | None,
+                                lam_theta: float = 0.50,
+                                lam_b: float = 80.0):
+    """Strict 5-fold prompt-grouped OOF + full-train deploy fit for K1 (col 16 only)."""
+    from sklearn.model_selection import GroupKFold
+    from sklearn.preprocessing import StandardScaler
+
+    base_oof = to_logprobs(np.asarray(base_oof, dtype=np.float64))
+    N = base_oof.shape[0]
+    k_rows = np.asarray(k_rows, dtype=np.int64).ravel()
+    X4_train = np.asarray(X4_train, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.int64).ravel()
+    p_arr = np.asarray(prompts).ravel()
+    off_all = _kimi_binary_offset(base_oof, KIMI_COL)
+    y_bin_all = (y_arr == KIMI_COL).astype(np.float64)
+    pen = np.array([float(lam_b)] + [float(lam_theta)] * X4_train.shape[1], dtype=np.float64)
+
+    is_krow = np.zeros(N, dtype=bool)
+    is_krow[k_rows] = True
+    row_to_kpos = np.full(N, -1, dtype=np.int64)
+    row_to_kpos[k_rows] = np.arange(k_rows.size, dtype=np.int64)
+
+    oof_k1 = base_oof.copy()
+    n_splits = int(min(5, np.unique(p_arr).size))
+    if n_splits >= 2:
+        gkf = GroupKFold(n_splits=n_splits)
+        for ti, vi in gkf.split(np.zeros(N), y_arr, p_arr):
+            tr_sel = ti[is_krow[ti]]
+            va_sel = vi[is_krow[vi]]
+            if tr_sel.size < 5 or va_sel.size == 0:
+                continue
+            sc = StandardScaler().fit(X4_train[row_to_kpos[tr_sel]])
+            Atr = np.column_stack([np.ones(tr_sel.size), sc.transform(X4_train[row_to_kpos[tr_sel]])])
+            Ava = np.column_stack([np.ones(va_sel.size), sc.transform(X4_train[row_to_kpos[va_sel]])])
+            beta_f = _fit_kimi_binary_offset_ridge(Atr, y_bin_all[tr_sel], off_all[tr_sel], pen)
+            oof_k1[va_sel, KIMI_COL] += Ava @ beta_f
+            oof_k1[va_sel] = to_logprobs(oof_k1[va_sel])
+
+    sc_full = StandardScaler().fit(X4_train)
+    A_full = np.column_stack([np.ones(k_rows.size), sc_full.transform(X4_train)])
+    beta_full = _fit_kimi_binary_offset_ridge(A_full, y_bin_all[k_rows], off_all[k_rows], pen)
+    if X4_test is not None and len(X4_test) > 0:
+        A_te = np.column_stack([np.ones(len(X4_test)),
+                                sc_full.transform(np.asarray(X4_test, dtype=np.float64))])
+        test_shift = A_te @ beta_full
+    else:
+        test_shift = np.empty(0, dtype=np.float64)
+    return oof_k1, test_shift, beta_full
+
+
+def _fit_svd_lr_probe(P_tr: np.ndarray, y_tr: np.ndarray, P_eval: np.ndarray,
+                      n_classes: int = C, C_val: float = 0.01,
+                      zero_icpt: bool = True, tol: float = 1e-8) -> np.ndarray:
+    """Exact full-rank SVD L2 LogisticRegression on ``StandardScaler(pool_69)``.
+
+    Fitting multinomial L2 LR in the exact compact SVD basis ``US = U * S``
+    (where ``Z_tr = U diag(S) V^T``) is mathematically identical to full-rank
+    ``d``-dimensional LR on ``Z_tr`` while avoiding ``O(d)`` inner iterations.
+    Returns row-centered logits of shape ``(len(P_eval), n_classes)``.
+    """
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+
+    P_tr = np.asarray(P_tr, dtype=np.float64)
+    P_eval = np.asarray(P_eval, dtype=np.float64)
+    y_tr = np.asarray(y_tr, dtype=np.int64).ravel()
+    if P_tr.shape[0] < 3 or P_eval.shape[0] == 0 or np.unique(y_tr).size < 2:
+        return np.zeros((P_eval.shape[0], int(n_classes)), dtype=np.float64)
+    sc = StandardScaler().fit(P_tr)
+    Z_tr = sc.transform(P_tr)
+    Z_ev = sc.transform(P_eval)
+    U, S, Vt = np.linalg.svd(Z_tr, full_matrices=False)
+    US = U * S[None, :]
+    Z_ev_proj = Z_ev @ Vt.T
+    clf = LogisticRegression(C=float(C_val), solver="lbfgs", max_iter=500, tol=float(tol)).fit(US, y_tr)
+    coef_full = np.zeros((int(n_classes), US.shape[1]), dtype=np.float64)
+    icpt_full = np.zeros(int(n_classes), dtype=np.float64)
+    classes = [int(c) for c in clf.classes_]
+    if len(classes) == 2 and clf.coef_.shape[0] == 1:
+        coef_full[classes[1]] = 0.5 * clf.coef_[0]
+        coef_full[classes[0]] = -0.5 * clf.coef_[0]
+        icpt_full[classes[1]] = 0.5 * float(clf.intercept_[0])
+        icpt_full[classes[0]] = -0.5 * float(clf.intercept_[0])
+    else:
+        for idx_c, cls_id in enumerate(classes):
+            coef_full[cls_id] = clf.coef_[idx_c]
+            icpt_full[cls_id] = float(clf.intercept_[idx_c])
+    pl = Z_ev_proj @ coef_full.T
+    if not zero_icpt:
+        pl = pl + icpt_full
+    return pl - pl.mean(axis=1, keepdims=True)
+
+
+def _load_kimi_live_train_data(train_kimi_path: Path, pb_train_path: Path,
+                               train_ids: list[str]) -> dict | None:
+    """Align ``train_kimi_int3_oof.npz`` + ``pb_train_int4_d9.parquet`` strictly by ``train_ids``."""
+    try:
+        with _load_npz(train_kimi_path) as zk:
+            files = set(zk.files)
+            if not ({"ids", "kimi_mean", "kimi_tail16"} <= files):
+                return None
+            k_ids = [x.decode("utf-8", "replace") if isinstance(x, (bytes, np.bytes_)) else str(x)
+                     for x in np.asarray(zk["ids"]).tolist()]
+            k_mean = np.asarray(zk["kimi_mean"], dtype=np.float64).ravel()
+            k_tail = np.asarray(zk["kimi_tail16"], dtype=np.float64).ravel()
+            pool_raw = np.asarray(zk["pool_69"], dtype=np.float64) if "pool_69" in files else None
+        if not (len(k_ids) == k_mean.size == k_tail.size and len(k_ids) > 0):
+            return None
+        try:
+            pb_df = pd.read_parquet(pb_train_path, columns=["id", "glm53:lp_mean", "glm53:lp_tail32"])
+        except Exception:
+            pb_df = pd.read_parquet(pb_train_path)
+        if not ({"id", "glm53:lp_mean", "glm53:lp_tail32"} <= set(pb_df.columns)):
+            return None
+        pb_ids = pb_df["id"].astype(str).tolist()
+        pb_m = pd.to_numeric(pb_df["glm53:lp_mean"], errors="coerce").to_numpy(dtype=np.float64)
+        pb_t32 = pd.to_numeric(pb_df["glm53:lp_tail32"], errors="coerce").to_numpy(dtype=np.float64)
+        pb_map = {pid: (float(m), float(t32))
+                  for pid, m, t32 in zip(pb_ids, pb_m, pb_t32)
+                  if np.isfinite(m) and np.isfinite(t32)}
+        id_to_row = {str(tid): i for i, tid in enumerate(train_ids)}
+        recs: list[tuple[int, int, float, float, float, float]] = []
+        seen_r: set[int] = set()
+        for src_i, tid in enumerate(k_ids):
+            r = id_to_row.get(tid)
+            g = pb_map.get(tid)
+            if r is None or g is None or r in seen_r:
+                continue
+            km_v, kt_v = float(k_mean[src_i]), float(k_tail[src_i])
+            if not (np.isfinite(km_v) and np.isfinite(kt_v)):
+                continue
+            seen_r.add(r)
+            recs.append((r, src_i, km_v, kt_v, g[0], g[1]))
+        if len(recs) < 20:
+            return None
+        recs.sort(key=lambda t: t[0])
+        k_rows = np.array([t[0] for t in recs], dtype=np.int64)
+        src_idx = np.array([t[1] for t in recs], dtype=np.int64)
+        X4 = np.array([[t[2], t[3], t[4], t[5]] for t in recs], dtype=np.float64)
+        pool_tr, pool_rows = None, None
+        if pool_raw is not None and pool_raw.ndim == 2 and pool_raw.shape[0] == len(k_ids) and pool_raw.shape[1] > 0:
+            p_al = pool_raw[src_idx]
+            p_ok = np.isfinite(p_al).all(axis=1)
+            if int(p_ok.sum()) >= 20:
+                pool_tr = p_al[p_ok]
+                pool_rows = k_rows[p_ok]
+        return {"k_rows": k_rows, "X4": X4, "pool_69": pool_tr, "pool_rows": pool_rows}
+    except Exception as exc:
+        log("stage6k", status="live-train-load-failed", err=repr(exc)[:140])
+        return None
+
+
 def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test):
     """Standalone Kimi-K3 INT3 + layer-69 probe stage (after Stage-6s/6x/6t, before Stage-7 DP).
 
-    Loads persisted GLM-5.3 INT4 stats from ``SCRATCH/stage4_glm/glm_int4_stats.npz``
-    (independent of Flash IQ3) and applies an anti-overfit guard to
-    ``kprobe_d9_69_c01.npz`` via ``NTLLM_KPROBE_MODE`` (default ``"zero_icpt"``,
-    also supporting ``"off"`` and legacy ``"raw"``).
+    Loads persisted GLM-5.3 INT4 ``[mean_lp, tail16_lp, tail32_lp]`` stats from
+    ``SCRATCH/stage4_glm/glm_int4_stats.npz`` (independent of Flash IQ3).
+    When ``NTLLM_KIMI_LIVE_FIT`` (default ``"1"``) is enabled and
+    ``train_kimi_int3_oof.npz`` + ``pb_train_int4_d9.parquet`` are attached, fits
+    strict 5-fold ``prompt_id``-grouped ``K1`` (4-feat binary offset, col 16 only)
+    and full-rank SVD 18-class ``pool_69`` probe live on ``cur_oof`` (updating
+    both ``cur_oof`` OOF and ``cur_test``). Falls back seamlessly to the legacy
+    Siddhant JSON + ``kprobe_d9_69_c01.npz`` path otherwise.
     """
     tag = "stage6k"
     if cur_test is None or cur_oof is None:
@@ -5012,29 +5344,47 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
         kimi_prefix = find_file("kimi_prefix.txt")
         kprobe_path = find_file("kprobe_d9_69_c01.npz")
         fusion_path = find_file("kint3_fusion_d9i_top3_kp69.json")
-        if kimi_prefix is None or fusion_path is None:
+        live_fit_env = os.environ.get("NTLLM_KIMI_LIVE_FIT", "1").strip().lower() not in (
+            "0", "false", "no", "off")
+        train_kimi_path = find_file("train_kimi_int3_oof.npz") if live_fit_env else None
+        pb_train_path = find_file("pb_train_int4_d9.parquet") if live_fit_env else None
+        live_data = (
+            _load_kimi_live_train_data(train_kimi_path, pb_train_path, train_ids)
+            if (train_kimi_path is not None and pb_train_path is not None) else None
+        )
+        use_live = (live_data is not None)
+        if kimi_prefix is None or (not use_live and fusion_path is None):
             log(tag, status="kimi-skipped-missing-assets",
-                prefix=bool(kimi_prefix), fusion=bool(fusion_path))
+                prefix=bool(kimi_prefix), fusion=bool(fusion_path),
+                live_oof=bool(train_kimi_path), pb_train=bool(pb_train_path))
             return cur_oof, cur_test
         frame = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
         text_by_id = dict(zip(frame["id"].astype(str), frame["text"].astype(str)))
         texts = [text_by_id.get(i, "") for i in test_ids]
-        cfg = json.loads(fusion_path.read_text())
-        tail_from = int(cfg.get("tail_from", 16))
+        cfg = json.loads(fusion_path.read_text()) if (not use_live and fusion_path is not None) else {}
+        tail_from = 16 if use_live else int(cfg.get("tail_from", 16))
         work4 = SCRATCH / "stage4_glm"; work4.mkdir(parents=True, exist_ok=True)
-        # Load persisted GLM-5.3 INT4 [mean_lp, tail_lp] stats (fallback to glm_out.tsv).
-        sg_stats: dict[int, tuple[float, float]] = {}
+        # Load persisted GLM-5.3 INT4 [mean_lp, tail16_lp, tail32_lp] stats
+        # (backward-compatible with 2-col files; fallback to glm_out.tsv).
+        sg_stats: dict[int, tuple[float, float, float]] = {}
         stats_p = work4 / "glm_int4_stats.npz"
         if stats_p.is_file():
             try:
                 with np.load(stats_p, allow_pickle=False) as zs:
                     saved_tf = int(zs["tail_from"]) if "tail_from" in zs.files else 16
-                    if saved_tf == tail_from and "rows" in zs.files and "stats" in zs.files:
+                    if "rows" in zs.files and "stats" in zs.files:
                         r_arr = np.asarray(zs["rows"], dtype=np.int64).ravel()
-                        s_arr = np.asarray(zs["stats"], dtype=np.float64).reshape(-1, 2)
-                        for r_i, v_i in zip(r_arr.tolist(), s_arr):
-                            if np.isfinite(v_i).all():
-                                sg_stats[int(r_i)] = (float(v_i[0]), float(v_i[1]))
+                        s_arr = np.asarray(zs["stats"], dtype=np.float64)
+                        if s_arr.ndim == 2 and s_arr.shape[0] == r_arr.size:
+                            if s_arr.shape[1] >= 3 and (use_live or saved_tf == tail_from):
+                                for r_i, v_i in zip(r_arr.tolist(), s_arr):
+                                    if np.isfinite(v_i[:3]).all():
+                                        sg_stats[int(r_i)] = (float(v_i[0]), float(v_i[1]), float(v_i[2]))
+                            elif s_arr.shape[1] == 2 and saved_tf == tail_from \
+                                    and (not use_live or not (work4 / "glm_out.tsv").is_file()):
+                                for r_i, v_i in zip(r_arr.tolist(), s_arr):
+                                    if np.isfinite(v_i[:2]).all():
+                                        sg_stats[int(r_i)] = (float(v_i[0]), float(v_i[1]), float(v_i[1]))
             except Exception as exc:
                 log(tag, status="glm-stats-load-failed", err=repr(exc)[:120])
         if not sg_stats and (work4 / "glm_out.tsv").is_file():
@@ -5047,13 +5397,19 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                             continue
                         try:
                             r = pbfeat.parse_m2(line)
-                            ridx = int(r[0]) if isinstance(r, (tuple, list)) and len(r) == 2 else int(line.split("\t", 1)[0].split()[0])
-                            arr = np.asarray(r[1] if isinstance(r, (tuple, list)) and len(r) == 2 else r, dtype=np.float64)
-                            col0 = arr[:, 0]
-                            if col0.size > 0 and np.isfinite(col0).all():
-                                m_v = float(col0.mean())
-                                t_v = float(col0[tail_from:].mean()) if col0.size > tail_from else m_v
-                                sg_stats[ridx] = (m_v, t_v)
+                            items = (
+                                list(r.items()) if isinstance(r, dict)
+                                else [(r[0], r[1])] if isinstance(r, (tuple, list)) and len(r) == 2
+                                else [(int(line.split("\t", 1)[0].split()[0]), r)]
+                            )
+                            for k2, v2 in items:
+                                arr = np.asarray(v2, dtype=np.float64)
+                                col0 = arr[:, 0] if arr.ndim == 2 else arr.ravel()
+                                if col0.size > 0 and np.isfinite(col0).all():
+                                    m_v = float(col0.mean())
+                                    t_v = float(col0[tail_from:].mean()) if col0.size > tail_from else m_v
+                                    t32_v = float(col0[32:].mean()) if col0.size > 32 else m_v
+                                    sg_stats[int(k2)] = (m_v, t_v, t32_v)
                         except Exception:
                             continue
                 except Exception as exc:
@@ -5070,7 +5426,7 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                 tok = Tokenizer.from_file(str(tok_json))
             except Exception:
                 tok = None
-        kimi_topk_use = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "4")))
+        kimi_topk_use = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "5")))
         kimi_tok_cap = int(os.environ.get("NTLLM_KIMI_TOK_CAP", "132000"))
         cur_test = np.asarray(cur_test, dtype=np.float64).copy()
         cand_k = _topk_rows(cur_test, [KIMI_COL], k=kimi_topk_use).tolist()
@@ -5133,14 +5489,125 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                 except Exception:
                     continue
         both = [i for i in sel_k if i in kimi_lp and i in sg_stats]
-        mean4 = np.asarray(cfg.get("mean", np.zeros(4)), dtype=np.float64)
-        scale4 = np.asarray(cfg.get("scale", np.ones(4)), dtype=np.float64)
-        W_mat = np.asarray(cfg.get("W"), dtype=np.float64) if "W" in cfg else None
-        rows_aff: list[int] = []
+        kprobe_mode = os.environ.get("NTLLM_KPROBE_MODE", "zero_icpt").strip().lower()
+        if kprobe_mode not in ("zero_icpt", "off", "raw"):
+            log(tag, status="unknown-kprobe-mode-default-zero-icpt", got=kprobe_mode)
+            kprobe_mode = "zero_icpt"
 
         def _tail_mean(v: np.ndarray, k0: int) -> float:
             return float(v[k0:].mean()) if len(v) > k0 else float(v.mean())
 
+        pooled_path = work4 / "pooled.npz"
+
+        if use_live:
+            base_oof = to_logprobs(np.asarray(cur_oof, dtype=np.float64))
+            new_oof = base_oof.copy()
+            new_test = cur_test.copy()
+            oof_nll_before = float(_balanced_nll(base_oof, y))
+            cur_nll = oof_nll_before
+            rows_aff_test: list[int] = []
+            rows_aff_oof: set[int] = set()
+            k1_beta_list: list[float] = []
+            k1_applied = False
+            probe_applied = False
+
+            if both:
+                Xk_te = np.array([[float(kimi_lp[i].mean()),
+                                   _tail_mean(kimi_lp[i], 16),
+                                   sg_stats[i][0],
+                                   sg_stats[i][2]] for i in both], dtype=np.float64)
+                lam_theta = float(os.environ.get("NTLLM_KIMI_K1_LAM_THETA", "0.50"))
+                lam_b = float(os.environ.get("NTLLM_KIMI_K1_LAM_B", "80.0"))
+                oof_k1, shift_te, beta_full = _fit_kimi_k1_oof_and_deploy(
+                    base_oof, live_data["X4"], live_data["k_rows"], y, prompts, Xk_te,
+                    lam_theta=lam_theta, lam_b=lam_b)
+                k1_beta_list = [round(float(v), 4) for v in beta_full.tolist()]
+                nll_k1 = float(_balanced_nll(oof_k1, y)) if np.isfinite(oof_k1).all() else float("inf")
+                if np.isfinite(nll_k1) and nll_k1 < cur_nll and np.isfinite(shift_te).all():
+                    new_oof = oof_k1
+                    new_test[np.array(both, dtype=np.int64), KIMI_COL] += shift_te
+                    rows_aff_test.extend(both)
+                    rows_aff_oof.update(int(r) for r in live_data["k_rows"].tolist())
+                    cur_nll = nll_k1
+                    k1_applied = True
+
+            if kprobe_mode != "off" and pooled_path.exists() \
+                    and live_data["pool_69"] is not None and live_data["pool_rows"] is not None:
+                with np.load(pooled_path, allow_pickle=False) as zp:
+                    pool_te = np.asarray(zp["pool_69"], dtype=np.float64) \
+                        if "pool_69" in zp.files else None
+                    prows = np.asarray(zp["rows"], dtype=np.int64).ravel() \
+                        if "rows" in zp.files else np.array(sel_k, dtype=np.int64)
+                P_tr = live_data["pool_69"]
+                p_rows_tr = live_data["pool_rows"]
+                if pool_te is not None and pool_te.ndim == 2 \
+                        and pool_te.shape[0] == prows.size \
+                        and pool_te.shape[1] == P_tr.shape[1]:
+                    te_ok = np.isfinite(pool_te).all(axis=1)
+                    if te_ok.any():
+                        from sklearn.model_selection import GroupKFold
+                        zero_icpt = (kprobe_mode == "zero_icpt")
+                        probe_c = float(os.environ.get("NTLLM_KIMI_PROBE_C", "0.01"))
+                        probe_alpha = float(os.environ.get("NTLLM_KIMI_PROBE_ALPHA", "0.10"))
+                        y_arr = np.asarray(y, dtype=np.int64).ravel()
+                        p_arr = np.asarray(prompts).ravel()
+                        N_tr = new_oof.shape[0]
+                        is_prow = np.zeros(N_tr, dtype=bool)
+                        is_prow[p_rows_tr] = True
+                        row_to_ppos = np.full(N_tr, -1, dtype=np.int64)
+                        row_to_ppos[p_rows_tr] = np.arange(p_rows_tr.size, dtype=np.int64)
+                        oof_probe = new_oof.copy()
+                        n_splits = int(min(5, np.unique(p_arr).size))
+                        if n_splits >= 2:
+                            gkf = GroupKFold(n_splits=n_splits)
+                            for ti, vi in gkf.split(np.zeros(N_tr), y_arr, p_arr):
+                                tr_sel = ti[is_prow[ti]]
+                                va_sel = vi[is_prow[vi]]
+                                if tr_sel.size < 5 or va_sel.size == 0:
+                                    continue
+                                pl_va = _fit_svd_lr_probe(
+                                    P_tr[row_to_ppos[tr_sel]], y_arr[tr_sel],
+                                    P_tr[row_to_ppos[va_sel]], n_classes=C,
+                                    C_val=probe_c, zero_icpt=zero_icpt)
+                                oof_probe[va_sel] = to_logprobs(oof_probe[va_sel] + probe_alpha * pl_va)
+                        pl_te = _fit_svd_lr_probe(
+                            P_tr, y_arr[p_rows_tr], pool_te[te_ok],
+                            n_classes=C, C_val=probe_c, zero_icpt=zero_icpt)
+                        nll_probe = float(_balanced_nll(oof_probe, y)) if np.isfinite(oof_probe).all() else float("inf")
+                        if np.isfinite(nll_probe) and nll_probe < cur_nll \
+                                and pl_te.shape == (int(te_ok.sum()), C) and np.isfinite(pl_te).all():
+                            pr_valid = prows[te_ok]
+                            new_oof = oof_probe
+                            new_test[pr_valid] += probe_alpha * pl_te
+                            rows_aff_test.extend(pr_valid.tolist())
+                            rows_aff_oof.update(int(r) for r in p_rows_tr.tolist())
+                            cur_nll = nll_probe
+                            probe_applied = True
+
+            if rows_aff_test:
+                uniq = np.array(sorted(set(rows_aff_test)), dtype=np.int64)
+                new_test[uniq] = to_logprobs(new_test[uniq])
+                write_submission(test_ids, new_test, "stage6k-kimi")
+                log(tag, status="kimi-ok", mode="live-k1-svd",
+                    oof_nll_before=round(oof_nll_before, 6),
+                    oof_nll_after=round(cur_nll, 6),
+                    k1_applied=k1_applied, probe_applied=probe_applied,
+                    k1_beta=k1_beta_list, rows_oof=len(rows_aff_oof),
+                    rows_test=int(uniq.size), both=len(both),
+                    sg_stats=len(sg_stats), kprobe_mode=kprobe_mode)
+                return new_oof, new_test
+            log(tag, status="kimi-no-rows-updated", mode="live-k1-svd",
+                oof_nll_before=round(oof_nll_before, 6),
+                oof_nll_after=round(cur_nll, 6), k1_beta=k1_beta_list,
+                sel=len(sel_k), kimi_lp=len(kimi_lp), both=len(both),
+                sg_stats=len(sg_stats), kprobe_mode=kprobe_mode)
+            return cur_oof, cur_test
+
+        # Legacy Siddhant JSON + kprobe_d9_69_c01.npz fallback (when train_kimi_int3_oof.npz is absent).
+        mean4 = np.asarray(cfg.get("mean", np.zeros(4)), dtype=np.float64)
+        scale4 = np.asarray(cfg.get("scale", np.ones(4)), dtype=np.float64)
+        W_mat = np.asarray(cfg.get("W"), dtype=np.float64) if "W" in cfg else None
+        rows_aff: list[int] = []
         if both and W_mat is not None and W_mat.shape == (4, C):
             Xk = np.array([[float(kimi_lp[i].mean()),
                             _tail_mean(kimi_lp[i], tail_from),
@@ -5151,11 +5618,6 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
             cur_test = cur_test.copy()
             cur_test[np.array(both, dtype=np.int64), KIMI_COL] += shift
             rows_aff.extend(both)
-        kprobe_mode = os.environ.get("NTLLM_KPROBE_MODE", "zero_icpt").strip().lower()
-        if kprobe_mode not in ("zero_icpt", "off", "raw"):
-            log(tag, status="unknown-kprobe-mode-default-zero-icpt", got=kprobe_mode)
-            kprobe_mode = "zero_icpt"
-        pooled_path = work4 / "pooled.npz"
         if kprobe_mode != "off" and pooled_path.exists() and kprobe_path is not None:
             with np.load(pooled_path, allow_pickle=False) as zp:
                 pool = np.asarray(zp["pool_69"], dtype=np.float64) \
@@ -5190,10 +5652,10 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
             uniq = np.array(sorted(set(rows_aff)), dtype=np.int64)
             cur_test[uniq] = to_logprobs(cur_test[uniq])
             write_submission(test_ids, cur_test, "stage6k-kimi")
-            log(tag, status="kimi-ok", rows=int(uniq.size), both=len(both),
-                sg_stats=len(sg_stats), kprobe_mode=kprobe_mode)
+            log(tag, status="kimi-ok", mode="legacy-siddhant", rows=int(uniq.size),
+                both=len(both), sg_stats=len(sg_stats), kprobe_mode=kprobe_mode)
         else:
-            log(tag, status="kimi-no-rows-updated", sel=len(sel_k),
+            log(tag, status="kimi-no-rows-updated", mode="legacy-siddhant", sel=len(sel_k),
                 kimi_lp=len(kimi_lp), sg_stats=len(sg_stats), kprobe_mode=kprobe_mode)
     except Exception as exc:
         log(tag, status="kimi-failed", err=repr(exc)[:160])
