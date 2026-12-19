@@ -876,6 +876,18 @@ def triangular_chunk_gated_delta_rule(
     return core_attn_out, last_recurrent_state
 
 
+def _torch_causal_conv1d_fn(x, weight, bias=None, activation=None, **_kwargs):
+    '''Pure-PyTorch causal depthwise conv1d matching transformers 5.x causal_conv1d_fn.'''
+    w = weight if weight.ndim == 3 else weight.unsqueeze(1)
+    k = w.shape[-1]
+    w = w.to(dtype=x.dtype, device=x.device)
+    b = bias.to(dtype=x.dtype, device=x.device) if bias is not None else None
+    out = F.conv1d(x, w, b, padding=k - 1, groups=x.shape[1])[..., :x.shape[-1]]
+    if activation in ("silu", "swish"):
+        out = F.silu(out)
+    return out
+
+
 def _patch_qwen35_modules():
     for mname in (
         "transformers.models.qwen3_5.modeling_qwen3_5",
@@ -886,9 +898,7 @@ def _patch_qwen35_modules():
             if hasattr(qm, "FusedRMSNormGated"):
                 qm.FusedRMSNormGated = None
             if hasattr(qm, "causal_conv1d_fn"):
-                qm.causal_conv1d_fn = None
-            if hasattr(qm, "causal_conv1d_update"):
-                qm.causal_conv1d_update = None
+                qm.causal_conv1d_fn = _torch_causal_conv1d_fn
             if hasattr(qm, "chunk_gated_delta_rule"):
                 qm.chunk_gated_delta_rule = triangular_chunk_gated_delta_rule
             if hasattr(qm, "torch_chunk_gated_delta_rule"):
@@ -1186,9 +1196,7 @@ def main():
         if la is not None:
             la.chunk_gated_delta_rule = triangular_chunk_gated_delta_rule
             if hasattr(la, "causal_conv1d_fn"):
-                la.causal_conv1d_fn = None
-            if hasattr(la, "causal_conv1d_update"):
-                la.causal_conv1d_update = None
+                la.causal_conv1d_fn = _torch_causal_conv1d_fn
             n_la_patched += 1
     print("q38r-dual loaded in %.0f s | linear_attn_patched=%d | GPU memory %s" % (
         time.time() - t0, n_la_patched,
@@ -6502,6 +6510,142 @@ def _hybrid_prune_triangle_support(cluster: list[int],
     return [], ejected
 
 
+def _hybrid_pass2_mutual_active_merge(
+    clusters_p1: list[list[int]],
+    n: int,
+    ci: np.ndarray,
+    cj: np.ndarray,
+    h_vals: np.ndarray,
+    is_direct: np.ndarray,
+    tau_avg: float,
+    tau_min: float,
+    cap: int,
+    min_group_size: int = 3,
+) -> tuple[list[list[int]], int]:
+    """Pass-2 single-round mutual active-cluster merge (0 singletons/pairs touched).
+
+    Only active clusters (``|C| >= max(3, min_group_size)``) participate; all
+    smaller clusters remain strictly untouched. Pair ``(A, B)`` is eligible iff
+    ``|A| + |B| <= cap``, cross-cluster mean score ``s(A, B) >= tau_avg``
+    (pairs outside candidate graph ``C`` treated as ``0.0``), and every node in
+    ``A`` has ``>= 2`` direct edges (``is_direct`` & ``h >= tau_min``) into
+    ``B`` and vice versa. Merges ``(A, B)`` in one simultaneous round iff they
+    are strict mutual argmax partners (tie-broken deterministically by cluster
+    order).
+    """
+    active_min = max(3, int(min_group_size))
+    inactive = [list(cl) for cl in clusters_p1 if len(cl) < active_min]
+    active = [list(cl) for cl in clusters_p1 if len(cl) >= active_min]
+    if len(active) < 2 or len(ci) == 0:
+        return [list(cl) for cl in clusters_p1], 0
+
+    cid_of = np.full(n, -1, dtype=np.int32)
+    for cid, cl in enumerate(active):
+        for u in cl:
+            cid_of[u] = cid
+
+    ca_arr = cid_of[ci]
+    cb_arr = cid_of[cj]
+    cross_mask = (ca_arr >= 0) & (cb_arr >= 0) & (ca_arr != cb_arr)
+
+    cross_h_sum: dict[tuple[int, int], float] = {}
+    dir_deg: dict[tuple[int, int], int] = {}
+
+    if cross_mask.any():
+        c_u = ci[cross_mask].tolist()
+        c_v = cj[cross_mask].tolist()
+        c_ca = ca_arr[cross_mask].tolist()
+        c_cb = cb_arr[cross_mask].tolist()
+        c_h = h_vals[cross_mask].tolist()
+        c_d = is_direct[cross_mask].tolist()
+
+        for u, v, ca, cb, hv, is_d in zip(c_u, c_v, c_ca, c_cb, c_h, c_d):
+            key = (ca, cb) if ca < cb else (cb, ca)
+            cross_h_sum[key] = cross_h_sum.get(key, 0.0) + hv
+            if is_d and hv >= tau_min:
+                k_ub = (u, cb)
+                dir_deg[k_ub] = dir_deg.get(k_ub, 0) + 1
+                k_va = (v, ca)
+                dir_deg[k_va] = dir_deg.get(k_va, 0) + 1
+
+    eligible_adj: dict[int, list[tuple[int, float]]] = {}
+    eligible_pairs: list[tuple[int, int, float]] = []
+
+    for (a, b), h_sum in cross_h_sum.items():
+        ma, mb = active[a], active[b]
+        la, lb = len(ma), len(mb)
+        if la + lb > cap:
+            continue
+        s_ab = h_sum / float(la * lb)
+        if s_ab < tau_avg:
+            continue
+        if not all(dir_deg.get((u, b), 0) >= 2 for u in ma):
+            continue
+        if not all(dir_deg.get((v, a), 0) >= 2 for v in mb):
+            continue
+        eligible_pairs.append((a, b, s_ab))
+        eligible_adj.setdefault(a, []).append((b, s_ab))
+        eligible_adj.setdefault(b, []).append((a, s_ab))
+
+    best_partner: dict[int, int] = {}
+    for a, partners in eligible_adj.items():
+        partners_sorted = sorted(partners, key=lambda kv: (-kv[1], kv[0]))
+        best_partner[a] = partners_sorted[0][0]
+
+    merged_set: set[int] = set()
+    n_merges = 0
+    clusters_out: list[list[int]] = list(inactive)
+
+    for a, b, _s_ab in sorted(eligible_pairs, key=lambda t: (-t[2], t[0], t[1])):
+        if best_partner.get(a) == b and best_partner.get(b) == a:
+            merged_set.add(a)
+            merged_set.add(b)
+            clusters_out.append(sorted(active[a] + active[b]))
+            n_merges += 1
+
+    for cid, cl in enumerate(active):
+        if cid not in merged_set:
+            clusters_out.append(cl)
+    clusters_out.sort(key=lambda g: g[0])
+    return clusters_out, n_merges
+
+
+def _hybrid_compute_cluster_stability(
+    clusters: list[list[int]],
+    c_high: list[list[int]],
+    n_rows: int,
+    min_group_size: int = 3,
+) -> list[float]:
+    """Compute stability fraction ``s_G`` in ``[0, 1]`` against ``C_0.65``.
+
+    For ``|G| >= max(3, min_group_size)``:
+        ``s_G = sum_{H in C_0.65} C(|G intersect H|, 2) / C(|G|, 2)``
+    For inactive clusters (``|G| < max(3, min_group_size)``): ``0.0``.
+    """
+    active_min = max(3, int(min_group_size))
+    node_to_hid = np.full(n_rows, -1, dtype=np.int32)
+    for hid, h_members in enumerate(c_high):
+        for u in h_members:
+            node_to_hid[u] = hid
+
+    s_list: list[float] = []
+    for g in clusters:
+        k = len(g)
+        if k < active_min:
+            s_list.append(0.0)
+            continue
+        counts: dict[int, int] = {}
+        for u in g:
+            hid = int(node_to_hid[u])
+            if hid >= 0:
+                counts[hid] = counts.get(hid, 0) + 1
+        num = sum(c * (c - 1) // 2 for c in counts.values())
+        den = k * (k - 1) // 2
+        sg = float(num) / float(den)
+        s_list.append(min(1.0, max(0.0, sg)))
+    return s_list
+
+
 def _dp_hybrid_v2_clusters(
     texts: list[str],
     test_ids: list[str],
@@ -6511,6 +6655,9 @@ def _dp_hybrid_v2_clusters(
     tau_min: float = 0.15,
     cap: int = 18,
     *,
+    pass2: bool = False,
+    tau_high: float = 0.65,
+    min_group_size: int = 3,
     fallback_thr: float = 0.19,
     fallback_floor: float = 0.11,
     info: dict | None = None,
@@ -6523,10 +6670,14 @@ def _dp_hybrid_v2_clusters(
     de-authored embedding cosines + geometric lexical TF-IDF ``L``, builds the
     2-hop candidate graph in ``int32`` via 256-row chunked rank/top-k ops, and
     runs exact dual-threshold average-linkage merge with deferred direct-edge
-    support and iterative ``A_direct`` triangle pruning.
+    support and iterative ``A_direct`` triangle pruning, recording the
+    ``tau_high`` (0.65) stability snapshot along the same Pass-1 trajectory
+    and optionally running Pass-2 single-round mutual active-cluster merge
+    when ``pass2=True``.
 
     Any invariant or artifact violation logs clearly and falls back cleanly to
-    ``_dp_geom_content_clusters(texts, cap=cap, thr=fallback_thr, floor=fallback_floor)``.
+    ``_dp_geom_content_clusters(texts, cap=cap, thr=fallback_thr, floor=fallback_floor)``
+    with ``info["stab_s_g"] = None``.
     """
     import heapq
     from scipy import sparse
@@ -6541,6 +6692,8 @@ def _dp_hybrid_v2_clusters(
         if info is not None:
             info["effective_mode"] = "geom_tfidf_fallback"
             info["fallback_reason"] = reason
+            info["pass2_merges"] = 0
+            info["stab_s_g"] = None
         return _dp_geom_content_clusters(
             texts, cap=cap, thr=fallback_thr, floor=fallback_floor)
 
@@ -6700,8 +6853,11 @@ def _dp_hybrid_v2_clusters(
             info["effective_mode"] = "hybrid_v2"
             info["n_A_edges"] = n_A_edges
             info["n_C_pairs"] = 0
+            info["pass2_merges"] = 0
+            info["stab_s_g"] = [0.0] * n
         log("stage7_hybrid_v2", status="ok", n=n, tau_avg=tau_avg, tau_min=tau_min,
-            cap=cap, n_A_edges=n_A_edges, n_C_pairs=0, clusters=n,
+            cap=cap, pass2=bool(pass2), pass2_merges=0, mean_s_g=None,
+            n_A_edges=n_A_edges, n_C_pairs=0, clusters=n,
             clusters_ge3=0, rows_ge3=0, max_cluster_size=1,
             elapsed_s=round(time.time() - t0, 2))
         return clusters_out
@@ -6730,8 +6886,11 @@ def _dp_hybrid_v2_clusters(
             info["effective_mode"] = "hybrid_v2"
             info["n_A_edges"] = n_A_edges
             info["n_C_pairs"] = n_C_pairs
+            info["pass2_merges"] = 0
+            info["stab_s_g"] = [0.0] * n
         log("stage7_hybrid_v2", status="ok", n=n, tau_avg=tau_avg, tau_min=tau_min,
-            cap=cap, n_A_edges=n_A_edges, n_C_pairs=n_C_pairs, clusters=n,
+            cap=cap, pass2=bool(pass2), pass2_merges=0, mean_s_g=None,
+            n_A_edges=n_A_edges, n_C_pairs=n_C_pairs, clusters=n,
             clusters_ge3=0, rows_ge3=0, max_cluster_size=1,
             elapsed_s=round(time.time() - t0, 2))
         return clusters_out
@@ -6740,7 +6899,9 @@ def _dp_hybrid_v2_clusters(
     pj = cj[pass_mask]
     ph = h_vals[pass_mask]
     pd_arr = is_direct[pass_mask]
-    del ci, cj, h_vals, is_direct, pass_mask
+    del pass_mask
+    if not pass2:
+        del ci, cj, h_vals, is_direct
 
     nbrs: list[set[int]] = [set() for _ in range(n)]
     pair_sum: list[dict[int, float]] = [{} for _ in range(n)]
@@ -6768,6 +6929,8 @@ def _dp_hybrid_v2_clusters(
     members: dict[int, list[int]] = {i: [i] for i in range(n)}
     alive = [True] * n
     ver = [1] * n
+    tau_high_eff = max(float(tau_high), float(tau_avg))
+    raw_c_high: list[list[int]] | None = None
 
     while heap:
         neg_h, a, b_id, va, vb = heapq.heappop(heap)
@@ -6778,7 +6941,10 @@ def _dp_hybrid_v2_clusters(
             continue
         if not _hybrid_passes_direct_support(ma, mb, a_adj):
             continue
-        if -neg_h < float(tau_avg):
+        mean_h = -neg_h
+        if raw_c_high is None and mean_h < tau_high_eff:
+            raw_c_high = [sorted(cl) for cl in members.values()]
+        if mean_h < float(tau_avg):
             break
 
         ma.extend(mb)
@@ -6824,18 +6990,43 @@ def _dp_hybrid_v2_clusters(
         nbrs[b_id].clear()
         nbrs[a] = new_nbrs_a
 
+    if raw_c_high is None:
+        raw_c_high = [sorted(cl) for cl in members.values()]
+
     # Iterative fixed-point internal A_direct triangle pruning on k >= 3
-    clusters_out: list[list[int]] = []
-    for cl in members.values():
-        cl_s = sorted(cl)
-        if len(cl_s) < 3:
-            clusters_out.append(cl_s)
-        else:
-            core, ejected = _hybrid_prune_triangle_support(cl_s, a_adj)
-            if len(core) >= 3:
-                clusters_out.append(core)
-            clusters_out.extend(ejected)
-    clusters_out.sort(key=lambda g: g[0])
+    def _prune_raw_clusters(raw_cls: list[list[int]]) -> list[list[int]]:
+        pruned: list[list[int]] = []
+        for cl in raw_cls:
+            cl_s = sorted(cl)
+            if len(cl_s) < 3:
+                pruned.append(cl_s)
+            else:
+                core, ejected = _hybrid_prune_triangle_support(cl_s, a_adj)
+                if len(core) >= 3:
+                    pruned.append(core)
+                pruned.extend(ejected)
+        pruned.sort(key=lambda g: g[0])
+        return pruned
+
+    c_high = _prune_raw_clusters(raw_c_high)
+    clusters_p1 = _prune_raw_clusters(list(members.values()))
+    active_min = max(3, int(min_group_size))
+
+    if pass2:
+        clusters_out, pass2_merges = _hybrid_pass2_mutual_active_merge(
+            clusters_p1, n, ci, cj, h_vals, is_direct,
+            tau_avg=float(tau_avg), tau_min=float(tau_min),
+            cap=cap, min_group_size=active_min,
+        )
+        del ci, cj, h_vals, is_direct
+    else:
+        clusters_out = clusters_p1
+        pass2_merges = 0
+
+    stab_s_g = _hybrid_compute_cluster_stability(
+        clusters_out, c_high, n, min_group_size=active_min)
+    active_s_g = [sg for g, sg in zip(clusters_out, stab_s_g) if len(g) >= active_min]
+    mean_s_g = round(float(np.mean(active_s_g)), 4) if active_s_g else None
 
     clusters_ge3 = sum(1 for g in clusters_out if len(g) >= 3)
     rows_ge3 = sum(len(g) for g in clusters_out if len(g) >= 3)
@@ -6845,8 +7036,11 @@ def _dp_hybrid_v2_clusters(
         info["effective_mode"] = "hybrid_v2"
         info["n_A_edges"] = n_A_edges
         info["n_C_pairs"] = n_C_pairs
+        info["pass2_merges"] = pass2_merges
+        info["stab_s_g"] = stab_s_g
     log("stage7_hybrid_v2", status="ok", n=n, tau_avg=tau_avg, tau_min=tau_min,
-        cap=cap, n_A_edges=n_A_edges, n_C_pairs=n_C_pairs,
+        cap=cap, pass2=bool(pass2), pass2_merges=pass2_merges,
+        mean_s_g=mean_s_g, n_A_edges=n_A_edges, n_C_pairs=n_C_pairs,
         clusters=len(clusters_out), clusters_ge3=clusters_ge3,
         rows_ge3=rows_ge3, max_cluster_size=max_cl, elapsed_s=elapsed_s)
     return clusters_out
@@ -6879,18 +7073,32 @@ def _cluster_pigeonhole_risk(logp_group: np.ndarray) -> float:
 
 def _apply_soft_dp_decode(F, base_lp, rows_list, rho, kappa, rho_d,
                           min_group_size=3, dp_temp=1.0, dp_lam=1.0,
-                          dp_lam_max=None):
+                          dp_lam_max=None,
+                          group_stab: Sequence[float] | None = None):
     """Unified Soft-DP decode: pigeonhole guard -> EM -> log-delta damping -> rho_d blend.
 
     When ``dp_lam_max`` is given and exceeds ``dp_lam``, applies size-adaptive
     log-delta damping: ``dp_lam`` for ``k <= 4``, ramping linearly by
     ``+0.05 * (k - 4)`` up to ``dp_lam_max`` for larger high-cohesion panels.
+    When ``group_stab`` (aligned with ``rows_list``, ``s_G in [0, 1]``) is
+    also provided and ``dp_lam_max > dp_lam``, elevates ``lam_k`` smoothly via
+    ``lam_k_eff = lam_k + (dp_lam_max - lam_k) * s_G`` before multiplying by
+    ``cov_scale * (1.0 - r_G)``.
     """
     out_lp = np.asarray(base_lp, dtype=np.float64).copy()
     lam_lo = float(dp_lam)
     lam_hi = float(dp_lam_max) if dp_lam_max is not None else lam_lo
     if max(lam_lo, lam_hi) <= 0.0 or float(rho_d) <= 0.0:
         return out_lp
+    use_stab = (
+        group_stab is not None
+        and len(group_stab) == len(rows_list)
+        and dp_lam_max is not None
+        and lam_hi > lam_lo
+    )
+    if group_stab is not None and len(group_stab) != len(rows_list):
+        log("stage7_pg", status="stab-len-mismatch-ignore",
+            n_stab=len(group_stab), n_groups=len(rows_list))
     # Zero-parameter pigeonhole protection (Codex §3): detect false multi-duplicate
     # clusters BEFORE coverage scaling and EM so they never pollute pi_hat or flip rows.
     r_list = [
@@ -6908,7 +7116,8 @@ def _apply_soft_dp_decode(F, base_lp, rows_list, rho, kappa, rho_d,
     pg_blocked_rows = sum(len(r) for r, rg in zip(rows_list, r_list) if len(r) >= min_group_size and rg > 0.5)
     log("stage7_pg", clean_active_rows=int(clean_active_rows), total_rows=int(total_rows),
         cov_frac=round(float(cov_frac), 4), cov_scale=round(float(cov_scale), 4),
-        pg_blocked_clusters=int(pg_blocked_cnt), pg_blocked_rows=int(pg_blocked_rows))
+        pg_blocked_clusters=int(pg_blocked_cnt), pg_blocked_rows=int(pg_blocked_rows),
+        stab_damp=bool(use_stab))
     if cov_scale <= 1e-4 or clean_active_rows == 0:
         return out_lp
     em_rows: list[list[int]] = []
@@ -6934,7 +7143,16 @@ def _apply_soft_dp_decode(F, base_lp, rows_list, rho, kappa, rho_d,
         ba_arr = np.asarray(ba_probs[epos], dtype=np.float64)
         if ba_arr.shape != (k, C):
             continue
-        lam_raw = lam_lo if (lam_hi <= lam_lo or k <= 4) else min(lam_hi, lam_lo + 0.05 * (k - 4))
+        lam_k = lam_lo if (lam_hi <= lam_lo or k <= 4) else min(lam_hi, lam_lo + 0.05 * (k - 4))
+        if use_stab:
+            sg = float(group_stab[gi])
+            if np.isfinite(sg):
+                sg = min(1.0, max(0.0, sg))
+                lam_raw = lam_k + (lam_hi - lam_k) * sg
+            else:
+                lam_raw = lam_k
+        else:
+            lam_raw = lam_k
         lam_eff = lam_raw * cov_scale * (1.0 - rg)
         if lam_eff <= 1e-6:
             continue
@@ -7038,6 +7256,8 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
         cl_floor = float(os.environ.get("NTLLM_DP_CLUSTER_FLOOR", "0.11"))
         hyb_tau_avg = float(os.environ.get("NTLLM_HYBRID_TAU_AVG", "0.55"))
         hyb_tau_min = float(os.environ.get("NTLLM_HYBRID_TAU_MIN", "0.15"))
+        hyb_pass2 = os.environ.get("NTLLM_HYBRID_PASS2", "0") == "1"
+        stab_damp = os.environ.get("NTLLM_SOFT_DP_STAB_DAMP", "0") == "1"
     except Exception as exc:
         log("stage7", status="skipped-invalid-env", err=repr(exc)[:120])
         return test_lp
@@ -7059,6 +7279,8 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
 
     rows_list: list[list[int]] | None = None
     group_col = cl_mode
+    hyb_pass2_merges = 0
+    group_stab: list[float] | None = None
     if cl_mode == "hybrid_v2":
         if test_csv is None:
             log("stage7", status="hybrid-v2-skipped-no-test-csv")
@@ -7079,15 +7301,24 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
             rows_list = _dp_hybrid_v2_clusters(
                 ordered_texts, test_ids, emb_path, npz_path,
                 tau_avg=hyb_tau_avg, tau_min=hyb_tau_min, cap=18,
+                pass2=hyb_pass2, min_group_size=min_group_size,
                 fallback_thr=cl_thr, fallback_floor=cl_floor,
                 info=hyb_info,
             )
             if hyb_info.get("effective_mode") == "hybrid_v2":
-                group_col = f"hybrid_v2({hyb_tau_avg:.2f},{hyb_tau_min:.2f})"
+                hyb_pass2_merges = int(hyb_info.get("pass2_merges", 0))
+                if stab_damp:
+                    raw_stab = hyb_info.get("stab_s_g")
+                    if raw_stab is not None and len(raw_stab) == len(rows_list):
+                        group_stab = raw_stab
+                p2_tag = "+p2" if hyb_pass2 else ""
+                group_col = f"hybrid_v2({hyb_tau_avg:.2f},{hyb_tau_min:.2f}{p2_tag})"
             else:
                 group_col = f"hybrid_v2->geom_tfidf({cl_thr:.2f},{cl_floor:.2f})"
         except Exception as exc:
             log("stage7", status="hybrid-v2-failed-try-geom-tfidf", err=repr(exc)[:140])
+            hyb_pass2_merges = 0
+            group_stab = None
             try:
                 if ordered_texts is None:
                     t_df = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
@@ -7147,7 +7378,7 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
         out = _apply_soft_dp_decode(
             F, test_lp, rows_list, rho, kappa, rho_d,
             min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam,
-            dp_lam_max=dp_lam_max)
+            dp_lam_max=dp_lam_max, group_stab=group_stab)
     except Exception as exc:
         log("stage7", status="skipped-decode-failed", err=repr(exc)[:140])
         return test_lp
@@ -7158,9 +7389,24 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
     write_submission(test_ids, out, "stage7-dp")
     ge3_rows = sum(len(r) for r in rows_list if len(r) >= min_group_size)
     ge3_cnt = sum(1 for r in rows_list if len(r) >= min_group_size)
+    stab_active = bool(
+        group_stab is not None
+        and dp_lam_max is not None
+        and float(dp_lam_max) > float(dp_lam)
+    )
+    mean_s_g = None
+    if group_stab is not None:
+        active_sg = [
+            float(sg) for r, sg in zip(rows_list, group_stab)
+            if len(r) >= min_group_size and np.isfinite(sg)
+        ]
+        if active_sg:
+            mean_s_g = round(float(np.mean(active_sg)), 4)
     log("stage7", status="ok", rho_d=rho_d, rho=rho, kappa=kappa,
         min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam,
-        dp_lam_max=dp_lam_max, group_col=group_col, groups=len(rows_list),
+        dp_lam_max=dp_lam_max, group_col=group_col,
+        pass2_merges=hyb_pass2_merges, stab_damp=stab_active,
+        mean_s_g=mean_s_g, groups=len(rows_list),
         groups_ge3=ge3_cnt, rows_ge3=ge3_rows,
         max_group_size=max((len(r) for r in rows_list), default=0),
         W=int(dp_work_w), estimated_dp_s=round(est_dp_s, 1))
