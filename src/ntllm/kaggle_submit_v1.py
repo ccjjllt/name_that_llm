@@ -515,6 +515,38 @@ if __name__ == "__main__":
 """
 
 
+def _ids_sha256(ids: Sequence[str]) -> str:
+    """Short order-sensitive SHA-256 digest over a sequence of string IDs."""
+    import hashlib
+    h = hashlib.sha256()
+    for tid in ids:
+        h.update(str(tid).encode("utf-8", "ignore"))
+        h.update(b"\x00")
+    return h.hexdigest()[:24]
+
+
+def _validate_emb_array(E: np.ndarray, expected_n: int,
+                        expected_dim: int | None = None,
+                        chunk: int = 512) -> tuple[bool, str]:
+    """Validate embedding matrix shape, finiteness, and positive norms in chunks."""
+    if getattr(E, "ndim", 0) != 2:
+        return False, f"ndim={getattr(E, 'ndim', None)}"
+    if int(E.shape[0]) != int(expected_n):
+        return False, f"rows={E.shape[0]}!=expected={expected_n}"
+    if int(E.shape[1]) <= 0:
+        return False, f"dim={E.shape[1]}"
+    if expected_dim is not None and int(E.shape[1]) != int(expected_dim):
+        return False, f"dim={E.shape[1]}!=expected={expected_dim}"
+    for s in range(0, int(expected_n), chunk):
+        e = min(int(expected_n), s + chunk)
+        blk = np.asarray(E[s:e], dtype=np.float32)
+        if not np.isfinite(blk).all():
+            return False, "non-finite"
+        if not (np.linalg.norm(blk, axis=1) > 1e-6).all():
+            return False, "zero-norm"
+    return True, "ok"
+
+
 def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     """Qwen3-Embedding-8B blind clustering; writes groups.json + mates.json.
 
@@ -530,16 +562,24 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     """
     cached = SCRATCH / "test_groups.csv"
     meta_p = SCRATCH / "test_groups.meta.json"
+    emb_cache = SCRATCH / "qwen3_emb_test.npy"
+    emb_meta_p = SCRATCH / "qwen3_emb_test.meta.json"
+    workdir = kaggle_temp("qgroups")
+    emb_out = workdir / "group_emb.npy"
     emb = find_model_dir(["embedding", "8b"]) or find_model_dir(["embedding"])
     script = find_file("qwen_groups.py")
     manifest = find_manifest()  # optional; direct emb worker runs cleanly when None
     emb_mode = "qwen_groups_manifest" if (script is not None and manifest is not None) else "direct_qwen_emb_8b"
     import hashlib
     cache_sig: str | None = None
+    ids_csv_ok = False
+    ids_sig = _ids_sha256(test_ids)
     try:
         _sig_h = hashlib.sha256()
         _f_chk = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
-        _tmap = dict(zip(_f_chk["id"].astype(str), _f_chk["text"].astype(str)))
+        _csv_ids = _f_chk["id"].astype(str).tolist()
+        ids_csv_ok = (_csv_ids == test_ids and len(set(test_ids)) == len(test_ids))
+        _tmap = dict(zip(_csv_ids, _f_chk["text"].astype(str)))
         for _tid in test_ids:
             _sig_h.update(_tid.encode("utf-8", "ignore"))
             _sig_h.update(b"\x00")
@@ -549,19 +589,36 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
         cache_sig = _sig_h.hexdigest()[:24]
     except Exception:
         cache_sig = None
-    emb_cache = SCRATCH / "qwen3_emb_test.npy"
-    if cache_sig is not None and cached.exists() and (WORK / "groups.json").exists() and (WORK / "mates.json").exists() and emb_cache.exists():
+    if (cache_sig is not None and ids_csv_ok and cached.exists() and meta_p.exists()
+            and (WORK / "groups.json").exists() and (WORK / "mates.json").exists()
+            and emb_cache.exists() and emb_meta_p.exists()):
         try:
-            meta_obj = json.loads(meta_p.read_text()) if meta_p.exists() else {}
+            meta_obj = json.loads(meta_p.read_text())
+            emb_meta = json.loads(emb_meta_p.read_text())
             meta_ok = (meta_obj.get("sig") == cache_sig and meta_obj.get("mode") == emb_mode)
+            emb_dim = int(emb_meta.get("dim", 0))
+            emb_meta_ok = (
+                emb_meta.get("sig") == cache_sig
+                and int(emb_meta.get("n", -1)) == len(test_ids)
+                and emb_dim > 0
+                and emb_meta.get("ids_sha256") == ids_sig
+            )
             g = pd.read_csv(cached, dtype={"id": str})
             e_hdr = np.load(emb_cache, mmap_mode="r")
-            if meta_ok and e_hdr.ndim == 2 and e_hdr.shape[0] == len(test_ids) and "group_id" in g and "cluster_id" in g and set(g["id"]) == set(test_ids):
+            e_ok, _ = _validate_emb_array(e_hdr, len(test_ids), expected_dim=emb_dim)
+            if (meta_ok and emb_meta_ok and e_ok and "group_id" in g
+                    and "cluster_id" in g and len(g) == len(test_ids)
+                    and set(g["id"]) == set(test_ids)):
                 return g
         except Exception:
             pass
-    # Invalidate stale cache artifacts before recomputing so downstream never reads stale files on failure.
-    for _stale in (cached, meta_p, WORK / "groups.json", WORK / "mates.json", emb_cache):
+    # Invalidate stale cache artifacts (including group_emb.npy and qwen3_emb_test.*)
+    # before recomputing so downstream never reads stale files on failure.
+    for _stale in (
+        cached, meta_p, WORK / "groups.json", WORK / "mates.json",
+        emb_cache, emb_meta_p, emb_out,
+        SCRATCH / "qwen3_emb_test.tmp.npy", emb_meta_p.with_suffix(".json.tmp"),
+    ):
         try:
             if _stale.exists():
                 _stale.unlink()
@@ -573,8 +630,7 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
         return None
     SCRATCH.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
-    workdir = kaggle_temp("qgroups"); workdir.mkdir(parents=True, exist_ok=True)
-    emb_out = workdir / "group_emb.npy"
+    workdir.mkdir(parents=True, exist_ok=True)
     if script is not None and manifest is not None:
         cmd = [sys.executable, "-u", str(script), "--base", str(emb),
                "--assets", str(manifest.parent), "--query", str(test_csv),
@@ -589,14 +645,43 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     if not run_cmd(cmd, [emb_out], cap_s=3600):
         log("stage1", status="skipped-run-failed", mode=emb_mode); return None
     E = np.load(emb_out).astype(np.float64)
-    if E.ndim != 2 or E.shape[0] != len(test_ids):
+    if E.ndim != 2 or E.shape[0] != len(test_ids) or E.shape[1] <= 0:
         log("stage1", status="bad-emb-shape", shape=E.shape); return None
+    if not np.isfinite(E).all():
+        log("stage1", status="bad-emb-nonfinite", shape=E.shape); return None
     norms = np.linalg.norm(E, axis=1, keepdims=True)
-    En = E / np.where(norms > 0, norms, 1.0)
-    try:
-        np.save(SCRATCH / "qwen3_emb_test.npy", En.astype(np.float16))
-    except Exception:
-        pass
+    if not (norms > 1e-6).all():
+        log("stage1", status="bad-emb-zero-norm", min_norm=float(norms.min())); return None
+    En = E / norms
+    if ids_csv_ok:
+        tmp_emb = SCRATCH / "qwen3_emb_test.tmp.npy"
+        tmp_emb_meta = emb_meta_p.with_suffix(".json.tmp")
+        try:
+            En_f16 = En.astype(np.float16)
+            f16_ok, f16_reason = _validate_emb_array(
+                En_f16, len(test_ids), expected_dim=int(En.shape[1]))
+            if not f16_ok:
+                raise ValueError(f"fp16-emb-invalid:{f16_reason}")
+            np.save(tmp_emb, En_f16)
+            os.replace(tmp_emb, emb_cache)
+            tmp_emb_meta.write_text(json.dumps({
+                "sig": cache_sig,
+                "n": len(test_ids),
+                "dim": int(En.shape[1]),
+                "ids_sha256": ids_sig,
+            }))
+            os.replace(tmp_emb_meta, emb_meta_p)
+        except Exception as exc:
+            for _bad in (tmp_emb, tmp_emb_meta, emb_cache, emb_meta_p):
+                try:
+                    if _bad.exists():
+                        _bad.unlink()
+                except OSError:
+                    pass
+            log("stage1", status="emb-cache-save-failed", path=str(emb_cache),
+                err=repr(exc)[:160])
+    else:
+        log("stage1", status="emb-cache-skipped-id-mismatch", n_test=len(test_ids))
     S = En @ En.T
     lab = _capped_agglo(S, cap=18, thr=0.7)
     clusters: dict[int, list[int]] = {}
@@ -5832,7 +5917,7 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                      and any("kimi-k3-int3-t4" in str(p) for p in index_files()))
     if not kimi_attached:
         log(tag, status="not-attached"); return cur_oof, cur_test
-    kimi_res = float(os.environ.get("NTLLM_KIMI_RESERVE_S", "300"))
+    kimi_res = max(420.0, float(os.environ.get("NTLLM_KIMI_RESERVE_S", "420")))
     kimi_avail = remaining_s() - RESERVE_S - kimi_res
     if kimi_avail < 600.0:
         log(tag, status="skipped-low-time", remaining_s=round(remaining_s()),
@@ -6199,6 +6284,32 @@ def _dp_joint_ba_probs(F, unary_groups, rho, kappa, min_group_size=None):
         return None
 
 
+def _dp_lexical_L(texts: list[str]) -> np.ndarray | None:
+    """Compute geometric content-TFIDF similarity L = sqrt(S0 * Sc) (float32)."""
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    try:
+        v0 = TfidfVectorizer(sublinear_tf=True)
+        X0 = v0.fit_transform(texts)
+        S0 = (X0 @ X0.T).toarray().astype(np.float32)
+        del X0, v0
+        np.fill_diagonal(S0, 0.0)
+        np.maximum(S0, 0.0, out=S0)
+        token_re = r"(?u)\b[a-zA-Z0-9_][a-zA-Z0-9_\-\.]{1,}\b"
+        vc = TfidfVectorizer(token_pattern=token_re, lowercase=True, ngram_range=(1, 2),
+                             sublinear_tf=True, min_df=2, max_df=0.10)
+        Xc = vc.fit_transform(texts)
+        Sc = (Xc @ Xc.T).toarray().astype(np.float32)
+        del Xc, vc
+    except ValueError:
+        return None
+    np.fill_diagonal(Sc, 0.0)
+    np.maximum(Sc, 0.0, out=Sc)
+    S0 *= Sc
+    del Sc
+    np.sqrt(S0, out=S0)
+    return S0
+
+
 def _dp_geom_content_clusters(texts: list[str], cap: int = 18,
                               thr: float = 0.19, floor: float = 0.11) -> list[list[int]]:
     """Zero-feedback geometric content-TFIDF blind clustering with min-edge floor.
@@ -6210,24 +6321,12 @@ def _dp_geom_content_clusters(texts: list[str], cap: int = 18,
     Completely independent of author predictions and GPU group readers.
     """
     import heapq
-    from sklearn.feature_extraction.text import TfidfVectorizer
     n = len(texts)
     if n < 20 or not (0.0 < floor <= thr <= 1.0) or cap < 2:
         return [[i] for i in range(n)]
-    try:
-        v0 = TfidfVectorizer(sublinear_tf=True)
-        X0 = v0.fit_transform(texts)
-        S0 = (X0 @ X0.T).toarray().astype(np.float32)
-        np.fill_diagonal(S0, 0.0)
-        token_re = r"(?u)\b[a-zA-Z0-9_][a-zA-Z0-9_\-\.]{1,}\b"
-        vc = TfidfVectorizer(token_pattern=token_re, lowercase=True, ngram_range=(1, 2),
-                             sublinear_tf=True, min_df=2, max_df=0.10)
-        Xc = vc.fit_transform(texts)
-        Sc = (Xc @ Xc.T).toarray().astype(np.float32)
-    except ValueError:
+    S = _dp_lexical_L(texts)
+    if S is None:
         return [[i] for i in range(n)]
-    np.fill_diagonal(Sc, 0.0)
-    S = np.sqrt(np.maximum(S0, 0.0) * np.maximum(Sc, 0.0))
     rows_e, cols_e = np.where(np.triu(S, 1) >= thr)
     members = {i: [i] for i in range(n)}
     alive = [True] * n
@@ -6278,6 +6377,469 @@ def _dp_geom_content_clusters(texts: list[str], cap: int = 18,
             else:
                 nbrs[c].discard(a)
     return sorted(members.values(), key=lambda cl: cl[0])
+
+
+def _find_hybrid_v2_npz() -> Path | None:
+    """Locate frozen ``hybrid_cluster_v2.npz`` in env override, package dir, or input datasets."""
+    env_p = os.environ.get("NTLLM_HYBRID_NPZ", "").strip()
+    if env_p:
+        p = Path(env_p)
+        if p.is_file():
+            return p
+    for cand in (
+        Path(__file__).resolve().parent / "hybrid_cluster_v2.npz",
+        Path(__file__).resolve().parent.parent / "hybrid_cluster_v2.npz",
+    ):
+        if cand.is_file():
+            return cand
+    src = find_ntllm_src()
+    if src is not None:
+        for cand in (src / "ntllm" / "hybrid_cluster_v2.npz", src / "hybrid_cluster_v2.npz"):
+            if cand.is_file():
+                return cand
+    return find_file("hybrid_cluster_v2.npz")
+
+
+def _chunked_rank_background(M: np.ndarray, lo_1based: int, hi_1based: int,
+                             chunk: int = 256) -> np.ndarray:
+    """Mean of ranks ``lo_1based..hi_1based`` (1-based, self-excluded) in row chunks."""
+    n = M.shape[0]
+    if n <= 2:
+        return np.zeros(n, dtype=np.float64)
+    hi = min(int(hi_1based), n - 1)
+    lo = min(int(lo_1based) - 1, max(0, hi - 1))
+    kth = hi - 1
+    out = np.empty(n, dtype=np.float64)
+    for s in range(0, n, chunk):
+        e = min(n, s + chunk)
+        blk = M[s:e].astype(np.float32, copy=True)
+        blk[np.arange(e - s), np.arange(s, e)] = -np.inf
+        top_hi = -np.partition(-blk, kth=kth, axis=1)[:, :hi]
+        top_hi_desc = np.sort(top_hi, axis=1)[:, ::-1]
+        out[s:e] = top_hi_desc[:, lo:hi].mean(axis=1, dtype=np.float64)
+    return out
+
+
+def _hybrid_passes_direct_support(ma: list[int], mb: list[int],
+                                  a_adj: list[set[int]]) -> bool:
+    """Direct-edge support check for merging clusters ``ma`` and ``mb``."""
+    la, lb = len(ma), len(mb)
+    if la == 1 and lb == 1:
+        return mb[0] in a_adj[ma[0]]
+    if la == 1:
+        u = ma[0]; au = a_adj[u]; cnt = 0
+        for v in mb:
+            if v in au:
+                cnt += 1
+                if cnt >= 2:
+                    return True
+        return False
+    if lb == 1:
+        u = mb[0]; au = a_adj[u]; cnt = 0
+        for v in ma:
+            if v in au:
+                cnt += 1
+                if cnt >= 2:
+                    return True
+        return False
+    left_hit = 0
+    right_hit: set[int] = set()
+    mb_set = set(mb)
+    for u in ma:
+        hits = a_adj[u] & mb_set
+        if hits:
+            left_hit += 1
+            right_hit.update(hits)
+            if left_hit >= 2 and len(right_hit) >= 2:
+                return True
+    return False
+
+
+def _hybrid_prune_triangle_support(cluster: list[int],
+                                   a_adj: list[set[int]]) -> tuple[list[int], list[list[int]]]:
+    """Iterative fixed-point internal ``A_direct`` triangle pruning on ``k >= 3``."""
+    cur = list(cluster)
+    ejected: list[list[int]] = []
+    while len(cur) >= 3:
+        cur_set = set(cur)
+        supported: list[int] = []
+        dropped: list[int] = []
+        for u in cur:
+            nbr_u = list(a_adj[u] & cur_set)
+            m = len(nbr_u)
+            has_tri = False
+            for i1 in range(m):
+                a1 = a_adj[nbr_u[i1]]
+                for i2 in range(i1 + 1, m):
+                    if nbr_u[i2] in a1:
+                        has_tri = True
+                        break
+                if has_tri:
+                    break
+            if has_tri:
+                supported.append(u)
+            else:
+                dropped.append(u)
+        if not dropped:
+            break
+        for u in dropped:
+            ejected.append([u])
+        cur = supported
+    if len(cur) >= 3:
+        return sorted(cur), ejected
+    for u in cur:
+        ejected.append([u])
+    return [], ejected
+
+
+def _dp_hybrid_v2_clusters(
+    texts: list[str],
+    test_ids: list[str],
+    emb_path: Path | str | None,
+    npz_path: Path | str | None,
+    tau_avg: float = 0.55,
+    tau_min: float = 0.15,
+    cap: int = 18,
+    *,
+    fallback_thr: float = 0.19,
+    fallback_floor: float = 0.11,
+    info: dict | None = None,
+) -> list[list[int]]:
+    """Frozen external Hybrid-v2 (V2) blind clustering with strict invariant fallback.
+
+    Loads ONLY ``(b, theta, Q, scaler_mu, scaler_sd, bl_floor, l_cand_thr,
+    nn_k, bg_lo, bg_hi)`` from ``hybrid_cluster_v2.npz`` (ignoring stored
+    ``tau_avg``/``tau_min``/``T_0_screen``/``use_dG``), computes ``P_perp``
+    de-authored embedding cosines + geometric lexical TF-IDF ``L``, builds the
+    2-hop candidate graph in ``int32`` via 256-row chunked rank/top-k ops, and
+    runs exact dual-threshold average-linkage merge with deferred direct-edge
+    support and iterative ``A_direct`` triangle pruning.
+
+    Any invariant or artifact violation logs clearly and falls back cleanly to
+    ``_dp_geom_content_clusters(texts, cap=cap, thr=fallback_thr, floor=fallback_floor)``.
+    """
+    import heapq
+    from scipy import sparse
+    from scipy.special import expit
+
+    t0 = time.time()
+    n = len(texts)
+
+    def _fallback(reason: str, **extra) -> list[list[int]]:
+        log("stage7_hybrid_v2", status="fallback-geom-tfidf", reason=reason,
+            n=n, thr=fallback_thr, floor=fallback_floor, **extra)
+        if info is not None:
+            info["effective_mode"] = "geom_tfidf_fallback"
+            info["fallback_reason"] = reason
+        return _dp_geom_content_clusters(
+            texts, cap=cap, thr=fallback_thr, floor=fallback_floor)
+
+    if len(test_ids) != n or len(set(test_ids)) != n:
+        return _fallback("invalid-test-ids", n_ids=len(test_ids))
+    if n < 50:
+        return _fallback("n-lt-50")
+    if (cap < 2 or not (np.isfinite(tau_avg) and np.isfinite(tau_min))
+            or not (0.0 < float(tau_min) <= float(tau_avg) <= 1.0)):
+        return _fallback("invalid-thresholds", tau_avg=tau_avg, tau_min=tau_min, cap=cap)
+    if npz_path is None or not Path(npz_path).is_file():
+        return _fallback("missing-npz")
+    if emb_path is None or not Path(emb_path).is_file():
+        return _fallback("missing-emb")
+
+    req_keys = ("b", "theta", "Q", "scaler_mu", "scaler_sd",
+                "bl_floor", "l_cand_thr", "nn_k", "bg_lo", "bg_hi")
+    try:
+        with np.load(npz_path, allow_pickle=False) as z:
+            missing = [k for k in req_keys if k not in z.files]
+            if missing:
+                return _fallback("npz-missing-keys", missing=",".join(missing))
+            b = float(z["b"].item())
+            theta = np.asarray(z["theta"], dtype=np.float64).ravel()
+            Q = np.asarray(z["Q"], dtype=np.float32)
+            scaler_mu = np.asarray(z["scaler_mu"], dtype=np.float64).ravel()
+            scaler_sd = np.asarray(z["scaler_sd"], dtype=np.float64).ravel()
+            bl_floor = float(z["bl_floor"].item())
+            l_cand_thr = float(z["l_cand_thr"].item())
+            nn_k = int(z["nn_k"].item())
+            bg_lo = int(z["bg_lo"].item())
+            bg_hi = int(z["bg_hi"].item())
+    except Exception as exc:
+        return _fallback("npz-load-failed", err=repr(exc)[:120])
+
+    if (theta.shape != (4,) or scaler_mu.shape != (4,) or scaler_sd.shape != (4,)
+            or not np.isfinite(b) or not np.isfinite(theta).all()
+            or not np.isfinite(scaler_mu).all() or not np.isfinite(scaler_sd).all()
+            or not (scaler_sd > 0.0).all()
+            or not (np.isfinite(bl_floor) and bl_floor > 0.0)
+            or not (np.isfinite(l_cand_thr) and 0.0 < l_cand_thr <= 1.0)
+            or nn_k < 1 or bg_lo < 1 or bg_hi < bg_lo or n <= bg_hi):
+        return _fallback("npz-invalid-params", bg_lo=bg_lo, bg_hi=bg_hi, nn_k=nn_k)
+
+    if (Q.ndim != 2 or Q.shape[0] <= 0 or Q.shape[1] <= 0
+            or Q.shape[1] >= Q.shape[0] or not np.isfinite(Q).all()
+            or (Q.shape[0] == 4096 and Q.shape[1] != 17)):
+        return _fallback("bad-Q-shape", q_shape=tuple(Q.shape))
+    ortho_err = float(np.max(np.abs(Q.T @ Q - np.eye(Q.shape[1], dtype=np.float32))))
+    if not np.isfinite(ortho_err) or ortho_err >= 1e-3:
+        return _fallback("Q-not-orthonormal", ortho_err=round(ortho_err, 6))
+
+    emb_p = Path(emb_path)
+    emb_meta_p = emb_p.with_suffix(".meta.json")
+    if emb_meta_p.is_file():
+        try:
+            em = json.loads(emb_meta_p.read_text())
+            if (int(em.get("n", -1)) != n
+                    or int(em.get("dim", -1)) != int(Q.shape[0])
+                    or ("ids_sha256" in em and em["ids_sha256"] != _ids_sha256(test_ids))):
+                return _fallback("emb-meta-mismatch", meta_n=em.get("n"), meta_dim=em.get("dim"))
+        except Exception as exc:
+            return _fallback("emb-meta-unreadable", err=repr(exc)[:100])
+
+    try:
+        E_raw = np.load(emb_p, allow_pickle=False)
+    except Exception as exc:
+        return _fallback("emb-load-failed", err=repr(exc)[:120])
+    if getattr(E_raw, "ndim", 0) != 2 or tuple(E_raw.shape) != (n, int(Q.shape[0])):
+        return _fallback("bad-emb-shape", shape=getattr(E_raw, "shape", None), expected=(n, int(Q.shape[0])))
+
+    V = np.asarray(E_raw, dtype=np.float32)
+    del E_raw
+    if not np.isfinite(V).all():
+        return _fallback("emb-non-finite")
+    if not (np.linalg.norm(V, axis=1) > 1e-6).all():
+        return _fallback("emb-zero-norm")
+
+    L = _dp_lexical_L(texts)
+    if L is None:
+        return _fallback("lexical-tfidf-empty")
+
+    # P_perp de-authored cosine similarity S (float32)
+    V = V - (V @ Q) @ Q.T
+    V /= np.maximum(np.linalg.norm(V, axis=1, keepdims=True), 1e-8)
+    S = np.clip(V @ V.T, -1.0, 1.0).astype(np.float32)
+    del V
+    np.fill_diagonal(S, 0.0)
+
+    # Chunked rank-(bg_lo..bg_hi) background bL (and optional bS only if theta[3] != 0)
+    b_L = _chunked_rank_background(L, bg_lo, bg_hi, chunk=256)
+    use_rs = abs(float(theta[3])) >= 1e-12
+    b_S = _chunked_rank_background(S, bg_lo, bg_hi, chunk=256) if use_rs else None
+
+    # Chunked mutual-nn_k top-k on S (256 rows at a time; avoids N x N int64 argpartition)
+    k_eff = min(nn_k, max(1, n - 1))
+    top_idx = np.empty((n, k_eff), dtype=np.int32)
+    for s in range(0, n, 256):
+        e = min(n, s + 256)
+        blk = S[s:e].astype(np.float32, copy=True)
+        blk[np.arange(e - s), np.arange(s, e)] = -np.inf
+        top_idx[s:e] = np.argpartition(-blk, kth=k_eff - 1, axis=1)[:, :k_eff]
+    rows_nn = np.repeat(np.arange(n, dtype=np.int32), k_eff)
+    cols_nn = top_idx.ravel()
+    nn_dir = sparse.csr_matrix(
+        (np.ones(len(rows_nn), dtype=np.int8), (rows_nn, cols_nn)), shape=(n, n))
+    mutual_s = nn_dir.multiply(nn_dir.T)
+    mutual_s.eliminate_zeros()
+    del nn_dir, top_idx, rows_nn, cols_nn
+
+    # Direct graph A = [L >= l_cand_thr] | mutual_nn_k(S) (chunked upper-tri scan on L)
+    li_chunks: list[np.ndarray] = []
+    lj_chunks: list[np.ndarray] = []
+    for s in range(0, n, 256):
+        e = min(n, s + 256)
+        ri, rj = np.where(L[s:e] >= l_cand_thr)
+        if ri.size > 0:
+            gi = ri.astype(np.int32) + s
+            gj = rj.astype(np.int32)
+            keep = gj > gi
+            if keep.any():
+                li_chunks.append(gi[keep])
+                lj_chunks.append(gj[keep])
+    if li_chunks:
+        li = np.concatenate(li_chunks)
+        lj = np.concatenate(lj_chunks)
+        l_rows = np.concatenate([li, lj])
+        l_cols = np.concatenate([lj, li])
+        l_csr = sparse.csr_matrix(
+            (np.ones(len(l_rows), dtype=np.int8), (l_rows, l_cols)), shape=(n, n))
+        A_csr = ((mutual_s + l_csr) > 0).astype(np.int8).tocsr()
+        del li, lj, l_rows, l_cols, l_csr
+    else:
+        A_csr = (mutual_s > 0).astype(np.int8).tocsr()
+    del mutual_s, li_chunks, lj_chunks
+    A_csr.setdiag(0)
+    A_csr.eliminate_zeros()
+    n_A_edges = int(A_csr.nnz // 2)
+
+    # 2-hop candidate graph C = A | (A^2 > 0) computed in np.int32 (no int8 overflow)
+    A32 = A_csr.astype(np.int32)
+    A2 = A32 @ A32
+    C_csr = ((A32 + (A2 > 0).astype(np.int32)) > 0).astype(np.int8).tocsr()
+    del A32, A2
+    C_csr.setdiag(0)
+    C_csr.eliminate_zeros()
+    C_triu = sparse.triu(C_csr, k=1).tocoo()
+    ci = C_triu.row.astype(np.int32)
+    cj = C_triu.col.astype(np.int32)
+    del C_csr, C_triu
+    n_C_pairs = int(len(ci))
+
+    if n_C_pairs == 0:
+        del L, S
+        clusters_out = [[i] for i in range(n)]
+        if info is not None:
+            info["effective_mode"] = "hybrid_v2"
+            info["n_A_edges"] = n_A_edges
+            info["n_C_pairs"] = 0
+        log("stage7_hybrid_v2", status="ok", n=n, tau_avg=tau_avg, tau_min=tau_min,
+            cap=cap, n_A_edges=n_A_edges, n_C_pairs=0, clusters=n,
+            clusters_ge3=0, rows_ge3=0, max_cluster_size=1,
+            elapsed_s=round(time.time() - t0, 2))
+        return clusters_out
+
+    is_direct = np.asarray(A_csr[ci, cj]).ravel() > 0
+    l_val = np.maximum(L[ci, cj].astype(np.float64), 0.0)
+    s_val = np.clip(S[ci, cj].astype(np.float64), -1.0, 1.0)
+    del L, S
+    BL = np.maximum(np.maximum(b_L[ci], b_L[cj]), bl_floor)
+    rL = np.log1p(l_val / BL) - np.log(2.0)
+    if use_rs and b_S is not None:
+        BS = np.maximum(b_S[ci], b_S[cj])
+        rS = np.clip((s_val - BS) / np.maximum(1.0 - BS, 0.05), -1.0, 1.0)
+    else:
+        rS = np.zeros_like(rL)
+    X_v2 = np.column_stack([l_val, s_val, rL, rS])
+    X_std = (X_v2 - scaler_mu) / scaler_sd
+    h_vals = expit(b + X_std @ theta).astype(np.float64)
+    del l_val, s_val, BL, rL, rS, X_v2, X_std
+
+    # Dual-threshold average-linkage greedy merge (H_avg >= tau_avg, H_min >= tau_min)
+    pass_mask = h_vals >= float(tau_min)
+    if not pass_mask.any():
+        clusters_out = [[i] for i in range(n)]
+        if info is not None:
+            info["effective_mode"] = "hybrid_v2"
+            info["n_A_edges"] = n_A_edges
+            info["n_C_pairs"] = n_C_pairs
+        log("stage7_hybrid_v2", status="ok", n=n, tau_avg=tau_avg, tau_min=tau_min,
+            cap=cap, n_A_edges=n_A_edges, n_C_pairs=n_C_pairs, clusters=n,
+            clusters_ge3=0, rows_ge3=0, max_cluster_size=1,
+            elapsed_s=round(time.time() - t0, 2))
+        return clusters_out
+
+    pi = ci[pass_mask]
+    pj = cj[pass_mask]
+    ph = h_vals[pass_mask]
+    pd_arr = is_direct[pass_mask]
+    del ci, cj, h_vals, is_direct, pass_mask
+
+    nbrs: list[set[int]] = [set() for _ in range(n)]
+    pair_sum: list[dict[int, float]] = [{} for _ in range(n)]
+    heap: list[tuple[float, int, int, int, int]] = []
+    active_nodes: set[int] = set()
+
+    for u, v, hv, is_d in zip(pi.tolist(), pj.tolist(), ph.tolist(), pd_arr.tolist()):
+        nbrs[u].add(v)
+        nbrs[v].add(u)
+        pair_sum[u][v] = hv
+        pair_sum[v][u] = hv
+        active_nodes.add(u)
+        active_nodes.add(v)
+        if is_d and hv >= float(tau_avg):
+            heapq.heappush(heap, (-hv, u, v, 1, 1))
+    del pi, pj, ph, pd_arr
+
+    a_adj: list[set[int]] = [set() for _ in range(n)]
+    indptr, indices = A_csr.indptr, A_csr.indices
+    for u in active_nodes:
+        s_idx, e_idx = indptr[u], indptr[u + 1]
+        if e_idx > s_idx:
+            a_adj[u] = set(indices[s_idx:e_idx].tolist())
+
+    members: dict[int, list[int]] = {i: [i] for i in range(n)}
+    alive = [True] * n
+    ver = [1] * n
+
+    while heap:
+        neg_h, a, b_id, va, vb = heapq.heappop(heap)
+        if not (alive[a] and alive[b_id]) or ver[a] != va or ver[b_id] != vb:
+            continue
+        ma, mb = members[a], members[b_id]
+        if len(ma) + len(mb) > cap:
+            continue
+        if not _hybrid_passes_direct_support(ma, mb, a_adj):
+            continue
+        if -neg_h < float(tau_avg):
+            break
+
+        ma.extend(mb)
+        del members[b_id]
+        alive[b_id] = False
+        ver[a] += 1
+
+        common = (nbrs[a] & nbrs[b_id]) - {a, b_id}
+        for c in (nbrs[a] - common - {b_id}):
+            nbrs[c].discard(a)
+            pair_sum[c].pop(a, None)
+            pair_sum[a].pop(c, None)
+        for c in (nbrs[b_id] - common - {a}):
+            nbrs[c].discard(b_id)
+            pair_sum[c].pop(b_id, None)
+        pair_sum[a].pop(b_id, None)
+
+        new_nbrs_a: set[int] = set()
+        la = len(ma)
+        for c in common:
+            nbrs[c].discard(b_id)
+            s_ac = pair_sum[a][c] + pair_sum[b_id][c]
+            pair_sum[c].pop(b_id, None)
+            if not alive[c]:
+                pair_sum[a].pop(c, None)
+                continue
+            mc = members[c]
+            if la + len(mc) > cap:
+                nbrs[c].discard(a)
+                pair_sum[c].pop(a, None)
+                pair_sum[a].pop(c, None)
+                continue
+            pair_sum[a][c] = s_ac
+            pair_sum[c][a] = s_ac
+            new_nbrs_a.add(c)
+            nbrs[c].add(a)
+            if _hybrid_passes_direct_support(ma, mc, a_adj):
+                cand_mean = s_ac / float(la * len(mc))
+                if cand_mean >= float(tau_avg):
+                    u_id, v_id = (a, c) if a < c else (c, a)
+                    heapq.heappush(heap, (-cand_mean, u_id, v_id, ver[u_id], ver[v_id]))
+        pair_sum[b_id].clear()
+        nbrs[b_id].clear()
+        nbrs[a] = new_nbrs_a
+
+    # Iterative fixed-point internal A_direct triangle pruning on k >= 3
+    clusters_out: list[list[int]] = []
+    for cl in members.values():
+        cl_s = sorted(cl)
+        if len(cl_s) < 3:
+            clusters_out.append(cl_s)
+        else:
+            core, ejected = _hybrid_prune_triangle_support(cl_s, a_adj)
+            if len(core) >= 3:
+                clusters_out.append(core)
+            clusters_out.extend(ejected)
+    clusters_out.sort(key=lambda g: g[0])
+
+    clusters_ge3 = sum(1 for g in clusters_out if len(g) >= 3)
+    rows_ge3 = sum(len(g) for g in clusters_out if len(g) >= 3)
+    max_cl = max((len(g) for g in clusters_out), default=0)
+    elapsed_s = round(time.time() - t0, 2)
+    if info is not None:
+        info["effective_mode"] = "hybrid_v2"
+        info["n_A_edges"] = n_A_edges
+        info["n_C_pairs"] = n_C_pairs
+    log("stage7_hybrid_v2", status="ok", n=n, tau_avg=tau_avg, tau_min=tau_min,
+        cap=cap, n_A_edges=n_A_edges, n_C_pairs=n_C_pairs,
+        clusters=len(clusters_out), clusters_ge3=clusters_ge3,
+        rows_ge3=rows_ge3, max_cluster_size=max_cl, elapsed_s=elapsed_s)
+    return clusters_out
 
 
 def _cluster_pigeonhole_risk(logp_group: np.ndarray) -> float:
@@ -6437,9 +6999,10 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
     Opt-in only: the stage is skipped (``rho_d = 0``, plain argmax
     preserved) unless ``NTLLM_USE_SOFT_DP == "1"`` and the CV gate is
     enabled.  Cluster source is controlled by ``NTLLM_DP_CLUSTER_MODE``:
-    ``geom_tfidf`` (default when ``test_csv`` is supplied; zero-feedback
-    geometric content TF-IDF with min-edge floor, decoupled from GPU
-    group readers) or ``qwen`` (legacy ``groups_df['cluster_id']``).
+    ``hybrid_v2`` (frozen external V2 + P_perp + lexical blind clustering,
+    with strict automatic fallback ``hybrid_v2 -> geom_tfidf -> unchanged unary``),
+    ``geom_tfidf`` (zero-feedback geometric content TF-IDF with min-edge floor,
+    decoupled from GPU group readers), or ``qwen`` (legacy ``groups_df['cluster_id']``).
     """
     use_soft = os.environ.get("NTLLM_USE_SOFT_DP", "0") == "1"
     cv_gate_env = os.environ.get("NTLLM_SOFT_DP_CV_GATE", "0") == "1"
@@ -6463,6 +7026,8 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
         cl_mode = os.environ.get("NTLLM_DP_CLUSTER_MODE", "geom_tfidf").strip().lower()
         cl_thr = float(os.environ.get("NTLLM_DP_CLUSTER_THR", "0.19"))
         cl_floor = float(os.environ.get("NTLLM_DP_CLUSTER_FLOOR", "0.11"))
+        hyb_tau_avg = float(os.environ.get("NTLLM_HYBRID_TAU_AVG", "0.55"))
+        hyb_tau_min = float(os.environ.get("NTLLM_HYBRID_TAU_MIN", "0.15"))
     except Exception as exc:
         log("stage7", status="skipped-invalid-env", err=repr(exc)[:120])
         return test_lp
@@ -6478,13 +7043,54 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
     if dp_lam == 0.0 and (dp_lam_max is None or dp_lam_max == 0.0):
         log("stage7", status="skipped-lam-zero")
         return test_lp
-    if not has_time(180):
+    if not has_time(120):
         log("stage7", status="skipped-low-time", remaining_s=round(remaining_s()))
         return test_lp
 
     rows_list: list[list[int]] | None = None
     group_col = cl_mode
-    if cl_mode == "geom_tfidf" and test_csv is not None:
+    if cl_mode == "hybrid_v2":
+        if test_csv is None:
+            log("stage7", status="hybrid-v2-skipped-no-test-csv")
+            return test_lp
+        ordered_texts: list[str] | None = None
+        try:
+            t_df = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
+            csv_ids = t_df["id"].astype(str).tolist()
+            t_by_id = dict(zip(csv_ids, t_df["text"].fillna("").astype(str)))
+            ordered_texts = [t_by_id.get(tid, "") for tid in test_ids]
+            ids_aligned = (csv_ids == test_ids and len(set(test_ids)) == len(test_ids))
+            emb_path = (SCRATCH / "qwen3_emb_test.npy") if ids_aligned else None
+            if not ids_aligned:
+                log("stage7_hybrid_v2", status="id-order-mismatch-fallback-geom-tfidf",
+                    n_csv=len(csv_ids), n_test=len(test_ids))
+            npz_path = _find_hybrid_v2_npz()
+            hyb_info: dict = {}
+            rows_list = _dp_hybrid_v2_clusters(
+                ordered_texts, test_ids, emb_path, npz_path,
+                tau_avg=hyb_tau_avg, tau_min=hyb_tau_min, cap=18,
+                fallback_thr=cl_thr, fallback_floor=cl_floor,
+                info=hyb_info,
+            )
+            if hyb_info.get("effective_mode") == "hybrid_v2":
+                group_col = f"hybrid_v2({hyb_tau_avg:.2f},{hyb_tau_min:.2f})"
+            else:
+                group_col = f"hybrid_v2->geom_tfidf({cl_thr:.2f},{cl_floor:.2f})"
+        except Exception as exc:
+            log("stage7", status="hybrid-v2-failed-try-geom-tfidf", err=repr(exc)[:140])
+            try:
+                if ordered_texts is None:
+                    t_df = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
+                    t_by_id = dict(zip(t_df["id"].astype(str), t_df["text"].fillna("").astype(str)))
+                    ordered_texts = [t_by_id.get(tid, "") for tid in test_ids]
+                rows_list = _dp_geom_content_clusters(
+                    ordered_texts, cap=18, thr=cl_thr, floor=cl_floor)
+                group_col = f"hybrid_v2->geom_tfidf({cl_thr:.2f},{cl_floor:.2f})"
+            except Exception as exc2:
+                log("stage7", status="geom-tfidf-fallback-failed-keep-unary",
+                    err=repr(exc2)[:140])
+                return test_lp
+    elif cl_mode == "geom_tfidf" and test_csv is not None:
         try:
             t_df = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
             t_by_id = dict(zip(t_df["id"].astype(str), t_df["text"].fillna("").astype(str)))
@@ -6512,6 +7118,10 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
             order.setdefault(gmap[tid], []).append(i)
         rows_list = list(order.values())
         group_col = gcol
+    dp_work_w = sum(1 << len(g) for g in rows_list if len(g) >= 3)
+    est_dp_s = 60.0 + 35e-6 * dp_work_w
+    log("stage7_budget", group_col=group_col, W=int(dp_work_w),
+        estimated_dp_s=round(est_dp_s, 1), remaining_s=round(remaining_s()))
     # Respect explicit external CV validation (NTLLM_SOFT_DP_CV_GATE=1); run
     # the inline 32-chunk fallback gate ONLY when cv_gate_env was not set.
     if has_oof_gate and not cv_gate_env:
@@ -6542,7 +7152,8 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
         min_group_size=min_group_size, dp_temp=dp_temp, dp_lam=dp_lam,
         dp_lam_max=dp_lam_max, group_col=group_col, groups=len(rows_list),
         groups_ge3=ge3_cnt, rows_ge3=ge3_rows,
-        max_group_size=max((len(r) for r in rows_list), default=0))
+        max_group_size=max((len(r) for r in rows_list), default=0),
+        W=int(dp_work_w), estimated_dp_s=round(est_dp_s, 1))
     return out
 
 def _fast_commit_smoke(test_path, test_ids) -> None:
