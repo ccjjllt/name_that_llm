@@ -76,6 +76,7 @@ on your GPU. Inference chunks expanded rows automatically.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import time
@@ -491,6 +492,87 @@ def inject_routed_lora(backbone, config: FamilyCLMConfig, compute_dtype=None):
 
 
 # --------------------------------------------------------------------------
+# Gemma-4 CPU per-layer embedding bridge (transformers 5.1x & 5.2x+)
+# --------------------------------------------------------------------------
+
+class _CpuPleBridge(nn.Module):
+    """Wraps a CPU-resident Gemma-4 ``embed_tokens_per_layer`` so native HF
+    ``get_per_layer_inputs`` works bit-exactly across all ``transformers`` versions."""
+
+    def __init__(self, inner: nn.Module):
+        super().__init__()
+        self.inner = inner
+
+    @property
+    def weight(self):
+        return getattr(self.inner, "weight", None)
+
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self.inner, name)
+
+    def forward(self, input_ids: torch.Tensor, *args, **kwargs):
+        tgt_dev = input_ids.device
+        w = getattr(self.inner, "weight", None)
+        src_dev = w.device if w is not None else torch.device("cpu")
+        out = self.inner(input_ids.to(src_dev), *args, **kwargs)
+        return out.to(device=tgt_dev, non_blocking=True)
+
+
+def _keep_ple_on_cpu_install(text_lm, ple_mod):
+    if isinstance(ple_mod, _CpuPleBridge):
+        ple_mod.inner.to("cpu")
+        text_lm.embed_tokens_per_layer = ple_mod
+    else:
+        text_lm.embed_tokens_per_layer = _CpuPleBridge(ple_mod.to("cpu"))
+
+
+def _text_language_model(backbone):
+    lm = (getattr(getattr(backbone, "model", None), "language_model", None)
+          or getattr(backbone, "language_model", None))
+    if lm is not None:
+        return lm
+    for cand in (getattr(backbone, "model", None), backbone):
+        if cand is not None and (
+            hasattr(cand, "embed_tokens_per_layer")
+            or hasattr(cand, "get_per_layer_inputs")
+        ):
+            return cand
+    return None
+
+
+def _call_get_per_layer_inputs(text_lm, ple_ids: torch.Tensor, inputs_embeds: torch.Tensor):
+    """Invoke ``text_lm.get_per_layer_inputs`` across 1-arg (<=5.1x) and 2-arg (>=5.2x) HF APIs."""
+    ple_mod = getattr(text_lm, "embed_tokens_per_layer", None)
+    ple_w = getattr(ple_mod, "weight", None)
+    if ple_mod is not None and not isinstance(ple_mod, _CpuPleBridge) \
+            and ple_w is not None and ple_w.device.type == "cpu":
+        _keep_ple_on_cpu_install(text_lm, ple_mod)
+    fn = text_lm.get_per_layer_inputs
+    params = list(inspect.signature(fn).parameters.values())
+    pos_params = [
+        p for p in params
+        if p.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    if len(pos_params) >= 2 or has_varargs:
+        ple = fn(ple_ids, inputs_embeds)
+    else:
+        ple = fn(ple_ids)
+    if ple is not None and (
+        ple.device != inputs_embeds.device or ple.dtype != inputs_embeds.dtype
+    ):
+        ple = ple.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype,
+                     non_blocking=True)
+    return ple
+
+
+# --------------------------------------------------------------------------
 # Family CLM model
 # --------------------------------------------------------------------------
 
@@ -561,21 +643,14 @@ class FamilyCLM(nn.Module):
         self.set_routed_author(author_idx)
         fwd_kwargs = {"inputs_embeds": full, "attention_mask": full_mask,
                       "use_cache": False}
-        text_lm = getattr(getattr(self.backbone, "model", None), "language_model", None) \
-            or getattr(self.backbone, "language_model", None)
+        text_lm = _text_language_model(self.backbone)
         if text_lm is not None and hasattr(text_lm, "get_per_layer_inputs") \
                 and getattr(getattr(text_lm, "config", None), "hidden_size_per_layer_input", 0):
             ple_ids = torch.cat(
                 [torch.zeros((input_ids.shape[0], prefix.shape[1]),
                              device=input_ids.device, dtype=input_ids.dtype),
                  input_ids], dim=1)
-            ple_mod = getattr(text_lm, "embed_tokens_per_layer", None)
-            ple_w = getattr(ple_mod, "weight", None)
-            if ple_w is not None and ple_w.device.type == "cpu":
-                ple = text_lm.get_per_layer_inputs(ple_ids.to("cpu")).to(
-                    device=embeds.device, dtype=embeds.dtype, non_blocking=True)
-            else:
-                ple = text_lm.get_per_layer_inputs(ple_ids)
+            ple = _call_get_per_layer_inputs(text_lm, ple_ids, full)
             if ple is not None:
                 ple = ple.clone()
                 ple[:, :prefix.shape[1]] = 0
@@ -1643,8 +1718,7 @@ def build_family_clm(backbone_name, candidates, *, device="auto", dtype_name="bf
                 except Exception:
                     pass
     # Restore fast SDPA on the text language model after dropping audio/vision towers.
-    text_lm = getattr(getattr(backbone, "model", None), "language_model", None) \
-        or getattr(backbone, "language_model", None)
+    text_lm = _text_language_model(backbone)
     if text_lm is not None and hasattr(text_lm, "config"):
         try:
             text_lm.config._attn_implementation = "sdpa"
@@ -1684,8 +1758,8 @@ def build_family_clm(backbone_name, candidates, *, device="auto", dtype_name="bf
                 raise RuntimeError("embed_tokens_per_layer remained on meta device after hook removal")
             text_lm.embed_tokens_per_layer = nn.Identity()
             model.to(dev)
-            text_lm.embed_tokens_per_layer = ple_mod.to("cpu")
-            print("[clm] Gemma-4 embed_tokens_per_layer kept on CPU (bit-exact FP16 T4 fit)",
+            _keep_ple_on_cpu_install(text_lm, ple_mod)
+            print("[clm] Gemma-4 embed_tokens_per_layer kept on CPU (bridge, bit-exact FP16 T4 fit)",
                   flush=True)
         else:
             model.to(dev)

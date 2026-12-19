@@ -651,7 +651,8 @@ def infer_lora_one(name, script_name, state_name, base, test_csv, test_ids, args
 
 
 _Q38R_DUAL_WORKER_SRC = r"""import argparse, json, os, shutil, sys, tempfile, time
-import numpy as np, pandas as pd, torch, torch.nn as nn
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np, pandas as pd, torch, torch.nn as nn, torch.nn.functional as F
 
 LABELS = [
     "claude-fable-5", "claude-opus-4-6", "claude-opus-4-8", "claude-opus-5",
@@ -662,28 +663,232 @@ LABELS = [
 ]
 
 
-class Clf(nn.Module):
-    def __init__(self, bb, hidden, layers, n_cls=18):
+def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
+    return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
+
+
+def triangular_chunk_gated_delta_rule(
+    query,
+    key,
+    value,
+    g,
+    beta,
+    chunk_size=64,
+    initial_state=None,
+    output_final_state=False,
+    use_qk_l2norm_in_kernel=False,
+    **_kwargs,
+):
+    '''T4-safe (sm_75) FP32 chunked gated delta rule via solve_triangular.'''
+    initial_dtype = query.dtype
+    if use_qk_l2norm_in_kernel:
+        query = _l2norm(query, dim=-1, eps=1e-6)
+        key = _l2norm(key, dim=-1, eps=1e-6)
+    query, key, value, beta, g = [
+        x.transpose(1, 2).contiguous().to(torch.float32)
+        for x in (query, key, value, beta, g)
+    ]
+    batch_size, num_heads, sequence_length, k_head_dim = key.shape
+    v_head_dim = value.shape[-1]
+    pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
+    if pad_size > 0:
+        query = F.pad(query, (0, 0, 0, pad_size))
+        key = F.pad(key, (0, 0, 0, pad_size))
+        value = F.pad(value, (0, 0, 0, pad_size))
+        beta = F.pad(beta, (0, pad_size))
+        g = F.pad(g, (0, pad_size))
+    total_sequence_length = sequence_length + pad_size
+    query = query * (1.0 / (k_head_dim ** 0.5))
+
+    v_beta = value * beta.unsqueeze(-1)
+    k_beta = key * beta.unsqueeze(-1)
+    query, key, value, k_beta, v_beta = [
+        x.reshape(batch_size, num_heads, -1, chunk_size, x.shape[-1])
+        for x in (query, key, value, k_beta, v_beta)
+    ]
+    g = g.reshape(batch_size, num_heads, -1, chunk_size).cumsum(dim=-1)
+    decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
+
+    mask_diag = torch.triu(
+        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device),
+        diagonal=0,
+    )
+    eye = torch.eye(chunk_size, dtype=torch.float32, device=query.device)
+    L_mat = ((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(mask_diag, 0.0)
+    A_sys = eye + L_mat
+    rhs = torch.cat([v_beta, k_beta * g.exp().unsqueeze(-1)], dim=-1)
+    sol = torch.linalg.solve_triangular(A_sys, rhs, upper=False, unitriangular=True)
+    value = sol[..., :v_head_dim]
+    k_cumdecay = sol[..., v_head_dim:]
+
+    last_recurrent_state = (
+        torch.zeros(
+            batch_size, num_heads, k_head_dim, v_head_dim,
+            device=value.device, dtype=torch.float32,
+        )
+        if initial_state is None
+        else initial_state.to(device=value.device, dtype=torch.float32)
+    )
+    core_attn_out = torch.zeros_like(value)
+    mask_upper = torch.triu(
+        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device),
+        diagonal=1,
+    )
+    num_chunks = total_sequence_length // chunk_size
+    for i in range(num_chunks):
+        q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
+        g_i = g[:, :, i]
+        attn_i = (q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]).masked_fill(mask_upper, 0.0)
+        v_prime = k_cumdecay[:, :, i] @ last_recurrent_state
+        v_new = v_i - v_prime
+        attn_inter = (q_i * g_i.exp().unsqueeze(-1)) @ last_recurrent_state
+        core_attn_out[:, :, i] = attn_inter + attn_i @ v_new
+        g_last = g_i[:, :, -1]
+        last_recurrent_state = (
+            last_recurrent_state * g_last.exp().unsqueeze(-1).unsqueeze(-1)
+            + (k_i * (g_last.unsqueeze(-1) - g_i).exp().unsqueeze(-1)).transpose(-1, -2) @ v_new
+        )
+    if not output_final_state:
+        last_recurrent_state = None
+    core_attn_out = core_attn_out.reshape(batch_size, num_heads, -1, v_head_dim)
+    core_attn_out = core_attn_out[:, :, :sequence_length]
+    core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
+    return core_attn_out, last_recurrent_state
+
+
+def _patch_qwen35_modules():
+    for mname in (
+        "transformers.models.qwen3_5.modeling_qwen3_5",
+        "transformers.models.qwen3_5_text.modeling_qwen3_5_text",
+    ):
+        try:
+            qm = __import__(mname, fromlist=["*"])
+            if hasattr(qm, "FusedRMSNormGated"):
+                qm.FusedRMSNormGated = None
+            if hasattr(qm, "causal_conv1d_fn"):
+                qm.causal_conv1d_fn = None
+            if hasattr(qm, "causal_conv1d_update"):
+                qm.causal_conv1d_update = None
+            if hasattr(qm, "chunk_gated_delta_rule"):
+                qm.chunk_gated_delta_rule = triangular_chunk_gated_delta_rule
+            if hasattr(qm, "torch_chunk_gated_delta_rule"):
+                qm.torch_chunk_gated_delta_rule = triangular_chunk_gated_delta_rule
+        except Exception:
+            pass
+
+
+def _preread_shards(base_dir, workers=8, chunk_bytes=4 * 1024 * 1024):
+    shards = sorted(
+        os.path.join(base_dir, f) for f in os.listdir(base_dir)
+        if f.endswith(".safetensors") and os.path.isfile(os.path.join(base_dir, f))
+    )
+    if not shards:
+        return
+    t_pr = time.time()
+
+    def _touch(path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            sz = os.fstat(fd).st_size
+            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
+                try:
+                    os.posix_fadvise(fd, 0, sz, os.POSIX_FADV_WILLNEED)
+                except OSError:
+                    pass
+            off = 0
+            while off < sz:
+                n = min(chunk_bytes, sz - off)
+                if hasattr(os, "pread"):
+                    chunk = os.pread(fd, n, off)
+                else:
+                    os.lseek(fd, off, os.SEEK_SET)
+                    chunk = os.read(fd, n)
+                if not chunk:
+                    break
+                off += len(chunk)
+            return off
+        finally:
+            os.close(fd)
+
+    with ThreadPoolExecutor(max_workers=max(1, min(int(workers), len(shards)))) as ex:
+        tot = sum(ex.map(_touch, shards))
+    print("q38r-dual preread %.1f GiB (%d shards) in %.1f s" % (
+        tot / 2 ** 30, len(shards), time.time() - t_pr), flush=True)
+
+
+_LORA_PREFIXES = (
+    "bb.base_model.model.model.language_model.",
+    "bb.base_model.model.language_model.",
+    "bb.base_model.model.model.",
+    "bb.base_model.model.",
+    "base_model.model.model.language_model.",
+    "base_model.model.language_model.",
+    "base_model.model.model.",
+    "base_model.model.",
+    "bb.model.language_model.",
+    "bb.language_model.",
+    "bb.model.",
+    "bb.",
+    "model.language_model.",
+    "language_model.",
+    "model.",
+)
+
+
+def _strip_lora_prefix(raw_mod: str) -> str:
+    rel = raw_mod
+    for pref in _LORA_PREFIXES:
+        if rel.startswith(pref):
+            return rel[len(pref):]
+    return rel
+
+
+def _attach_lora_hooks(lm: nn.Module, sd: dict, args: dict):
+    '''Attach removable LoRA forward hooks onto ``lm`` submodules; return (handles, consumed_keys).'''
+    lora_a_keys = sorted(k for k in sd if ".lora_A." in k and k.endswith(".weight"))
+    assert len(lora_a_keys) > 0, "no *.lora_A*.weight keys in checkpoint state_dict"
+    handles, consumed = [], set()
+    matched = 0
+    for ka in lora_a_keys:
+        kb = ka.replace(".lora_A.", ".lora_B.", 1)
+        assert kb in sd, f"missing matching lora_B key for {ka}: {kb}"
+        raw_mod = ka.split(".lora_A.", 1)[0]
+        rel = _strip_lora_prefix(raw_mod)
+        mod = lm.get_submodule(rel)
+        dev_m = next(mod.parameters()).device
+        a = sd[ka]
+        b = sd[kb]
+        r_val = int(args.get("r") or a.shape[0])
+        if int(a.shape[0]) != r_val:
+            r_val = int(a.shape[0])
+        alpha_val = float(args.get("lora_alpha", 2 * r_val))
+        scale = alpha_val / float(r_val)
+        hook_dtype = torch.float16 if dev_m.type == "cuda" else torch.float32
+        a_w = a.detach().to(device=dev_m, dtype=hook_dtype).contiguous()
+        b_w = (b.detach().float() * scale).to(device=dev_m, dtype=hook_dtype).contiguous()
+
+        def _make_hook(aw, bw):
+            def _hook(_mod, inp, out):
+                x = inp[0]
+                dx = F.linear(F.linear(x.to(aw.dtype), aw), bw)
+                return out + dx.to(out.dtype)
+            return _hook
+
+        handles.append(mod.register_forward_hook(_make_hook(a_w, b_w)))
+        consumed.add(ka)
+        consumed.add(kb)
+        matched += 1
+    assert matched == len(lora_a_keys), f"matched {matched} != {len(lora_a_keys)} lora_A keys"
+    return handles, consumed
+
+
+class ClfHead(nn.Module):
+    def __init__(self, hidden, layers, n_cls=18):
         super().__init__()
-        self.bb, self.layers = bb, layers
+        self.layers = list(layers)
         self.norms = nn.ModuleList([nn.LayerNorm(hidden) for _ in layers])
         self.lw = nn.Parameter(torch.zeros(len(layers)))
-        self.drop = nn.Dropout(0.1)
         self.head = nn.Linear(hidden, n_cls)
-
-    def forward(self, ids, mask):
-        hs = self.bb(input_ids=ids, attention_mask=mask, output_hidden_states=True,
-                     use_cache=False).hidden_states
-        dev = self.head.weight.device
-        m = mask.to(dev).clone()
-        m[:, 0] = 0
-        m = m.unsqueeze(-1).float()
-        w = torch.softmax(self.lw.float(), 0)
-        z = 0
-        for i, l in enumerate(self.layers):
-            p = (hs[l].to(dev).float() * m).sum(1) / m.sum(1).clamp(min=1)
-            z = z + w[i] * self.norms[i](p)
-        return self.head(z)
 
 
 def _load_state_cpu(path):
@@ -705,244 +910,320 @@ def main():
     args = json.load(open(spec["args"]))
     if spec.get("eos") is not None:
         args["eos_id"] = int(spec["eos"])
-    bs = int(args.get("infer_bs", spec.get("bs", 16)))
+    spec_bs = int(spec.get("bs", 8))
+    bs = min(int(args.get("infer_bs", spec_bs)), spec_bs)
+    bs = max(1, bs)
     base_path = spec["base"]
     targets = list(spec["targets"])
     if not targets:
         return
 
     from transformers import AutoConfig, AutoModel, AutoTokenizer
-    from peft import LoraConfig, get_peft_model
 
-    staged_dir = None
+    _patch_qwen35_modules()
     try:
-        if args.get("stage"):
-            dst = spec.get("stage_dir") or (
-                "/kaggle/temp/base_q38r" if os.path.exists("/kaggle")
-                else os.path.join(tempfile.gettempdir(), "base_q38r")
-            )
-            try:
-                os.makedirs(dst, exist_ok=True)
-                fs = [f for f in os.listdir(base_path) if os.path.isfile(os.path.join(base_path, f))]
-                tot = sum(os.path.getsize(os.path.join(base_path, f)) for f in fs)
-                if shutil.disk_usage(dst).free > tot + 3 * 2 ** 30:
-                    staged_dir = dst
-                    for f in fs:
-                        src_f = os.path.join(base_path, f)
-                        dst_f = os.path.join(dst, f)
-                        if not (os.path.exists(dst_f) and os.path.getsize(dst_f) == os.path.getsize(src_f)):
-                            with open(src_f, "rb") as r_, open(dst_f, "wb") as w_:
-                                shutil.copyfileobj(r_, w_, 64 * 2 ** 20)
-                    print("q38r-dual base staged to local disk: %.1f GiB in %.0f s" % (
-                        tot / 2 ** 30, time.time() - t0), flush=True)
-                    base_path = dst
-                else:
-                    shutil.rmtree(dst, ignore_errors=True)
-                    print("q38r-dual not enough local disk to stage base, loading from mount", flush=True)
-            except Exception as e:
-                shutil.rmtree(dst, ignore_errors=True)
-                staged_dir = None
-                print("q38r-dual staging failed, loading from mount:", repr(e)[:200], flush=True)
+        from ntllm.infer_nextgen_reader import install_t4_gated_delta_fallback
+        install_t4_gated_delta_fallback()
+        _patch_qwen35_modules()
+    except Exception as exc:
+        print("q38r-dual t4 fallback note:", repr(exc)[:140], flush=True)
 
+    tok = AutoTokenizer.from_pretrained(base_path, local_files_only=True)
+    cfg = AutoConfig.from_pretrained(base_path, local_files_only=True)
+    model_type = str(getattr(cfg, "model_type", "") or "")
+    text_cfg = getattr(cfg, "text_config", None) or cfg
+    is_vlm = (model_type == "qwen3_5") or (
+        getattr(cfg, "text_config", None) is not None and not hasattr(cfg, "num_hidden_layers")
+    )
+    keep = int(args.get("keep") or text_cfg.num_hidden_layers)
+    hidden_size = int(text_cfg.hidden_size)
+    text_cfg.num_hidden_layers = keep
+    if getattr(text_cfg, "layer_types", None):
+        text_cfg.layer_types = text_cfg.layer_types[:keep]
+    cfg.use_cache = False
+    text_cfg.use_cache = False
+
+    ngpu = torch.cuda.device_count()
+    assert ngpu >= 1, "CUDA GPU required for q38r dual worker"
+    has_baked_quant = getattr(cfg, "quantization_config", None) is not None
+    if has_baked_quant:
         try:
-            from ntllm.infer_nextgen_reader import install_t4_gated_delta_fallback
-            install_t4_gated_delta_fallback()
-        except Exception as exc:
-            print("q38r-dual t4 fallback note:", repr(exc)[:140], flush=True)
+            cap0 = torch.cuda.get_device_capability(0)
+        except Exception:
+            cap0 = (7, 5)
+        if cap0 < (8, 0):
+            qc = getattr(cfg, "quantization_config", None)
+            if isinstance(qc, dict) and qc.get("bnb_4bit_compute_dtype") in ("bfloat16", torch.bfloat16):
+                qc["bnb_4bit_compute_dtype"] = "float16"
+            elif qc is not None and hasattr(qc, "bnb_4bit_compute_dtype") \
+                    and qc.bnb_4bit_compute_dtype in ("bfloat16", torch.bfloat16):
+                qc.bnb_4bit_compute_dtype = torch.float16
 
-        tok = AutoTokenizer.from_pretrained(base_path, local_files_only=True)
-        cfg = AutoConfig.from_pretrained(base_path, local_files_only=True)
-        keep = args.get("keep") or cfg.num_hidden_layers
-        cfg.num_hidden_layers = keep
-        if getattr(cfg, "layer_types", None):
-            cfg.layer_types = cfg.layer_types[:keep]
-        cfg.use_cache = False
-        if getattr(cfg, "text_config", None) is not None:
-            cfg.text_config.use_cache = False
+    model_cls = AutoModel
+    if is_vlm:
+        base_cls = AutoModel._model_mapping.get(type(cfg))
+        if base_cls is not None:
+            class TextOnly(base_cls):
+                def __init__(self, config):
+                    super().__init__(config)
+                    if hasattr(self, "visual"):
+                        del self.visual
+                    if hasattr(self, "model") and hasattr(self.model, "visual"):
+                        del self.model.visual
+            model_cls = TextOnly
 
-        ngpu = torch.cuda.device_count()
-        assert ngpu >= 1, "CUDA GPU required for q38r dual worker"
-        from accelerate import init_empty_weights
-        with init_empty_weights():
-            mm = AutoModel.from_config(cfg)
-        emb = sum(p.numel() for p in mm.embed_tokens.parameters())
-        lay = [sum(p.numel() for p in l.parameters()) for l in mm.layers]
-        del mm
-        quant = args.get("quant", "")
-        if quant:
-            emb, lay = (emb * 2.0, [v * 0.56 for v in lay])
-        target = (emb + sum(lay)) / ngpu
-        dmap = {"embed_tokens": 0, "norm": ngpu - 1, "rotary_emb": 0}
-        g, used = 0, emb
-        for i in range(keep):
-            if used + lay[i] > target * 1.02 and g < ngpu - 1:
-                g, used = g + 1, 0
-            dmap[f"layers.{i}"] = g
-            used += lay[i]
-        print("q38r-dual layers per gpu", [
-            sum(1 for k, v in dmap.items() if k.startswith("layers.") and v == j)
-            for j in range(ngpu)
-        ], flush=True)
+    from accelerate import init_empty_weights
+    with init_empty_weights():
+        mm = model_cls(cfg) if model_cls is not AutoModel else AutoModel.from_config(cfg)
+    if hasattr(mm, "language_model"):
+        lm_prefix, lm_mm = "language_model.", mm.language_model
+    elif hasattr(mm, "model") and hasattr(mm.model, "language_model"):
+        lm_prefix, lm_mm = "model.language_model.", mm.model.language_model
+    elif hasattr(mm, "layers"):
+        lm_prefix, lm_mm = "", mm
+    elif hasattr(mm, "model") and hasattr(mm.model, "layers"):
+        lm_prefix, lm_mm = "model.", mm.model
+    else:
+        raise RuntimeError(f"Cannot locate language_model/layers on {type(mm)}")
 
-        qkw = {}
-        if quant:
-            from transformers import BitsAndBytesConfig
-            assert quant == "nf4", quant
-            qkw = {"quantization_config": BitsAndBytesConfig(
-                load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True)}
-        bb = AutoModel.from_pretrained(
-            base_path, config=cfg, torch_dtype=torch.float16,
-            device_map=dmap, local_files_only=True, **qkw)
-        bb.config.use_cache = False
-        print("q38r-dual loaded in %.0f s | GPU memory" % (time.time() - t0), [
-            round(torch.cuda.memory_allocated(i) / 2 ** 30, 1) for i in range(ngpu)
-        ], flush=True)
+    quant = args.get("quant", "")
+    if ngpu == 1:
+        dmap = {"": 0}
+    else:
+        dmap = {}
+        for cname, _ in lm_mm.named_children():
+            if cname == "layers":
+                continue
+            dmap[f"{lm_prefix}{cname}"] = (ngpu - 1) if cname == "norm" else 0
+        for cname, _ in mm.named_children():
+            if lm_prefix and cname == lm_prefix.split(".", 1)[0]:
+                continue
+            if cname not in ("visual", "vision_tower", "vision_model", "multi_modal_projector"):
+                dmap.setdefault(cname, 0)
+        if is_vlm and keep == 64 and ngpu == 2:
+            for i in range(keep):
+                dmap[f"{lm_prefix}layers.{i}"] = 0 if i < 30 else 1
+        else:
+            emb = sum(p.numel() for p in lm_mm.embed_tokens.parameters())
+            lay = [sum(p.numel() for p in l.parameters()) for l in lm_mm.layers]
+            if quant or has_baked_quant:
+                emb, lay = (emb * 2.0, [v * 0.56 for v in lay])
+            target = (emb + sum(lay)) / ngpu
+            g, used = 0, emb
+            for i in range(keep):
+                if used + lay[i] > target * 1.02 and g < ngpu - 1:
+                    g, used = g + 1, 0
+                dmap[f"{lm_prefix}layers.{i}"] = g
+                used += lay[i]
+    del mm, lm_mm
+    print("q38r-dual model_type=%s is_vlm=%s baked_quant=%s lm_prefix=%r layers_per_gpu=%s" % (
+        model_type, is_vlm, has_baked_quant, lm_prefix,
+        [sum(1 for k, v in dmap.items() if k.startswith(f"{lm_prefix}layers.") and v == j)
+         for j in range(ngpu)]), flush=True)
 
-        lora_targets = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
-        if "qwen3_5" in str(getattr(cfg, "model_type", "")):
-            lora_targets += ["in_proj_qkv", "in_proj_z", "out_proj"]
-        lcfg = LoraConfig(
-            r=args.get("r", 16), lora_alpha=2 * args.get("r", 16),
-            lora_dropout=0.0, target_modules=lora_targets)
-        bb = get_peft_model(bb, lcfg)
-        K = keep
-        layers = sorted(set([max(1, round(K * f)) for f in (0.25, 0.4, 0.55, 0.7, 0.85)] + [K - 1]))
-        model = Clf(bb, cfg.hidden_size, layers)
-        hdev = torch.device(f"cuda:{ngpu - 1}")
-        model.norms.to(hdev)
-        model.head.to(hdev)
-        model.lw.data = model.lw.data.to(hdev)
-        expected_keys = {k for k, _ in model.named_parameters()
-                         if "lora_" in k or not k.startswith("bb.")}
-        assert expected_keys, "expected_keys must be non-empty"
+    _preread_shards(base_path, workers=8)
 
-        dec = bb.base_model.model.layers
-        dev0 = next(dec[0].parameters()).device
-        devs = sorted({next(l.parameters()).device for l in dec} | {hdev}, key=str)
-        mcache, pooled, cur = {}, {}, {}
-        if len(devs) > 1:
-            from accelerate.hooks import remove_hook_from_module
+    load_kw = {
+        "config": cfg,
+        "device_map": dmap,
+        "attn_implementation": "sdpa",
+        "local_files_only": True,
+    }
+    if quant and not has_baked_quant:
+        from transformers import BitsAndBytesConfig
+        assert quant == "nf4", quant
+        load_kw["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True)
+    try:
+        bb = model_cls.from_pretrained(base_path, dtype=torch.float16, **load_kw)
+    except TypeError:
+        bb = model_cls.from_pretrained(base_path, torch_dtype=torch.float16, **load_kw)
+    bb.config.use_cache = False
+    if getattr(bb.config, "text_config", None) is not None:
+        bb.config.text_config.use_cache = False
+    bb.eval()
 
-            def mover(dev):
-                def mv(t):
-                    if isinstance(t, torch.Tensor) and t.device != dev:
-                        k = (id(t), dev)
-                        if k not in mcache:
-                            mcache[k] = (t, t.to(dev))
-                        return mcache[k][1]
-                    if isinstance(t, (tuple, list)):
-                        return type(t)(mv(u) for u in t)
-                    return t
+    if hasattr(bb, "language_model"):
+        lm = bb.language_model
+    elif hasattr(bb, "model") and hasattr(bb.model, "language_model"):
+        lm = bb.model.language_model
+    elif hasattr(bb, "layers"):
+        lm = bb
+    elif hasattr(bb, "model") and hasattr(bb.model, "layers"):
+        lm = bb.model
+    else:
+        raise RuntimeError(f"Cannot locate language_model/layers on {type(bb)}")
+    dec = lm.layers
+    assert len(dec) == keep, f"loaded {len(dec)} layers != keep={keep}"
 
-                def pre(mod, a, kw):
-                    for k in [k for k, v in pooled.items() if v.device != dev and dev == hdev]:
-                        pooled[k] = pooled[k].to(dev)
-                    return (tuple(mv(x) for x in a), {k: mv(v) for k, v in kw.items()})
-                return pre
+    n_la_patched = 0
+    for layer in dec:
+        la = getattr(layer, "linear_attn", None)
+        if la is not None:
+            la.chunk_gated_delta_rule = triangular_chunk_gated_delta_rule
+            if hasattr(la, "causal_conv1d_fn"):
+                la.causal_conv1d_fn = None
+            if hasattr(la, "causal_conv1d_update"):
+                la.causal_conv1d_update = None
+            n_la_patched += 1
+    print("q38r-dual loaded in %.0f s | linear_attn_patched=%d | GPU memory %s" % (
+        time.time() - t0, n_la_patched,
+        [round(torch.cuda.memory_allocated(i) / 2 ** 30, 1) for i in range(ngpu)]), flush=True)
 
-            for layer in dec:
-                dv = next(layer.parameters()).device
-                if dv != dev0:
-                    remove_hook_from_module(layer)
-                    layer.register_forward_pre_hook(mover(dv), with_kwargs=True)
+    K = keep
+    layers = sorted(set([max(1, round(K * f)) for f in (0.25, 0.4, 0.55, 0.7, 0.85)] + [K - 1]))
+    hdev = torch.device(f"cuda:{ngpu - 1}")
+    clf_head = ClfHead(hidden_size, layers, n_cls=len(LABELS)).to(device=hdev, dtype=torch.float32)
+    clf_head.eval()
+    head_expected = set(clf_head.state_dict().keys())
 
-        def pool_hook(l):
-            def hook(mod, a, out):
-                h = out[0] if isinstance(out, tuple) else out
-                m = cur["m"][h.device]
-                pooled[l] = (h.float() * m).sum(1) / m.sum(1).clamp(min=1)
-            return hook
+    dev0 = next(dec[0].parameters()).device
+    devs = sorted({next(l.parameters()).device for l in dec} | {hdev}, key=str)
+    mcache, pooled, cur = {}, {}, {}
+    if len(devs) > 1:
+        from accelerate.hooks import remove_hook_from_module
 
-        for l in layers:
+        def mover(dev):
+            def mv(t):
+                if isinstance(t, torch.Tensor) and t.device != dev:
+                    k = (id(t), dev)
+                    if k not in mcache:
+                        mcache[k] = (t, t.to(dev))
+                    return mcache[k][1]
+                if isinstance(t, (tuple, list)):
+                    return type(t)(mv(u) for u in t)
+                if isinstance(t, dict):
+                    return {kk: mv(vv) for kk, vv in t.items()}
+                return t
+
+            def pre(mod, a, kw):
+                for k in [k for k, v in pooled.items() if v.device != dev and dev == hdev]:
+                    pooled[k] = pooled[k].to(dev)
+                return (tuple(mv(x) for x in a), {k: mv(v) for k, v in kw.items()})
+            return pre
+
+        for layer in dec:
+            dv = next(layer.parameters()).device
+            if dv != dev0:
+                remove_hook_from_module(layer)
+                layer.register_forward_pre_hook(mover(dv), with_kwargs=True)
+        norm_mod = getattr(lm, "norm", None)
+        if norm_mod is not None:
+            try:
+                dv_n = next(norm_mod.parameters()).device
+                if dv_n != dev0:
+                    remove_hook_from_module(norm_mod)
+                    norm_mod.register_forward_pre_hook(mover(dv_n), with_kwargs=True)
+            except StopIteration:
+                pass
+
+    def pool_hook(l):
+        def hook(mod, a, out):
+            h = out[0] if isinstance(out, tuple) else out
+            m = cur["m"][h.device]
+            pooled[l] = (h.float() * m).sum(1) / m.sum(1).clamp(min=1)
+        return hook
+
+    for l in layers:
+        if l == 0:
+            lm.embed_tokens.register_forward_hook(pool_hook(l))
+        elif l == K and getattr(lm, "norm", None) is not None:
+            lm.norm.register_forward_hook(pool_hook(l))
+        else:
             dec[l - 1].register_forward_hook(pool_hook(l))
 
-        test_df = pd.read_csv(spec["test_csv"])
-        texts = test_df["text"].fillna("").astype(str).tolist()
-        max_len = args.get("max_len", 384)
-        nb = 1 if args.get("bos", 0) and tok.bos_token_id is not None else 0
-        enc = tok(texts, truncation=True, max_length=max_len - 1 - nb, add_special_tokens=False)["input_ids"]
-        eos = int(args["eos_id"]) if args.get("eos_id") is not None else tok.eos_token_id
-        print("q38r-dual eos id", eos, "(tokenizer says", tok.eos_token_id, ")", flush=True)
-        enc = [[tok.bos_token_id] * nb + e + [eos] for e in enc]
-        order = np.argsort([len(e) for e in enc])
-        pad_tok = tok.pad_token_id or tok.eos_token_id
-        oom_types = (torch.cuda.OutOfMemoryError, torch.OutOfMemoryError) if hasattr(torch, "OutOfMemoryError") else (torch.cuda.OutOfMemoryError,)
+    test_df = pd.read_csv(spec["test_csv"])
+    texts = test_df["text"].fillna("").astype(str).tolist()
+    max_len = int(args.get("max_len", 384))
+    nb = 1 if args.get("bos", 0) and tok.bos_token_id is not None else 0
+    enc = tok(texts, truncation=True, max_length=max_len - 1 - nb, add_special_tokens=False)["input_ids"]
+    eos = int(args["eos_id"]) if args.get("eos_id") is not None else tok.eos_token_id
+    print("q38r-dual eos id", eos, "(tokenizer says", tok.eos_token_id, ")", flush=True)
+    enc = [[tok.bos_token_id] * nb + e + [eos] for e in enc]
+    order = np.argsort([len(e) for e in enc])
+    pad_tok = tok.pad_token_id if tok.pad_token_id is not None else eos
+    oom_types = (torch.cuda.OutOfMemoryError, torch.OutOfMemoryError) if hasattr(torch, "OutOfMemoryError") else (torch.cuda.OutOfMemoryError,)
 
-        def score(b):
-            L = max(len(enc[j]) for j in b)
-            ids = torch.full((len(b), L), pad_tok, dtype=torch.long)
-            mask = torch.zeros((len(b), L), dtype=torch.long)
-            for r, j in enumerate(b):
-                ids[r, :len(enc[j])] = torch.tensor(enc[j])
-                mask[r, :len(enc[j])] = 1
-            mp = mask.clone()
-            mp[:, 0] = 0
-            mp = mp.unsqueeze(-1).float().pin_memory()
-            cur["m"] = {d: mp.to(d, non_blocking=True) for d in devs}
+    def score(b):
+        L = max(len(enc[j]) for j in b)
+        ids = torch.full((len(b), L), pad_tok, dtype=torch.long)
+        mask = torch.zeros((len(b), L), dtype=torch.long)
+        for r, j in enumerate(b):
+            ids[r, :len(enc[j])] = torch.tensor(enc[j])
+            mask[r, :len(enc[j])] = 1
+        mp = mask.clone()
+        mp[:, 0] = 0
+        mp = mp.unsqueeze(-1).float().pin_memory()
+        cur["m"] = {d: mp.to(d, non_blocking=True) for d in devs}
+        mcache.clear()
+        pooled.clear()
+        lm(input_ids=ids.pin_memory().to(dev0, non_blocking=True),
+           attention_mask=mask.pin_memory().to(dev0, non_blocking=True),
+           use_cache=False)
+        w = torch.softmax(clf_head.lw.float(), 0)
+        z = 0
+        for i, l in enumerate(clf_head.layers):
+            z = z + w[i] * clf_head.norms[i](pooled[l].to(hdev))
+        return torch.log_softmax(clf_head.head(z).float(), -1)
+
+    def score_safe(b, t_name):
+        try:
+            return [(b, score(b))]
+        except oom_types:
+            if len(b) == 1:
+                raise
             mcache.clear()
             pooled.clear()
-            bb(input_ids=ids.pin_memory().to(dev0, non_blocking=True),
-               attention_mask=mask.pin_memory().to(dev0, non_blocking=True),
-               use_cache=False)
-            w = torch.softmax(model.lw.float(), 0)
-            z = 0
-            for i, l in enumerate(model.layers):
-                z = z + w[i] * model.norms[i](pooled[l].to(hdev))
-            return torch.log_softmax(model.head(z).float(), -1)
+            torch.cuda.empty_cache()
+            print(t_name, "out of memory at batch size", len(b), "-> two halves", flush=True)
+            h = len(b) // 2
+            return score_safe(b[:h], t_name) + score_safe(b[h:], t_name)
 
-        def score_safe(b, t_name):
-            try:
-                return [(b, score(b))]
-            except oom_types:
-                if len(b) == 1:
-                    raise
-                mcache.clear()
-                pooled.clear()
-                torch.cuda.empty_cache()
-                print(t_name, "out of memory at batch size", len(b), "-> two halves", flush=True)
-                h = len(b) // 2
-                return score_safe(b[:h], t_name) + score_safe(b[h:], t_name)
-
-        for t_idx, tgt in enumerate(targets):
-            t_name, state_path, out_path = tgt["name"], tgt["state"], tgt["out"]
-            if t_idx > 0 and deadline_at is not None and time.monotonic() >= deadline_at:
-                print(f"q38r-dual soft-deadline reached before {t_name}, stopping cleanly", flush=True)
-                break
-            t_c = time.time()
-            sd = _load_state_cpu(state_path)
-            sd_keys = set(sd.keys())
-            missing_expected = expected_keys - sd_keys
-            assert not missing_expected, f"{t_name}: missing expected keys ({len(missing_expected)}), sample={sorted(missing_expected)[:5]}"
-            missing, unexpected = model.load_state_dict(sd, strict=False)
-            lora_loaded = sum("lora_" in k for k in sd_keys)
-            del sd
-            print(t_name, "state keys", len(sd_keys), "lora", lora_loaded, "unexpected", len(unexpected), flush=True)
-            assert lora_loaded > 0 and not unexpected and not (expected_keys & set(missing)), f"{t_name}: state dict mismatch"
-            model.eval()
+    for t_idx, tgt in enumerate(targets):
+        t_name, state_path, out_path = tgt["name"], tgt["state"], tgt["out"]
+        if t_idx > 0 and deadline_at is not None and time.monotonic() >= deadline_at:
+            print(f"q38r-dual soft-deadline reached before {t_name}, stopping cleanly", flush=True)
+            break
+        t_c = time.time()
+        sd = _load_state_cpu(state_path)
+        sd_keys = set(sd.keys())
+        missing_head = head_expected - sd_keys
+        assert not missing_head, f"{t_name}: missing head keys {sorted(missing_head)}"
+        handles = []
+        try:
+            handles, consumed_lora = _attach_lora_hooks(lm, sd, args)
+            unexpected = sd_keys - consumed_lora - head_expected
+            assert not unexpected, f"{t_name}: unexpected keys ({len(unexpected)}), sample={sorted(unexpected)[:5]}"
+            head_sd = {k: sd[k].detach().to(device=hdev, dtype=torch.float32) for k in head_expected}
+            clf_head.load_state_dict(head_sd, strict=True)
+            clf_head.eval()
+            print(t_name, "state keys", len(sd_keys), "lora_hooks", len(handles),
+                  "head_keys", len(head_expected), flush=True)
+            del sd, head_sd
             out = np.zeros((len(texts), len(LABELS)), np.float32)
             with torch.inference_mode():
                 for s in range(0, len(order), bs):
                     for b_sub, lp in score_safe(order[s:s + bs], t_name):
                         out[b_sub] = lp.cpu().numpy()
+        finally:
+            for h in handles:
+                h.remove()
+            handles.clear()
             mcache.clear()
             pooled.clear()
             cur.clear()
             torch.cuda.empty_cache()
-            assert np.isfinite(out).all(), f"{t_name}: non-finite output"
-            os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-            tmp_out = out_path + ".tmp.npy"
-            np.save(tmp_out, out)
-            os.replace(tmp_out, out_path)
-            print(t_name, "done in %.1f min (total %.1f min)" % (
-                (time.time() - t_c) / 60, (time.time() - t0) / 60), flush=True)
+        assert np.isfinite(out).all(), f"{t_name}: non-finite output"
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        tmp_out = out_path + ".tmp.npy"
+        np.save(tmp_out, out)
+        os.replace(tmp_out, out_path)
+        print(t_name, "done in %.1f min (total %.1f min)" % (
+            (time.time() - t_c) / 60, (time.time() - t0) / 60), flush=True)
 
-        del model, bb
-        torch.cuda.empty_cache()
-    finally:
-        if staged_dir is not None:
-            shutil.rmtree(staged_dir, ignore_errors=True)
-            print("q38r-dual cleaned staged dir", staged_dir, flush=True)
+    del clf_head, lm, bb
+    torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
@@ -950,13 +1231,13 @@ if __name__ == "__main__":
 """
 
 
-def infer_lora5_multi(base, args_name, targets, test_csv, test_ids, bs=16):
-    """Single-load multi-checkpoint NF4 LoRA worker (exact infer_lora5.py parity).
+def infer_lora5_multi(base, args_name, targets, test_csv, test_ids, bs=8):
+    """Single-load multi-checkpoint NF4 LoRA worker (text-only + VLM qwen3_5).
 
     ``targets`` is a list of ``(name, state_filename, out_path)`` tuples.
-    Loads the 27B NF4 backbone, PEFT adapters, hooks, and tokenization ONCE,
-    then scores every pending checkpoint with ``use_cache=False`` and atomic
-    saves. Returns ``(results_dict, worker_ok)``.
+    Loads the 27B NF4 backbone once with T4-safe triangular gated-delta rule,
+    then scores every pending checkpoint via removable LoRA forward hooks and
+    atomic saves. Returns ``(results_dict, worker_ok)``.
     """
     args_p = reader_args_json(args_name)
     if base is None or args_p is None:
@@ -983,49 +1264,200 @@ def infer_lora5_multi(base, args_name, targets, test_csv, test_ids, bs=16):
         spec_p = work_d / "q38r_dual_spec.json"
         cap_s = min(7200.0, max(600.0, remaining_s() - RESERVE_S))
         soft_deadline_s = max(300.0, cap_s - 600.0)
-        stage_dir = kaggle_temp("base_q38r")
         spec = {
             "base": str(base),
             "args": str(args_p),
             "test_csv": str(test_csv),
             "bs": int(bs),
-            "stage_dir": str(stage_dir),
             "deadline_s": float(soft_deadline_s),
             "targets": pending,
         }
         spec_p.write_text(json.dumps(spec))
         cmd = [sys.executable, "-u", str(script_p), "--spec", str(spec_p)]
-        try:
-            worker_ok = run_cmd(cmd, [Path(t["out"]) for t in pending], cap_s=cap_s)
-        finally:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        worker_ok = run_cmd(cmd, [Path(t["out"]) for t in pending], cap_s=cap_s)
         if not worker_ok:
             log("stage2", reader=args_name, status="dual-worker-failed",
                 targets=[t["name"] for t in pending])
     results = {t_name: load_lp_npy(out_path, len(test_ids)) for t_name, out_path in resolved}
     return results, worker_ok
 
+def _build_q27_header_index(shard_paths: list[Path]) -> dict:
+    """Build HF model.safetensors.index.json dict directly from safetensors headers."""
+    weight_map: dict[str, str] = {}
+    total_size = 0
+    for s_path in shard_paths:
+        with open(s_path, "rb") as fh:
+            raw = fh.read(8)
+            if len(raw) < 8:
+                raise ValueError(f"truncated safetensors header in {s_path}")
+            hlen = struct.unpack("<Q", raw)[0]
+            hdr = json.loads(fh.read(hlen).decode("utf-8"))
+        for k, v in hdr.items():
+            if k == "__metadata__":
+                continue
+            weight_map[str(k)] = s_path.name
+            if isinstance(v, dict) and "data_offsets" in v:
+                try:
+                    s0, s1 = v["data_offsets"]
+                    total_size += int(s1) - int(s0)
+                except Exception:
+                    pass
+    return {"metadata": {"total_size": int(total_size)}, "weight_map": weight_map}
+
+
 def assemble_q27() -> Path | None:
-    """Assemble 27B NF4 shards into /kaggle/temp/q27_nf4 (cached)."""
-    dest = kaggle_temp("q27_nf4")
-    if list(dest.glob("model-*.safetensors")) and (dest / "config.json").exists():
-        return dest
-    shard_dirs = sorted({p.parent for p in index_files() if p.name.startswith("model-") and p.suffix == ".safetensors"
-                         and ("27b" in str(p).lower() or "nf4" in str(p).lower())}, key=str)
-    config_dir = (find_model_dir(["qwen38", "27b", "nf4"])
-                  or find_model_dir(["27b", "nf4"])
-                  or next((d for d in shard_dirs if (d / "config.json").exists()),
-                          shard_dirs[0] if shard_dirs else None))
-    if not shard_dirs or config_dir is None:
-        log("stage2", reader="q38r", status="no-nf4-shards"); return None
-    try:
-        from ntllm.infer_nextgen_reader import assemble_nf4_shard_dir
-        dest.mkdir(parents=True, exist_ok=True)
-        out = assemble_nf4_shard_dir(shard_dirs, config_dir, dest)
-    except Exception as exc:
-        log("stage2", reader="q38r", status="assemble-failed", err=repr(exc)[:160]); return None
-    log("stage2", reader="q38r", assembled=str(out), shards=len(shard_dirs))
-    return Path(out)
+    """Resolve/assemble clean 27B NF4 base directory in strict priority order.
+
+    Priority 1: Exact ``t6a_reader.py`` text-only NF4 base from the 4
+    ``nischaydnk/ntl-27b-nf4-shard1..4`` shards + ``takasuh168`` ``base``
+    config/tokenizer -> ``/kaggle/temp/q27_nf4_text`` with header-derived
+    ``model.safetensors.index.json``.
+    Priority 2: Single complete directory containing ``config.json``,
+    ``tokenizer.json``, and ``model-00001-of-*.safetensors`` under
+    ``takasuh168`` or ``qwen38-27b-nf4`` (excluding ``gsq3``).
+    Priority 3: Exact directory containing ``check_l63_mean.npy`` +
+    ``config.json`` (Siddhant native text-only base).
+    """
+    files = index_files()
+
+    # Priority 1: nischaydnk 4 shards + takasuh168 base config/tokenizer -> q27_nf4_text
+    wanted = [f"model-{i:05d}-of-00004.safetensors" for i in range(1, 5)]
+    p1_shards: list[Path] = []
+    for name in wanted:
+        hits = sorted(
+            (p for p in files
+             if p.name == name
+             and "ntl-27b-nf4-shard" in str(p).lower()
+             and "gsq3" not in str(p).lower()),
+            key=str,
+        )
+        if hits:
+            p1_shards.append(hits[0])
+    p1_cfg_dirs = sorted(
+        {p.parent for p in files
+         if p.name == "config.json"
+         and (p.parent / "tokenizer.json").is_file()
+         and "gsq3" not in str(p.parent).lower()
+         and ("takasuh168" in str(p.parent).lower()
+              or "qwen38-27b-nf4" in str(p.parent).lower())},
+        key=lambda d: (
+            0 if (("takasuh168" in str(d).lower()
+                   or "qwen38-27b-nf4-name-that-llm" in str(d).lower())
+                  and d.name == "base")
+            else 1 if ("takasuh168" in str(d).lower()
+                       or "qwen38-27b-nf4-name-that-llm" in str(d).lower())
+            else 2 if d.name == "base"
+            else 3,
+            str(d),
+        ),
+    )
+    if len(p1_shards) == 4 and p1_cfg_dirs:
+        dest = kaggle_temp("q27_nf4_text")
+        if all((dest / w).exists() for w in wanted) \
+                and (dest / "config.json").is_file() \
+                and (dest / "tokenizer.json").is_file() \
+                and (dest / "model.safetensors.index.json").is_file():
+            return dest
+        cfg_dir = p1_cfg_dirs[0]
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            for old in list(dest.glob("model-*.safetensors")):
+                old.unlink(missing_ok=True)
+            for s_path in p1_shards:
+                dst_s = dest / s_path.name
+                if os.path.lexists(dst_s):
+                    dst_s.unlink()
+                try:
+                    os.symlink(str(s_path.resolve()), str(dst_s))
+                except OSError:
+                    shutil.copy2(s_path, dst_s)
+            for entry in sorted(cfg_dir.iterdir()):
+                if not entry.is_file():
+                    continue
+                if entry.name.startswith("model") and (
+                    entry.name.endswith(".safetensors")
+                    or entry.name.endswith(".safetensors.index.json")
+                ):
+                    continue
+                shutil.copy2(entry, dest / entry.name)
+            idx_payload = _build_q27_header_index(p1_shards)
+            idx_path = dest / "model.safetensors.index.json"
+            if idx_path.is_symlink():
+                idx_path.unlink()
+            tmp_idx = idx_path.with_suffix(".json.tmp")
+            tmp_idx.write_text(json.dumps(idx_payload, indent=2) + "\n")
+            os.replace(tmp_idx, idx_path)
+            log("stage2", reader="q38r", priority="p1-nischaydnk-takasuh168",
+                assembled=str(dest), shards=len(p1_shards),
+                tensors=len(idx_payload["weight_map"]), cfg=str(cfg_dir))
+            return dest
+        except Exception as exc:
+            log("stage2", reader="q38r", status="p1-assemble-failed", err=repr(exc)[:160])
+
+    # Priority 2: single complete directory under takasuh168 or qwen38-27b-nf4 (NOT gsq3)
+    p2_cands: list[Path] = []
+    for p in sorted(files, key=str):
+        if p.name.startswith("model-00001-of-") and p.suffix == ".safetensors":
+            d = p.parent
+            s_low = str(d).lower()
+            if "gsq3" in s_low:
+                continue
+            if not ("takasuh168" in s_low or "qwen38-27b-nf4" in s_low):
+                continue
+            if not ((d / "config.json").is_file() and (d / "tokenizer.json").is_file()):
+                continue
+            m_tot = re.search(r"-of-(\d+)\.safetensors$", p.name)
+            if m_tot:
+                expected_n = int(m_tot.group(1))
+                found_n = len(list(d.glob(f"model-*-of-{m_tot.group(1)}.safetensors")))
+                if found_n < expected_n:
+                    continue
+            if d not in p2_cands:
+                p2_cands.append(d)
+    if p2_cands:
+        d = p2_cands[0]
+        if (d / "model.safetensors.index.json").is_file():
+            log("stage2", reader="q38r", priority="p2-single-dir", assembled=str(d))
+            return d
+        dest2 = kaggle_temp("q27_nf4_p2")
+        try:
+            shards2 = sorted(d.glob("model-*.safetensors"))
+            dest2.mkdir(parents=True, exist_ok=True)
+            for s_path in shards2:
+                dst_s = dest2 / s_path.name
+                if not os.path.lexists(dst_s):
+                    try:
+                        os.symlink(str(s_path.resolve()), str(dst_s))
+                    except OSError:
+                        shutil.copy2(s_path, dst_s)
+            for entry in sorted(d.iterdir()):
+                if entry.is_file() and not (
+                    entry.name.startswith("model")
+                    and (entry.name.endswith(".safetensors")
+                         or entry.name.endswith(".safetensors.index.json"))
+                ):
+                    shutil.copy2(entry, dest2 / entry.name)
+            idx_payload = _build_q27_header_index(shards2)
+            (dest2 / "model.safetensors.index.json").write_text(
+                json.dumps(idx_payload, indent=2) + "\n")
+            log("stage2", reader="q38r", priority="p2-single-dir-indexed",
+                assembled=str(dest2), shards=len(shards2))
+            return dest2
+        except Exception as exc:
+            log("stage2", reader="q38r", status="p2-assemble-failed", err=repr(exc)[:160])
+
+    # Priority 3: Siddhant native text-only base (check_l63_mean.npy + config.json)
+    p3_dirs = sorted(
+        {p.parent for p in files
+         if p.name == "check_l63_mean.npy" and (p.parent / "config.json").is_file()},
+        key=str,
+    )
+    if p3_dirs:
+        log("stage2", reader="q38r", priority="p3-native-text", assembled=str(p3_dirs[0]))
+        return p3_dirs[0]
+
+    log("stage2", reader="q38r", status="no-nf4-shards")
+    return None
 
 def run_t6a(test_csv, test_ids):
     """Exact t6a_reader.py flow; returns log_softmax(lp_t6a) or None."""
@@ -1611,17 +2043,29 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
                         lp_s2 = infer_lora_one("q38r", "infer_lora5.py", "q38r__full.pt",
                                                base, test_csv, test_ids)
                 elif base is not None:
-                    lp_s1 = infer_lora_one("q38r_stage1", "infer_lora5.py", "q38r__stage1.pt",
-                                           base, test_csv, test_ids, args_name="q38r")
+                    res1, _ = infer_lora5_multi(
+                        base, "q38r",
+                        [("q38r_stage1", "q38r__stage1.pt", WORK / "lp_q38r_stage1.npy")],
+                        test_csv, test_ids)
+                    lp_s1 = res1.get("q38r_stage1")
+                    if lp_s1 is None:
+                        lp_s1 = infer_lora_one("q38r_stage1", "infer_lora5.py", "q38r__stage1.pt",
+                                               base, test_csv, test_ids, args_name="q38r")
                 if lp_s1 is not None:
                     oof_d["q38r"], test_d["q38r"] = oof, lp_s1
                 if resid_sink is not None and s2_oof is not None and lp_s1 is not None and lp_s2 is not None:
                     resid_sink.append({"name": "q38r4", "s1_oof": oof, "s2_oof": s2_oof,
                                        "s1_test": lp_s1, "s2_test": lp_s2})
                     log("stage2", reader="q38r4", status="resid-pair-collected-s1-s2")
-            else:
-                lp = infer_lora_one("q38r", "infer_lora5.py", "q38r__full.pt",
-                                    base, test_csv, test_ids) if base else None
+            elif base is not None:
+                res_full, _ = infer_lora5_multi(
+                    base, "q38r",
+                    [("q38r", "q38r__full.pt", WORK / "lp_q38r.npy")],
+                    test_csv, test_ids)
+                lp = res_full.get("q38r")
+                if lp is None:
+                    lp = infer_lora_one("q38r", "infer_lora5.py", "q38r__full.pt",
+                                        base, test_csv, test_ids)
                 if lp is not None:
                     oof_d["q38r"], test_d["q38r"] = oof, lp
     # Auto-discover ALL attached encoder readers (ModernBERT-large,
@@ -2169,13 +2613,16 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
     pbfeat_path = find_file("pbfeat.py")
     glm_prefix = find_file("glm_prefix_ids.txt")
     pb_train_path = find_file("pb_train_int4_d9.parquet")
-    segrun_src = find_file("ntl-segrun")
+    _segrun_hits = [p for p in index_files() if p.name == "ntl-segrun"]
+    segrun_src = next((p for p in _segrun_hits if (p.parent / "lib").is_dir()),
+                      _segrun_hits[0] if _segrun_hits else None)
     int4_roots = sorted({p.parent for p in index_files()
-                         if p.name == "layer_00.safetensors" and "int4" in str(p).lower()
+                         if p.name in ("layer_000.safetensors", "layer_00.safetensors", "top.safetensors")
+                         and "int4" in str(p).lower()
                          and (p.parent / "tokenizer.json").exists()}, key=str)
     tokenizer_json = None
     for r in int4_roots:
-        if "int4-g64-p1" in r.name:
+        if "int4-g64-p1" in str(r).lower():
             tokenizer_json = r / "tokenizer.json"; break
     if tokenizer_json is None and int4_roots:
         tokenizer_json = int4_roots[0] / "tokenizer.json"
@@ -2267,7 +2714,7 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
             except Exception:
                 continue
     # Persist GLM-5.3 INT4 per-row [mean_lp, tail16_lp, tail32_lp] immediately for stage6k_kimi
-    # (independent of whether Flash IQ3 succeeds or fails; tail32_lp matches pbfeat.one).
+    # (independent of whether Flash IQ3 succeeds or fails; tail32_lp matches pbfeat.single_extra["lp_tail32"]).
     try:
         tail_k = 16
         _f_p = find_file("kint3_fusion_d9i_top3_kp69.json")
@@ -2282,7 +2729,7 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
             if col0.size > 0 and np.isfinite(col0).all():
                 m_val = float(col0.mean())
                 t_val = float(col0[tail_k:].mean()) if col0.size > tail_k else m_val
-                t32_val = float(col0[32:].mean()) if col0.size > 32 else m_val
+                t32_val = float(col0[-min(32, col0.size):].mean())
                 st_rows.append(int(ridx)); st_vals.append([m_val, t_val, t32_val])
         stats_p = work4 / "glm_int4_stats.npz"
         tmp_st = stats_p.with_suffix(".tmp.npz")
@@ -2638,7 +3085,10 @@ def _atlas_test_channel(jobs, n_rows: int) -> np.ndarray:
             block = arr.T
         else:
             log("stage6", job=Path(out_path).name, bad_shape=arr.shape); continue
-        arr18[np.ix_(np.asarray(rows), cols)] = block
+        rows_arr = np.asarray(rows, dtype=np.int64)
+        ok_r = np.isfinite(block).all(axis=1)
+        if ok_r.any():
+            arr18[np.ix_(rows_arr[ok_r], cols)] = block[ok_r]
     return arr18
 
 
@@ -2700,139 +3150,152 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
     """
     if not has_time(240) or test_lp is None:
         log("stage6", status="skipped"); return oof_lp, test_lp
-    script = find_file("atlas_member2.py")
-    w8, w14 = find_file("atl8_stage1.safetensors"), find_file("atl14_stage1.safetensors")
-    base8 = base_for(["8b-base"], ["qwen-3", "8b"], ["8b"])
-    base14 = base_for(["14b-base"], ["qwen-3", "14b"], ["14b"])
-    if script is None or w8 is None or w14 is None or base8 is None or base14 is None:
-        log("stage6", status="skipped-missing-assets", script=bool(script), w8=bool(w8), w14=bool(w14), base8=bool(base8), base14=bool(base14))
-        return oof_lp, test_lp
-    SCRATCH.mkdir(parents=True, exist_ok=True)
-    # Exact topk=2 routing (NOT argmax): any family intersecting top-2 gets experts.
-    rows_by_fam = {fam: np.flatnonzero(np.isin(np.argsort(-test_lp, 1)[:, :2], cols).any(1)).astype(np.int64)
-                   for fam, cols in FAM_ATLAS.items()}
-    rows_g, rows_c, rows_m = rows_by_fam["GPT"], rows_by_fam["Claude"], rows_by_fam["Gemini"]
-    rg, rc, rm = (SCRATCH / "atlas_rows_g.npy", SCRATCH / "atlas_rows_c.npy",
-                  SCRATCH / "atlas_rows_m.npy")
-    for path, rows in ((rg, rows_g), (rc, rows_c), (rm, rows_m)):
-        if not path.exists():
-            np.save(path, rows)
-    og, oc = SCRATCH / "atlas8_out_g.npy", SCRATCH / "atlas8_out_c.npy"
-    om, og2, oc2 = (SCRATCH / "atlas14_out_m.npy", SCRATCH / "atlas14_out_g.npy",
-                    SCRATCH / "atlas14_out_c.npy")
-    py = sys.executable
-    if not (og.exists() and oc.exists()):
-        a8_res = float(os.environ.get("NTLLM_ATLAS8_RESERVE_S", "3000"))
-        a8_cap = remaining_s() - RESERVE_S - a8_res
-        if a8_cap >= 300.0:
-            bud = int(max(60.0, a8_cap - 180.0))
-            cmd = [py, "-u", str(script), str(test_csv), str(base8), str(w8),
-                   "--budget", str(bud), "--bs", "16", "--lchunk", "32",
-                   "--job", f"{rg}:11,12,13,14,15:{og}",
-                   "--job", f"{rc}:0,1,2,3,4:{oc}"]
-            run_cmd(cmd, [og, oc], cap_s=a8_cap)
-        else:
-            log("stage6", model="atlas8", status="budget-skip-preserve-downstream",
-                remaining_s=round(remaining_s()), reserve_s=round(a8_res))
-    inc_gem = _atlas14_include_gemini()
-    a14_needed = [om, og2, oc2] if inc_gem else [og2, oc2]
-    if not all(p.exists() for p in a14_needed):
-        a14_res = float(os.environ.get("NTLLM_ATLAS14_RESERVE_S", "2400"))
-        a14_cap = remaining_s() - RESERVE_S - a14_res
-        if a14_cap >= 300.0:
-            bud = int(max(60.0, a14_cap - 180.0))
-            cmd = [py, "-u", str(script), str(test_csv), str(base14), str(w14),
-                   "--budget", str(bud), "--emb_cpu", "--bs", "8", "--lchunk", "16"]
-            if inc_gem:
-                cmd += ["--job", f"{rm}:5,6,7,8:{om}"]
-            cmd += ["--job", f"{rg}:11,12,13,14,15:{og2}",
-                    "--job", f"{rc}:0,1,2,3,4:{oc2}"]
-            run_cmd(cmd, a14_needed, cap_s=a14_cap)
-        else:
-            log("stage6", model="atlas14", status="budget-skip-preserve-downstream",
-                remaining_s=round(remaining_s()), reserve_s=round(a14_res))
-    def _collect(jobs):
-        delta = np.zeros((len(test_ids), C)); counts = np.zeros((len(test_ids), C))
-        for rows, out_path, cols in jobs:
-            if not Path(out_path).exists() or len(rows) == 0:
-                continue
-            try:
-                arr = np.load(out_path).astype(np.float64)
-            except Exception as exc:
-                log("stage6", job=Path(out_path).name, err=repr(exc)[:100]); continue
-            if arr.shape == (len(rows), C):
-                block = arr[:, cols]
-            elif arr.shape == (len(rows), len(cols)):
-                block = arr
-            elif arr.shape == (len(cols), len(rows)):
-                block = arr.T
+    try:
+        script = find_file("atlas_member2.py")
+        w8, w14 = find_file("atl8_stage1.safetensors"), find_file("atl14_stage1.safetensors")
+        base8 = base_for(["8b-base"], ["qwen-3", "8b"], ["8b"])
+        base14 = base_for(["14b-base"], ["qwen-3", "14b"], ["14b"])
+        if script is None or w8 is None or w14 is None or base8 is None or base14 is None:
+            log("stage6", status="skipped-missing-assets", script=bool(script), w8=bool(w8), w14=bool(w14), base8=bool(base8), base14=bool(base14))
+            return oof_lp, test_lp
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        # Exact topk=2 routing (NOT argmax): any family intersecting top-2 gets experts.
+        rows_by_fam = {fam: np.flatnonzero(np.isin(np.argsort(-test_lp, 1)[:, :2], cols).any(1)).astype(np.int64)
+                       for fam, cols in FAM_ATLAS.items()}
+        rows_g, rows_c, rows_m = rows_by_fam["GPT"], rows_by_fam["Claude"], rows_by_fam["Gemini"]
+        rg, rc, rm = (SCRATCH / "atlas_rows_g.npy", SCRATCH / "atlas_rows_c.npy",
+                      SCRATCH / "atlas_rows_m.npy")
+        for path, rows in ((rg, rows_g), (rc, rows_c), (rm, rows_m)):
+            if not path.exists():
+                np.save(path, rows)
+        og, oc = SCRATCH / "atlas8_out_g.npy", SCRATCH / "atlas8_out_c.npy"
+        om, og2, oc2 = (SCRATCH / "atlas14_out_m.npy", SCRATCH / "atlas14_out_g.npy",
+                        SCRATCH / "atlas14_out_c.npy")
+        py = sys.executable
+        if not (og.exists() and oc.exists()):
+            a8_res = float(os.environ.get("NTLLM_ATLAS8_RESERVE_S", "3000"))
+            a8_cap = remaining_s() - RESERVE_S - a8_res
+            if a8_cap >= 300.0:
+                bud = int(max(60.0, a8_cap - 180.0))
+                cmd = [py, "-u", str(script), str(test_csv), str(base8), str(w8),
+                       "--budget", str(bud), "--bs", "16", "--lchunk", "32",
+                       "--job", f"{rg}:11,12,13,14,15:{og}",
+                       "--job", f"{rc}:0,1,2,3,4:{oc}"]
+                run_cmd(cmd, [og, oc], cap_s=a8_cap)
             else:
-                log("stage6", job=Path(out_path).name, bad_shape=arr.shape); continue
-            delta[np.ix_(rows, cols)] += block
-            counts[np.ix_(rows, cols)] += 1.0
-        delta = np.where(counts > 0, delta / np.maximum(counts, 1.0), 0.0)
-        return _center_family_delta(delta, counts), counts
-    a14_jobs = ([(rows_m, om, FAM_ATLAS["Gemini"])] if inc_gem else []) + [
-        (rows_g, og2, FAM_ATLAS["GPT"]), (rows_c, oc2, FAM_ATLAS["Claude"])]
-    delta8, counts8 = _collect([(rows_g, og, FAM_ATLAS["GPT"]), (rows_c, oc, FAM_ATLAS["Claude"])])
-    delta14, counts14 = _collect(a14_jobs)
-    if not ((counts8 > 0).any() or (counts14 > 0).any()):
-        log("stage6", status="skipped-no-outputs"); return oof_lp, test_lp
-    if channels_sink is not None:
-        train_atl = _atlas_train_channels(train_ids)
-        a14_key = "a14" if inc_gem else "a14_gc"
-        test_atl = {
-            "a8_gc": _atlas_test_channel(
-                [(rows_g, og, FAM_ATLAS["GPT"]), (rows_c, oc, FAM_ATLAS["Claude"])],
-                len(test_ids)),
-            a14_key: _atlas_test_channel(a14_jobs, len(test_ids)),
-        }
-        _order = [k for k in ("a8_gc", a14_key) if k in train_atl]
-        channels_sink["train"] = [train_atl[k] for k in _order]
-        channels_sink["test"] = [test_atl[k] for k in _order]
-        log("stage6", status="channels-collected", sub_experts=_order,
-            atlas14_gemini=inc_gem)
-    # Averaged centered test delta (8B+14B where available), like train averaging.
-    both = (counts8 > 0) & (counts14 > 0)
-    delta_test = np.where(both, 0.5 * (delta8 + delta14), np.where(counts8 > 0, delta8, delta14))
-    gate = np.isin(np.argsort(-test_lp, 1)[:, :2],
-                   [c for cols in FAM_ATLAS.values() for c in cols]).any(1)
-    delta_train = _atlas_train_delta(train_ids)
-    if delta_train is not None and oof_lp is not None:
-        # Exact topk=2 family mask applied to train and test deltas.
-        fam_mask_train = F["family_topk_mask"](oof_lp, FAM_ATLAS, topk=2)
-        fam_mask_test = F["family_topk_mask"](test_lp, FAM_ATLAS, topk=2)
-        dtr = delta_train.copy(); dte = delta_test.copy()
-        for fi, cols in enumerate(FAM_ATLAS.values()):
-            dtr[np.ix_(~fam_mask_train[:, fi], cols)] = 0.0
-            dte[np.ix_(~fam_mask_test[:, fi], cols)] = 0.0
-        betas, _oof6 = F["fit_family_mass_preserving_offset"](
-            oof_lp, dtr, y, prompts, family_cols=FAM_ATLAS, l2=10.0)
-        cand = F["apply_family_mass_preserving_offset"](test_lp, dte, betas, FAM_ATLAS)
-        out = to_logprobs(np.where(gate[:, None], cand, test_lp))
-        gate_oof = np.isin(np.argsort(-oof_lp, 1)[:, :2],
-                           [c for cols in FAM_ATLAS.values() for c in cols]).any(1)
-        oof_out = to_logprobs(np.where(gate_oof[:, None], _oof6, oof_lp))
-        write_submission(test_ids, out, "stage6-atlas")
-        log("stage6", status="ok-oof", gated=int(gate.sum()),
+                log("stage6", model="atlas8", status="budget-skip-preserve-downstream",
+                    remaining_s=round(remaining_s()), reserve_s=round(a8_res))
+        inc_gem = _atlas14_include_gemini()
+        a14_needed = [om, og2, oc2] if inc_gem else [og2, oc2]
+        if not all(p.exists() for p in a14_needed):
+            a14_res = float(os.environ.get("NTLLM_ATLAS14_RESERVE_S", "2400"))
+            a14_cap = remaining_s() - RESERVE_S - a14_res
+            if a14_cap >= 300.0:
+                bud = int(max(60.0, a14_cap - 180.0))
+                cmd = [py, "-u", str(script), str(test_csv), str(base14), str(w14),
+                       "--budget", str(bud), "--emb_cpu", "--bs", "8", "--lchunk", "16"]
+                if inc_gem:
+                    cmd += ["--job", f"{rm}:5,6,7,8:{om}"]
+                cmd += ["--job", f"{rg}:11,12,13,14,15:{og2}",
+                        "--job", f"{rc}:0,1,2,3,4:{oc2}"]
+                run_cmd(cmd, a14_needed, cap_s=a14_cap)
+            else:
+                log("stage6", model="atlas14", status="budget-skip-preserve-downstream",
+                    remaining_s=round(remaining_s()), reserve_s=round(a14_res))
+
+        def _collect(jobs):
+            delta = np.zeros((len(test_ids), C)); counts = np.zeros((len(test_ids), C))
+            for rows, out_path, cols in jobs:
+                if not Path(out_path).exists() or len(rows) == 0:
+                    continue
+                try:
+                    arr = np.load(out_path).astype(np.float64)
+                except Exception as exc:
+                    log("stage6", job=Path(out_path).name, err=repr(exc)[:100]); continue
+                if arr.shape == (len(rows), C):
+                    block = arr[:, cols]
+                elif arr.shape == (len(rows), len(cols)):
+                    block = arr
+                elif arr.shape == (len(cols), len(rows)):
+                    block = arr.T
+                else:
+                    log("stage6", job=Path(out_path).name, bad_shape=arr.shape); continue
+                rows_arr = np.asarray(rows, dtype=np.int64)
+                ok_r = np.isfinite(block).all(axis=1)
+                n_bad = int((~ok_r).sum())
+                if n_bad > 0:
+                    log("stage6", job=Path(out_path).name, status="masked-nonfinite-rows",
+                        bad_rows=n_bad, total_rows=len(rows_arr))
+                if ok_r.any():
+                    delta[np.ix_(rows_arr[ok_r], cols)] += block[ok_r]
+                    counts[np.ix_(rows_arr[ok_r], cols)] += 1.0
+            delta = np.where(counts > 0, delta / np.maximum(counts, 1.0), 0.0)
+            return _center_family_delta(delta, counts), counts
+
+        a14_jobs = ([(rows_m, om, FAM_ATLAS["Gemini"])] if inc_gem else []) + [
+            (rows_g, og2, FAM_ATLAS["GPT"]), (rows_c, oc2, FAM_ATLAS["Claude"])]
+        delta8, counts8 = _collect([(rows_g, og, FAM_ATLAS["GPT"]), (rows_c, oc, FAM_ATLAS["Claude"])])
+        delta14, counts14 = _collect(a14_jobs)
+        if not ((counts8 > 0).any() or (counts14 > 0).any()):
+            log("stage6", status="skipped-no-outputs"); return oof_lp, test_lp
+        if channels_sink is not None:
+            train_atl = _atlas_train_channels(train_ids)
+            a14_key = "a14" if inc_gem else "a14_gc"
+            test_atl = {
+                "a8_gc": _atlas_test_channel(
+                    [(rows_g, og, FAM_ATLAS["GPT"]), (rows_c, oc, FAM_ATLAS["Claude"])],
+                    len(test_ids)),
+                a14_key: _atlas_test_channel(a14_jobs, len(test_ids)),
+            }
+            _order = [k for k in ("a8_gc", a14_key) if k in train_atl]
+            channels_sink["train"] = [train_atl[k] for k in _order]
+            channels_sink["test"] = [test_atl[k] for k in _order]
+            log("stage6", status="channels-collected", sub_experts=_order,
+                atlas14_gemini=inc_gem)
+        # Averaged centered test delta (8B+14B where available), like train averaging.
+        both = (counts8 > 0) & (counts14 > 0)
+        delta_test = np.where(both, 0.5 * (delta8 + delta14), np.where(counts8 > 0, delta8, delta14))
+        gate = np.isin(np.argsort(-test_lp, 1)[:, :2],
+                       [c for cols in FAM_ATLAS.values() for c in cols]).any(1)
+        delta_train = _atlas_train_delta(train_ids)
+        if delta_train is not None and oof_lp is not None:
+            # Exact topk=2 family mask applied to train and test deltas.
+            fam_mask_train = F["family_topk_mask"](oof_lp, FAM_ATLAS, topk=2)
+            fam_mask_test = F["family_topk_mask"](test_lp, FAM_ATLAS, topk=2)
+            dtr = delta_train.copy(); dte = delta_test.copy()
+            for fi, cols in enumerate(FAM_ATLAS.values()):
+                dtr[np.ix_(~fam_mask_train[:, fi], cols)] = 0.0
+                dte[np.ix_(~fam_mask_test[:, fi], cols)] = 0.0
+            betas, _oof6 = F["fit_family_mass_preserving_offset"](
+                oof_lp, dtr, y, prompts, family_cols=FAM_ATLAS, l2=10.0)
+            cand = F["apply_family_mass_preserving_offset"](test_lp, dte, betas, FAM_ATLAS)
+            out = to_logprobs(np.where(gate[:, None], cand, test_lp))
+            gate_oof = np.isin(np.argsort(-oof_lp, 1)[:, :2],
+                               [c for cols in FAM_ATLAS.values() for c in cols]).any(1)
+            oof_out = to_logprobs(np.where(gate_oof[:, None], _oof6, oof_lp))
+            write_submission(test_ids, out, "stage6-atlas")
+            log("stage6", status="ok-oof", gated=int(gate.sum()),
+                rows_g=len(rows_g), rows_c=len(rows_c), rows_m=len(rows_m))
+            return oof_out, out
+        # JSON fallback ONLY when no train_atl*_oof.npz is attached at all.
+        if find_file("train_atl8_oof.npz") is not None \
+                or find_file("train_atl14_oof.npz") is not None:
+            log("stage6", status="skipped-unaligned-atlas-oof-no-json-fallback")
+            return oof_lp, test_lp
+        # Fallback: Siddhant fusion JSONs with exact _atl_apply2 / _atl_apply_gem.
+        cfg1 = json_cfg("atl_fusion_s1_s1set4_t4.json")
+        cfg2 = json_cfg("atl_fusion_avg14g_s1set4_t4.json") or json_cfg("atl_fusion_avg14g_r_t4.json")
+        if not cfg1 and not cfg2:
+            log("stage6", status="skipped-no-betas"); return oof_lp, test_lp
+        out = _atl_apply2(test_lp, delta8, counts8, delta14, counts14, cfg2, cfg1)
+        out = _atl_apply_gem(out, delta14, counts14, cfg2)
+        write_submission(test_ids, out, "stage6-atlas-json")
+        log("stage6", status="ok-json-fallback", gated=int(gate.sum()),
             rows_g=len(rows_g), rows_c=len(rows_c), rows_m=len(rows_m))
-        return oof_out, out
-    # JSON fallback ONLY when no train_atl*_oof.npz is attached at all.
-    if find_file("train_atl8_oof.npz") is not None \
-            or find_file("train_atl14_oof.npz") is not None:
-        log("stage6", status="skipped-unaligned-atlas-oof-no-json-fallback")
+        return oof_lp, out
+    except Exception as exc:
+        log("stage6", status="atlas-failed-keep-prev", err=repr(exc)[:180])
         return oof_lp, test_lp
-    # Fallback: Siddhant fusion JSONs with exact _atl_apply2 / _atl_apply_gem.
-    cfg1 = json_cfg("atl_fusion_s1_s1set4_t4.json")
-    cfg2 = json_cfg("atl_fusion_avg14g_s1set4_t4.json") or json_cfg("atl_fusion_avg14g_r_t4.json")
-    if not cfg1 and not cfg2:
-        log("stage6", status="skipped-no-betas"); return oof_lp, test_lp
-    out = _atl_apply2(test_lp, delta8, counts8, delta14, counts14, cfg2, cfg1)
-    out = _atl_apply_gem(out, delta14, counts14, cfg2)
-    write_submission(test_ids, out, "stage6-atlas-json")
-    log("stage6", status="ok-json-fallback", gated=int(gate.sum()),
-        rows_g=len(rows_g), rows_c=len(rows_c), rows_m=len(rows_m))
-    return oof_lp, out
 
 # ----------------------------------------------------------------------
 # Stage 6s: sanpier public class-tagged GPT4 LM (sanpier/ntl-classlm-gpt4)
@@ -5408,7 +5871,7 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                                 if col0.size > 0 and np.isfinite(col0).all():
                                     m_v = float(col0.mean())
                                     t_v = float(col0[tail_from:].mean()) if col0.size > tail_from else m_v
-                                    t32_v = float(col0[32:].mean()) if col0.size > 32 else m_v
+                                    t32_v = float(col0[-min(32, col0.size):].mean())
                                     sg_stats[int(k2)] = (m_v, t_v, t32_v)
                         except Exception:
                             continue
@@ -5416,9 +5879,10 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                     log(tag, status="glm-out-fallback-failed", err=repr(exc)[:120])
         tok = None
         int4_roots = sorted({p.parent for p in index_files()
-                             if p.name == "layer_00.safetensors" and "int4" in str(p).lower()
+                             if p.name in ("layer_000.safetensors", "layer_00.safetensors", "top.safetensors")
+                             and "int4" in str(p).lower()
                              and (p.parent / "tokenizer.json").exists()}, key=str)
-        tok_json = next((r / "tokenizer.json" for r in int4_roots if "int4-g64-p1" in r.name),
+        tok_json = next((r / "tokenizer.json" for r in int4_roots if "int4-g64-p1" in str(r).lower()),
                         (int4_roots[0] / "tokenizer.json") if int4_roots else None)
         if tok_json is not None:
             try:
