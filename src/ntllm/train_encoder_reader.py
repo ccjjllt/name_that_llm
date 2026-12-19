@@ -214,8 +214,16 @@ def _checkpoint_file(path: str | Path) -> tuple[Path, Path | None]:
 def load_checkpoint_tensors(checkpoint: str | Path) -> dict[str, torch.Tensor]:
     file, _ = _checkpoint_file(checkpoint)
     if file.suffix == ".safetensors":
-        from safetensors.torch import load_file
-        return load_file(str(file))
+        from safetensors.torch import load as load_safetensors_bytes
+        # Sequential buffered read avoids 4KB mmap page-fault stalls on Kaggle GCS FUSE
+        # (2.27 GB bge-m3 drops from ~36 min mmap -> ~5-10s sequential read).
+        t_rd = time.monotonic()
+        with open(file, "rb", buffering=16 * 1024 * 1024) as fh:
+            raw = fh.read()
+        tensors = load_safetensors_bytes(raw)
+        del raw
+        _log(load_safetensors_s=round(time.monotonic() - t_rd, 2), mb=round(file.stat().st_size / 1e6, 1))
+        return tensors
     obj = torch.load(file, map_location="cpu", weights_only=False)  # trusted local checkpoint
     return obj["model"] if isinstance(obj, dict) and isinstance(obj.get("model"), dict) else obj
 def load_reader_tensors(reader: EncoderReader, tensors: dict[str, torch.Tensor]) -> tuple[int, list[str]]:

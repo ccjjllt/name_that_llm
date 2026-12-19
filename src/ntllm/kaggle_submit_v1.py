@@ -1081,7 +1081,10 @@ def main():
 
     model_cls = AutoModel
     if is_vlm:
-        base_cls = AutoModel._model_mapping.get(type(cfg))
+        try:
+            base_cls = AutoModel._model_mapping[type(cfg)]
+        except KeyError:
+            base_cls = None
         if base_cls is not None:
             class TextOnly(base_cls):
                 def __init__(self, config):
@@ -2341,6 +2344,13 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
                     "df = pd.read_csv(csv_p, dtype={'id': str}, keep_default_na=False)\n"
                     "texts = df['text'].astype(str).tolist(); ids = df['id'].astype(str).tolist()\n"
                     "tok = AutoTokenizer.from_pretrained(ckpt, local_files_only=True)\n"
+                    "st_p = Path(ckpt) / 'model.safetensors'\n"
+                    "if st_p.is_file():\n"
+                    "    buf = bytearray(16 * 1024 * 1024)\n"
+                    "    with open(st_p, 'rb', buffering=0) as _fh:\n"
+                    "        while _fh.readinto(buf):\n"
+                    "            pass\n"
+                    "    del buf\n"
                     "dev = 'cuda:0' if torch.cuda.is_available() else 'cpu'\n"
                     "dtype = torch.float16 if dev.startswith('cuda') else torch.float32\n"
                     "model = AutoModelForSequenceClassification.from_pretrained(\n"
@@ -6048,7 +6058,7 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                     if _kf.exists(): _kf.unlink()
                 except OSError:
                     pass
-            kimi_max_b = float(os.environ.get("NTLLM_KIMI_MAX_BUDGET_S", "6000"))
+            kimi_max_b = float(os.environ.get("NTLLM_KIMI_MAX_BUDGET_S", "11400"))
             kimi_bud = int(max(600.0, min(kimi_max_b, kimi_avail)))
             cap_k = min(float(kimi_bud + 600), max(60.0, remaining_s() - RESERVE_S - 180.0))
             cmd = [sys.executable, "-u", str(kimi_stage), str(ktexts), str(kout),
