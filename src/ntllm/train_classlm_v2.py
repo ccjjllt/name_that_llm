@@ -752,14 +752,48 @@ def _keep_ple_on_cpu(model, backbone, dev):
         raise RuntimeError("embed_tokens_per_layer remained on meta device after hook removal")
     text_lm.embed_tokens_per_layer = nn.Identity()
     model.to(dev)
-    text_lm.embed_tokens_per_layer = ple_mod.to("cpu")
-    print("[classlm_v2] Gemma-4 embed_tokens_per_layer kept on CPU", flush=True)
+    _keep_ple_on_cpu_install(text_lm, ple_mod)
+    print("[classlm_v2] Gemma-4 embed_tokens_per_layer kept on CPU (bridge)", flush=True)
     return True
 
 
 # --------------------------------------------------------------------------
 # ClassLMv2 wrapper
 # --------------------------------------------------------------------------
+
+class _CpuPleBridge(nn.Module):
+    """Wraps a CPU-resident Gemma-4 ``embed_tokens_per_layer`` so native HF
+    forward passes work bit-exactly across all ``transformers`` versions."""
+
+    def __init__(self, inner: nn.Module):
+        super().__init__()
+        self.inner = inner
+
+    @property
+    def weight(self):
+        return getattr(self.inner, "weight", None)
+
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self.inner, name)
+
+    def forward(self, input_ids: torch.Tensor, *args, **kwargs):
+        tgt_dev = input_ids.device
+        w = getattr(self.inner, "weight", None)
+        src_dev = w.device if w is not None else torch.device("cpu")
+        out = self.inner(input_ids.to(src_dev), *args, **kwargs)
+        return out.to(device=tgt_dev, non_blocking=True)
+
+
+def _keep_ple_on_cpu_install(text_lm, ple_mod):
+    if isinstance(ple_mod, _CpuPleBridge):
+        ple_mod.inner.to("cpu")
+        text_lm.embed_tokens_per_layer = ple_mod
+    else:
+        text_lm.embed_tokens_per_layer = _CpuPleBridge(ple_mod.to("cpu"))
+
 
 def _extract_logits(out):
     if isinstance(out, torch.Tensor):
@@ -812,24 +846,17 @@ class ClassLMv2(nn.Module):
         fwd_kwargs = {"use_cache": False}
         if attention_mask is not None:
             fwd_kwargs["attention_mask"] = attention_mask
-        # Gemma-4 PLE: compute per-layer inputs explicitly so an
-        # embed_tokens_per_layer module kept on CPU works bit-exactly.
+        # Gemma-4 PLE: if embed_tokens_per_layer is on CPU and not yet bridged,
+        # wrap it transparently so native HF forward handles both 1-arg and
+        # 2-arg get_per_layer_inputs across transformers versions.
         text_lm = _text_language_model(backbone)
-        if text_lm is not None and hasattr(text_lm, "get_per_layer_inputs") \
-                and getattr(getattr(text_lm, "config", None),
-                            "hidden_size_per_layer_input", 0):
+        if text_lm is not None and getattr(getattr(text_lm, "config", None),
+                                           "hidden_size_per_layer_input", 0):
             ple_mod = getattr(text_lm, "embed_tokens_per_layer", None)
             ple_w = getattr(ple_mod, "weight", None)
-            if ple_w is not None and ple_w.device.type == "cpu":
-                ple = text_lm.get_per_layer_inputs(input_ids.to("cpu")).to(
-                    device=input_ids.device,
-                    dtype=next(backbone.parameters()).dtype
-                    if any(True for _ in backbone.parameters()) else input_ids.dtype,
-                    non_blocking=True)
-            else:
-                ple = text_lm.get_per_layer_inputs(input_ids)
-            if ple is not None:
-                fwd_kwargs["per_layer_inputs"] = ple.clone()
+            if ple_mod is not None and not isinstance(ple_mod, _CpuPleBridge) \
+                    and ple_w is not None and ple_w.device.type == "cpu":
+                _keep_ple_on_cpu_install(text_lm, ple_mod)
         try:
             out = backbone(input_ids=input_ids, **fwd_kwargs)
         except TypeError:
