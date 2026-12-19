@@ -3581,6 +3581,8 @@ def _discover_clm_packages() -> list[dict]:
         if p.name != "clm_v2_adapter.safetensors":
             continue
         adapter_dir = p.parent
+        if adapter_dir.name.lower() in ("final", "epoch1", "epoch2", "latest", "checkpoints"):
+            continue
         if str(adapter_dir) in seen_dirs:
             continue
         backbone_name, cands, _ = _clm_pkg_meta(p)
@@ -4008,7 +4010,8 @@ def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str]) -
     base_pypath = os.pathsep.join(py_paths)
 
     def _job_cost(j: dict) -> tuple[int, int]:
-        is_heavy = 1 if ("gemma" in str(j["tag"]).lower() or j["clm_quant"] == "nf4") else 0
+        tl = str(j["tag"]).lower()
+        is_heavy = 1 if ("gemma" in tl or "g4e4b" in tl or j["clm_quant"] == "nf4") else 0
         return (is_heavy, len(j["order"]) * len(j["fam_cols"]))
 
     ordered = sorted(run_jobs, key=_job_cost, reverse=True)

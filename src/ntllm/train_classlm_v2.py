@@ -1923,7 +1923,8 @@ def _score_body_lists(model, body_lists, prefix_ids, pad_id, device,
         if not expanded:
             continue
         max_seq = max(len(s) for s in expanded)
-        cfg_m = getattr(model, "config", None)
+        _unw = _unwrap(model)
+        cfg_m = getattr(getattr(_unw, "backbone", _unw), "config", None)
         vocab_sz = int(getattr(cfg_m, "vocab_size", 0)
                        or getattr(getattr(cfg_m, "text_config", None), "vocab_size", 0) or 0)
         tok_cap = 1024 if vocab_sz > 180000 else 8192
@@ -2590,7 +2591,8 @@ def _main(argv=None):
                 device=device, dtype_name=args.dtype, quant=args.quant,
                 local_files_only=args.local_files_only, merge=args.merge,
                 cpu_ple=args.cpu_ple, permanent=True)
-            tokenizer = _load_tokenizer(config.backbone_name,
+            tok_src = args.backbone if args.backbone != "Qwen/Qwen3-8B-Base" else config.backbone_name
+            tokenizer = _load_tokenizer(tok_src,
                                         local_files_only=args.local_files_only)
             frame = load_frame(args.input)
             labels = frame["model"].tolist() \
