@@ -1954,7 +1954,7 @@ def _score_body_lists(model, body_lists, prefix_ids, pad_id, device,
         cfg_m = getattr(getattr(_unw, "backbone", _unw), "config", None)
         vocab_sz = int(getattr(cfg_m, "vocab_size", 0)
                        or getattr(getattr(cfg_m, "text_config", None), "vocab_size", 0) or 0)
-        tok_cap = 1024 if vocab_sz > 180000 else 8192
+        tok_cap = 1024 if vocab_sz > 180000 else 2048
         rows_per_fwd = max(1, tok_cap // max(1, max_seq))
         for s in range(0, len(expanded), rows_per_fwd):
             sub = expanded[s:s + rows_per_fwd]
@@ -1981,19 +1981,22 @@ def _score_body_lists(model, body_lists, prefix_ids, pad_id, device,
                                   torch.as_tensor(valid_pos, device=logits.device)]
                 v_targets = input_ids[torch.as_tensor(valid_rows, device=logits.device),
                                       torch.as_tensor(valid_pos, device=logits.device) + 1]
+                del logits
                 lp_parts, ent_parts, top1_parts = [], [], []
-                chunk_tok = 512 if v_logits.shape[-1] > 180000 else 4096
+                chunk_tok = 256 if v_logits.shape[-1] > 180000 else 512
                 for cs in range(0, v_logits.shape[0], chunk_tok):
                     logp = F.log_softmax(v_logits[cs:cs + chunk_tok].float(), dim=-1)
                     lp_parts.append(logp.gather(
                         -1, v_targets[cs:cs + chunk_tok].unsqueeze(-1)).squeeze(-1))
                     ent_parts.append(-(logp.exp() * logp).sum(dim=-1))
                     top1_parts.append(logp.amax(dim=-1).exp())
-                del v_logits, logits
+                    del logp
+                del v_logits
                 lp_v = torch.cat(lp_parts).cpu().numpy().astype(np.float32)
                 ent_v = torch.cat(ent_parts).cpu().numpy().astype(np.float32)
                 top1_v = torch.cat(top1_parts).cpu().numpy().astype(np.float32)
             else:
+                del logits
                 lp_v = ent_v = top1_v = np.empty(0, dtype=np.float32)
             offset = 0
             for r, count in enumerate(valid_counts):
