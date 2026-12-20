@@ -78,6 +78,29 @@ def remaining_s() -> float:
 def has_time(min_s: float) -> bool:
     return remaining_s() > min_s + RESERVE_S
 
+def _kimi_is_attached() -> bool:
+    if os.environ.get("NTLLM_SKIP_KIMI", "0") == "1":
+        return False
+    return (find_file("kimi_stage.py") is not None
+            and any("kimi-k3-int3-t4" in str(p) for p in index_files()))
+
+def _stage_reserve_s(env_key: str, default_with_kimi: float,
+                     default_no_kimi: float) -> float:
+    raw = os.environ.get(env_key, "").strip()
+    if raw:
+        return max(0.0, float(raw))
+    if _kimi_is_attached() and HARD_BUDGET_S >= 18000.0:
+        return float(default_with_kimi)
+    return float(default_no_kimi)
+
+def _transformers_major() -> int:
+    try:
+        import transformers
+        m = re.match(r"(\d+)", str(getattr(transformers, "__version__", "0")))
+        return int(m.group(1)) if m else 0
+    except Exception:
+        return 0
+
 def index_files() -> list[Path]:
     global _INDEX
     if _INDEX is None:
@@ -465,9 +488,14 @@ def main():
     assert gpus >= 1, "CUDA GPU required for Qwen3-Embedding-8B"
     max_memory = {i: f"{int(torch.cuda.get_device_properties(i).total_memory * a.mem_frac / 2**30)}GiB"
                   for i in range(gpus)}
-    model = AutoModel.from_pretrained(
-        a.base, local_files_only=True, dtype=torch.float16,
-        device_map="auto", max_memory=max_memory).eval()
+    try:
+        model = AutoModel.from_pretrained(
+            a.base, local_files_only=True, dtype=torch.float16,
+            device_map="auto", max_memory=max_memory).eval()
+    except TypeError:
+        model = AutoModel.from_pretrained(
+            a.base, local_files_only=True, torch_dtype=torch.float16,
+            device_map="auto", max_memory=max_memory).eval()
     first = next(model.parameters()).device
     ids = []
     for t in texts:
@@ -569,7 +597,9 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     emb = find_model_dir(["embedding", "8b"]) or find_model_dir(["embedding"])
     script = find_file("qwen_groups.py")
     manifest = find_manifest()  # optional; direct emb worker runs cleanly when None
-    emb_mode = "qwen_groups_manifest" if (script is not None and manifest is not None) else "direct_qwen_emb_8b"
+    force_direct_emb = os.environ.get("NTLLM_FORCE_DIRECT_EMB", "1") == "1"
+    use_manifest_worker = (not force_direct_emb) and (script is not None and manifest is not None)
+    emb_mode = "qwen_groups_manifest" if use_manifest_worker else "direct_qwen_emb_8b"
     import hashlib
     cache_sig: str | None = None
     ids_csv_ok = False
@@ -631,7 +661,7 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     SCRATCH.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     workdir.mkdir(parents=True, exist_ok=True)
-    if script is not None and manifest is not None:
+    if use_manifest_worker:
         cmd = [sys.executable, "-u", str(script), "--base", str(emb),
                "--assets", str(manifest.parent), "--query", str(test_csv),
                "--out", str(emb_out), "--work", str(workdir)]
@@ -734,7 +764,8 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
             pass
     n_ge3 = sum(1 for cl in cluster_ids if len(cl) >= 3)
     rows_ge3 = sum(len(cl) for cl in cluster_ids if len(cl) >= 3)
-    log("stage1", status="ok", mode=emb_mode, clusters=len(cluster_ids),
+    log("stage1", status="ok", mode=emb_mode, force_direct=force_direct_emb,
+        clusters=len(cluster_ids),
         clusters_ge3=n_ge3, rows_ge3=rows_ge3,
         chunks=len(test_groups_chunked),
         max_cluster_size=max((len(cl) for cl in cluster_ids), default=0),
@@ -1322,6 +1353,7 @@ def main():
         missing_head = head_expected - sd_keys
         assert not missing_head, f"{t_name}: missing head keys {sorted(missing_head)}"
         handles = []
+        aborted_deadline = False
         try:
             handles, consumed_lora = _attach_lora_hooks(lm, sd, args)
             unexpected = sd_keys - consumed_lora - head_expected
@@ -1335,6 +1367,11 @@ def main():
             out = np.zeros((len(texts), len(LABELS)), np.float32)
             with torch.inference_mode():
                 for s in range(0, len(order), bs):
+                    if t_idx > 0 and deadline_at is not None and (
+                            time.monotonic() >= deadline_at or (time.time() - t0) >= deadline_s):
+                        print(f"q38r-dual soft-deadline reached mid-{t_name} at {s}/{len(order)}, stopping cleanly", flush=True)
+                        aborted_deadline = True
+                        break
                     for b_sub, lp in score_safe(order[s:s + bs], t_name):
                         out[b_sub] = lp.cpu().numpy()
         finally:
@@ -1345,6 +1382,8 @@ def main():
             pooled.clear()
             cur.clear()
             torch.cuda.empty_cache()
+        if aborted_deadline:
+            break
         assert np.isfinite(out).all(), f"{t_name}: non-finite output"
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         tmp_out = out_path + ".tmp.npy"
@@ -1393,8 +1432,13 @@ def infer_lora5_multi(base, args_name, targets, test_csv, test_ids, bs=8):
         script_p = work_d / "q38r_dual_worker.py"
         script_p.write_text(_Q38R_DUAL_WORKER_SRC)
         spec_p = work_d / "q38r_dual_spec.json"
-        cap_s = min(7200.0, max(600.0, remaining_s() - RESERVE_S))
-        soft_deadline_s = max(300.0, cap_s - 600.0)
+        q38r_max_cap = float(os.environ.get("NTLLM_Q38R_CAP_S", "7200"))
+        cap_s = min(q38r_max_cap, max(600.0, remaining_s() - RESERVE_S))
+        sd_env = os.environ.get("NTLLM_Q38R_SOFT_DEADLINE_S", "").strip()
+        soft_deadline_s = (
+            min(cap_s - 120.0, max(300.0, float(sd_env)))
+            if sd_env else max(300.0, cap_s - 600.0)
+        )
         spec = {
             "base": str(base),
             "args": str(args_p),
@@ -2138,6 +2182,8 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
             log("stage2", reader=name, status="skipped-q25-disabled"); continue
         if otok == "q14_gfl" and os.environ.get("NTLLM_SKIP_Q14_GFL", "0") == "1":
             log("stage2", reader=name, status="skipped-q14-gfl-disabled"); continue
+        if otok == "q8_mix" and os.environ.get("NTLLM_SKIP_Q8_MIX", "0") == "1":
+            log("stage2", reader=name, status="skipped-q8-mix-disabled"); continue
         if not has_time(120):
             log("stage2", status="budget-skip", reader=name); break
         oof = reader_oof(otok, train_ids)
@@ -2146,17 +2192,44 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
         lp = infer_lora_one(name, script, wfile, base_for(*tokens), test_csv, test_ids)
         if lp is not None:
             oof_d[name], test_d[name] = oof, lp
-    if has_time(120):
+    if os.environ.get("NTLLM_SKIP_Q38R", "0") == "1":
+        log("stage2", reader="q38r", status="skipped-q38r-disabled")
+    elif has_time(120):
         prefer_oos_q38 = os.environ.get("NTLLM_PREFER_OOS", "1") == "1"
+        skip_q38r_s2 = os.environ.get("NTLLM_SKIP_Q38R_S2", "0") == "1"
+        q38r_s2_max_rows = int(os.environ.get("NTLLM_Q38R_S2_MAX_ROWS", "0") or "0")
+        if not skip_q38r_s2 and q38r_s2_max_rows > 0 and len(test_ids) > q38r_s2_max_rows:
+            skip_q38r_s2 = True
+            log("stage2", reader="q38r", status="q38r-s2-auto-disabled-large-test",
+                n_test=len(test_ids), max_rows=q38r_s2_max_rows)
+        tf_major = _transformers_major()
+
+        def _q38r_legacy_fallback(t_name, wfile, base_dir, args_name=None):
+            if tf_major >= 5:
+                log("stage2", reader="q38r", target=t_name,
+                    status="dual-failed-skip-legacy-infer-lora5-on-tf5",
+                    transformers_major=tf_major)
+                return None
+            log("stage2", reader="q38r", target=t_name,
+                status="dual-fallback-to-infer-lora-one")
+            return infer_lora_one(t_name, "infer_lora5.py", wfile,
+                                  base_dir, test_csv, test_ids, args_name=args_name)
+
         oof = reader_oof("q38r", train_ids)
         if oof is None:
             log("stage2", reader="q38r", status="no-full-oof")
         else:
             base = assemble_q27()
             if prefer_oos_q38 and find_file("q38r__stage1.pt") is not None:
-                s2_oof_p = find_file("oof__q38r4__oof.npz") if resid_sink is not None else None
-                s2_oof = align_scores(s2_oof_p, train_ids) if s2_oof_p is not None else None
-                s2_state = find_file("q38r__full.pt") if s2_oof is not None else None
+                if skip_q38r_s2:
+                    log("stage2", reader="q38r",
+                        status="q38r-s2-disabled-single-pass-s1-only")
+                    s2_oof = None
+                    s2_state = None
+                else:
+                    s2_oof_p = find_file("oof__q38r4__oof.npz") if resid_sink is not None else None
+                    s2_oof = align_scores(s2_oof_p, train_ids) if s2_oof_p is not None else None
+                    s2_state = find_file("q38r__full.pt") if s2_oof is not None else None
                 lp_s1 = lp_s2 = None
                 if base is not None and s2_state is not None:
                     dual_res, dual_ok = infer_lora5_multi(
@@ -2167,12 +2240,10 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
                     lp_s1 = dual_res.get("q38r_stage1")
                     lp_s2 = dual_res.get("q38r")
                     if lp_s1 is None:
-                        log("stage2", reader="q38r", status="dual-fallback-to-infer-lora-one")
-                        lp_s1 = infer_lora_one("q38r_stage1", "infer_lora5.py", "q38r__stage1.pt",
-                                               base, test_csv, test_ids, args_name="q38r")
+                        lp_s1 = _q38r_legacy_fallback(
+                            "q38r_stage1", "q38r__stage1.pt", base, args_name="q38r")
                     if lp_s1 is not None and lp_s2 is None and not dual_ok and has_time(120):
-                        lp_s2 = infer_lora_one("q38r", "infer_lora5.py", "q38r__full.pt",
-                                               base, test_csv, test_ids)
+                        lp_s2 = _q38r_legacy_fallback("q38r", "q38r__full.pt", base)
                 elif base is not None:
                     res1, _ = infer_lora5_multi(
                         base, "q38r",
@@ -2180,8 +2251,8 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
                         test_csv, test_ids)
                     lp_s1 = res1.get("q38r_stage1")
                     if lp_s1 is None:
-                        lp_s1 = infer_lora_one("q38r_stage1", "infer_lora5.py", "q38r__stage1.pt",
-                                               base, test_csv, test_ids, args_name="q38r")
+                        lp_s1 = _q38r_legacy_fallback(
+                            "q38r_stage1", "q38r__stage1.pt", base, args_name="q38r")
                 if lp_s1 is not None:
                     oof_d["q38r"], test_d["q38r"] = oof, lp_s1
                 if resid_sink is not None and s2_oof is not None and lp_s1 is not None and lp_s2 is not None:
@@ -2195,8 +2266,7 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
                     test_csv, test_ids)
                 lp = res_full.get("q38r")
                 if lp is None:
-                    lp = infer_lora_one("q38r", "infer_lora5.py", "q38r__full.pt",
-                                        base, test_csv, test_ids)
+                    lp = _q38r_legacy_fallback("q38r", "q38r__full.pt", base)
                 if lp is not None:
                     oof_d["q38r"], test_d["q38r"] = oof, lp
     # Auto-discover ALL attached encoder readers (ModernBERT-large,
@@ -2731,6 +2801,117 @@ def _clip_feats(X: np.ndarray) -> np.ndarray:
     return np.clip(np.nan_to_num(np.asarray(X, dtype=np.float64),
                                   nan=0.0, posinf=1e4, neginf=-1e4), -1e4, 1e4)
 
+def _select_glm_stage4_rows(
+    cur_test: np.ndarray,
+    est: dict[int, int],
+    glm_cand: Sequence[int],
+    kimi_cand: Sequence[int],
+    glm_cols: Sequence[int],
+    flash_tok_cap: int,
+    glm_tok_cap: int,
+    *,
+    joint_1pass: bool = True,
+    glm_1pass_cap: int = 199500,
+    glm_floor_frac: float = 0.65,
+) -> tuple[list[int], list[int], list[int], int, int]:
+    """Select GLM-5.3 INT4 and Flash IQ3 candidate rows.
+
+    Returns ``(glm_int4_sel, flash_sel, kimi_only_sel, flash_tok, glm_int4_tok)``.
+    When ``joint_1pass=True`` (Codex 1-pass joint schedule):
+    - Ranks the union ``glm_cand | kimi_cand`` by ``r_i = max(u_i, v_i)`` where
+      ``u_i = max_{c in glm_cols} p_ic`` (for ``i in glm_cand``, else 0) and
+      ``v_i = p_{i, KIMI_COL}`` (for ``i in kimi_cand``, else 0).
+    - Caps total GLM INT4 tokens ``sum(1 + L_i)`` strictly at
+      ``min(glm_tok_cap, glm_1pass_cap)`` (default 199.5k -> guaranteed single
+      217 GB pass on 2xT4).
+    - Protects GLM/Flash/Fable with a token floor
+      ``req_glm_tok = min(int(eff_cap * glm_floor_frac), glm_demand)`` so
+      Kimi-only rows cannot starve GLM/Flash/Fable at N=6,000 while matching
+      pure ``r_i`` order at N<=4,000.
+    - Runs Flash IQ3 ONLY on selected GLM/Flash/Fable candidates (never on
+      Kimi-only rows), capped at ``flash_tok_cap``.
+    """
+    glm_cand_list = list(glm_cand)
+    kimi_cand_list = list(kimi_cand)
+    glm_cand_set = set(glm_cand_list)
+    kimi_cand_set = set(kimi_cand_list)
+
+    if not joint_1pass:
+        glm_prio = cur_test[:, list(glm_cols)].max(axis=1)
+        glm_sel, glm_tok = [], 0
+        for i in sorted(glm_cand_list, key=lambda idx: -float(glm_prio[idx])):
+            if glm_tok + est[i] > flash_tok_cap:
+                continue
+            glm_sel.append(i); glm_tok += est[i]
+        glm_sel_set = set(glm_sel)
+        kimi_extra = sorted((i for i in kimi_cand_list if i not in glm_sel_set),
+                            key=lambda idx: -float(cur_test[idx, KIMI_COL]))
+        glm_int4_sel = list(glm_sel)
+        kimi_sel, glm_int4_tok = [], glm_tok
+        for i in kimi_extra:
+            if glm_int4_tok + est[i] > glm_tok_cap:
+                continue
+            glm_int4_sel.append(i); kimi_sel.append(i); glm_int4_tok += est[i]
+        return glm_int4_sel, sorted(glm_sel), kimi_sel, int(glm_tok), int(glm_int4_tok)
+
+    probs = np.exp(to_logprobs(cur_test))
+    eff_glm_cap = min(int(glm_tok_cap), int(glm_1pass_cap))
+    all_cand = sorted(glm_cand_set | kimi_cand_set)
+    u_score = {
+        i: (float(probs[i, list(glm_cols)].max()) if i in glm_cand_set else 0.0)
+        for i in all_cand
+    }
+    v_score = {
+        i: (float(probs[i, KIMI_COL]) if i in kimi_cand_set else 0.0)
+        for i in all_cand
+    }
+    r_score = {i: max(u_score[i], v_score[i]) for i in all_cand}
+    ordered = sorted(all_cand, key=lambda i: (-r_score[i], -u_score[i], -v_score[i], i))
+
+    floor_frac = float(np.clip(glm_floor_frac, 0.0, 1.0))
+    glm_demand = sum(1 + int(est[i]) for i in glm_cand_set)
+    req_glm_tok = min(int(eff_glm_cap * floor_frac), glm_demand)
+    max_kimi_only_tok = max(0, eff_glm_cap - req_glm_tok)
+
+    glm_int4_sel: list[int] = []
+    sel_set: set[int] = set()
+    deferred: list[int] = []
+    glm_int4_tok = 0
+    kimi_only_tok = 0
+    for i in ordered:
+        cost = 1 + int(est[i])
+        if glm_int4_tok + cost > eff_glm_cap:
+            continue
+        if i not in glm_cand_set:
+            if kimi_only_tok + cost > max_kimi_only_tok:
+                deferred.append(i)
+                continue
+            kimi_only_tok += cost
+        glm_int4_sel.append(i)
+        sel_set.add(i)
+        glm_int4_tok += cost
+    for i in deferred:
+        if i in sel_set:
+            continue
+        cost = 1 + int(est[i])
+        if glm_int4_tok + cost > eff_glm_cap:
+            continue
+        glm_int4_sel.append(i)
+        sel_set.add(i)
+        glm_int4_tok += cost
+
+    glm_picked = [i for i in glm_int4_sel if i in glm_cand_set]
+    flash_picked: list[int] = []
+    flash_tok = 0
+    for i in sorted(glm_picked, key=lambda idx: (-u_score[idx], idx)):
+        tok_i = int(est[i])
+        if flash_tok + tok_i > flash_tok_cap:
+            continue
+        flash_picked.append(i)
+        flash_tok += tok_i
+    kimi_only_sel = [i for i in glm_int4_sel if i not in glm_cand_set]
+    return glm_int4_sel, sorted(flash_picked), kimi_only_sel, int(flash_tok), int(glm_int4_tok)
+
 def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp):
     """Real public GLM-5.3 INT4 + decoupled Flash IQ3 (pbfeat/CNN + GLM-only fallback).
 
@@ -2768,8 +2949,7 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                          if p.name.startswith("flash_iq3xxs-seg") and p.suffix == ".gguf"],
                         key=lambda p: (_seg_num(p), p.name))  # ASCENDING seg00..seg05
     has_flash = (segrun_src is not None and bool(flash_segs))
-    kimi_attached = (find_file("kimi_stage.py") is not None
-                     and any("kimi-k3-int3-t4" in str(p) for p in index_files()))
+    kimi_attached = _kimi_is_attached()
     missing = dict(glm_stage=bool(glm_stage), pbfeat=bool(pbfeat_path),
                    prefix=bool(glm_prefix), pb_train=bool(pb_train_path),
                    segrun=bool(segrun_src), int4_roots=len(int4_roots),
@@ -2777,11 +2957,13 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
     if glm_stage is None or pbfeat_path is None or glm_prefix is None \
             or pb_train_path is None or tokenizer_json is None or not has_time(900):
         log("stage4", status="skipped-missing-assets", **missing); return cur_oof, cur_test
-    # Separate GLM/Fable routing (for BOTH GLM-5.3 INT4 and Flash IQ3) from
-    # Kimi top-k extra rows (GLM-5.3 INT4 ONLY, higher token cap so Kimi rank-3/4/5
-    # rows are never starved of sg and Flash skips Kimi-only rows).
+    # Freeze pre-Stage-4 train routing masks so OOF calibration updates match test routing.
     glm_cols = [IDX["glm-5.3"], IDX["glm-5.3-flash"], IDX["claude-fable-5"]]
     kimi_topk = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "5")))
+    route_mask_oof = os.environ.get("NTLLM_PB115_OOF_ROUTE_MASK", "1") == "1"
+    oof_glm_rows = _topk_rows(cur_oof, glm_cols, k=3)
+    oof_kimi_rows = _topk_rows(cur_oof, [KIMI_COL], k=kimi_topk) if kimi_attached else np.empty(0, dtype=np.int64)
+    oof_glm_int4_rows = np.unique(np.concatenate([oof_glm_rows, oof_kimi_rows])) if oof_kimi_rows.size else oof_glm_rows
     glm_cand = _topk_rows(cur_test, glm_cols, k=3).tolist()
     kimi_cand = _topk_rows(cur_test, [KIMI_COL], k=kimi_topk).tolist() if kimi_attached else []
     all_cand = sorted(set(glm_cand) | set(kimi_cand))
@@ -2796,24 +2978,16 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
             est[i] = min(512, len(tok.encode(texts[i], add_special_tokens=False).ids))
         else:
             est[i] = max(1, min(512, len(texts[i]) // 4))
-    glm_prio = cur_test[:, glm_cols].max(axis=1)
     flash_tok_cap = int(os.environ.get("NTLLM_FLASH_TOK_CAP", "184000"))
-    glm_tok_cap = max(flash_tok_cap, int(os.environ.get("NTLLM_GLM_TOK_CAP", "220000")))
-    glm_sel, glm_tok = [], 0
-    for i in sorted(glm_cand, key=lambda idx: -float(glm_prio[idx])):
-        if glm_tok + est[i] > flash_tok_cap:
-            continue
-        glm_sel.append(i); glm_tok += est[i]
-    glm_sel_set = set(glm_sel)
-    kimi_extra = sorted((i for i in kimi_cand if i not in glm_sel_set),
-                        key=lambda idx: -float(cur_test[idx, KIMI_COL]))
-    glm_int4_sel = list(glm_sel)
-    kimi_sel, glm_int4_tok = [], glm_tok
-    for i in kimi_extra:
-        if glm_int4_tok + est[i] > glm_tok_cap:
-            continue
-        glm_int4_sel.append(i); kimi_sel.append(i); glm_int4_tok += est[i]
-    flash_sel = sorted(glm_sel)
+    joint_1pass = os.environ.get("NTLLM_GLM_JOINT_1PASS", "1") == "1"
+    glm_1pass_cap = int(os.environ.get("NTLLM_GLM_1PASS_CAP", "199500"))
+    glm_floor_frac = float(os.environ.get("NTLLM_GLM_1PASS_GLM_FLOOR_FRAC", "0.65"))
+    glm_tok_cap_raw = int(os.environ.get("NTLLM_GLM_TOK_CAP", "220000"))
+    glm_tok_cap = glm_tok_cap_raw if joint_1pass else max(flash_tok_cap, glm_tok_cap_raw)
+    glm_int4_sel, flash_sel, kimi_sel, glm_tok, glm_int4_tok = _select_glm_stage4_rows(
+        cur_test, est, glm_cand, kimi_cand, glm_cols, flash_tok_cap, glm_tok_cap,
+        joint_1pass=joint_1pass, glm_1pass_cap=glm_1pass_cap,
+        glm_floor_frac=glm_floor_frac)
     if not glm_int4_sel:
         log("stage4", status="skipped-no-candidates", glm_cand=len(glm_cand), kimi_cand=len(kimi_cand))
         return cur_oof, cur_test
@@ -2822,35 +2996,55 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
         pbfeat = _load_pbfeat(pbfeat_path)
     except Exception as exc:
         log("stage4", status="skipped-pbfeat-import", err=repr(exc)[:140]); return cur_oof, cur_test
-    # a) GLM-5.3 INT4 via glm_stage.py --cols4 (priority order: GLM/Fable first, then Kimi extra)
+    # a) GLM-5.3 INT4 via glm_stage.py --cols4 (priority order; 1-pass capped <= 199.5k when joint_1pass=1)
     texts_tsv = work4 / "texts.tsv"
     texts_tsv.write_text("".join(f"{i}\t{_escape_tsv(texts[i])}\n" for i in glm_int4_sel))
     glm_out = work4 / "glm_out.tsv"
+    glm_run_ok = True
     if not glm_out.exists():
         glm_bud = int(max(600.0, min(3600.0, remaining_s() - RESERVE_S - 1800.0)))
         cmd = [sys.executable, "-u", str(glm_stage), str(texts_tsv), str(glm_out),
                "--prefix", str(glm_prefix), "--cols4", "--max_tokens", "512",
                "--budget", str(glm_bud)]
-        if not run_cmd(cmd, [glm_out], cap_s=glm_bud + 600):
-            log("stage4", status="glm-stage-failed", rows=len(glm_int4_sel)); return cur_oof, cur_test
+        glm_run_ok = run_cmd(cmd, [glm_out], cap_s=glm_bud + 600)
     sg: dict[int, np.ndarray] = {}
-    for line in glm_out.read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            r = pbfeat.parse_m2(line)
-        except Exception:
-            continue
-        if isinstance(r, dict):
-            for k2, v2 in r.items():
-                sg[int(k2)] = np.asarray(v2, dtype=np.float64)
-        elif isinstance(r, (tuple, list)) and len(r) == 2:
-            sg[int(r[0])] = np.asarray(r[1], dtype=np.float64)
-        else:
+    if glm_out.exists():
+        for line in glm_out.read_text(errors="replace").splitlines():
+            if not line.strip():
+                continue
             try:
-                sg[int(line.split("\t", 1)[0].split()[0])] = np.asarray(r, dtype=np.float64)
+                r = pbfeat.parse_m2(line)
             except Exception:
                 continue
+            if isinstance(r, dict):
+                for k2, v2 in r.items():
+                    arr = np.asarray(v2, dtype=np.float64)
+                    if arr.size > 0 and np.isfinite(arr).all():
+                        sg[int(k2)] = arr
+            elif isinstance(r, (tuple, list)) and len(r) == 2:
+                arr = np.asarray(r[1], dtype=np.float64)
+                if arr.size > 0 and np.isfinite(arr).all():
+                    sg[int(r[0])] = arr
+            else:
+                try:
+                    arr = np.asarray(r, dtype=np.float64)
+                    if arr.size > 0 and np.isfinite(arr).all():
+                        sg[int(line.split("\t", 1)[0].split()[0])] = arr
+                except Exception:
+                    continue
+    if not glm_run_ok:
+        if len(sg) >= 20:
+            log("stage4", status="glm-int4-partial-recovered",
+                parsed_rows=len(sg), requested_rows=len(glm_int4_sel))
+        else:
+            log("stage4", status="glm-stage-failed",
+                rows=len(glm_int4_sel), parsed_rows=len(sg))
+            return cur_oof, cur_test
+    elif not sg:
+        log("stage4", status="glm-stage-empty-output", rows=len(glm_int4_sel))
+        return cur_oof, cur_test
+    # Only score Flash IQ3 on GLM/Fable rows that actually have parsed GLM INT4 outputs.
+    flash_sel = [i for i in flash_sel if i in sg]
     # Persist GLM-5.3 INT4 per-row [mean_lp, tail16_lp, tail32_lp] immediately for stage6k_kimi
     # (independent of whether Flash IQ3 succeeds or fails; tail32_lp matches pbfeat.single_extra["lp_tail32"]).
     try:
@@ -2876,7 +3070,8 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                  stats=np.asarray(st_vals, dtype=np.float64).reshape(-1, 3),
                  tail_from=np.int64(tail_k))
         os.replace(tmp_st, stats_p)
-        log("stage4", status="glm-int4-ok", sg_rows=len(sg), stats_rows=len(st_rows),
+        log("stage4", status="glm-int4-ok", joint_1pass=joint_1pass,
+            sg_rows=len(sg), stats_rows=len(st_rows),
             glm_sel=len(flash_sel), kimi_extra=len(kimi_sel),
             flash_tok=glm_tok, glm_int4_tok=glm_int4_tok)
     except Exception as exc:
@@ -3000,10 +3195,16 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                         m = np.array(matched, dtype=np.int64)
                         cur_test = cur_test.copy()
                         cur_test[m] = F["apply_offset_stage"](cur_test[m], Xpb, W_pb)
-                        cur_oof = pb_oof
+                        if route_mask_oof:
+                            pb_oof_use = cur_oof.copy()
+                            pb_oof_use[oof_glm_rows] = pb_oof[oof_glm_rows]
+                            cur_oof = pb_oof_use
+                        else:
+                            cur_oof = pb_oof
                         pb115_ok = True
                         write_submission(test_ids, cur_test, "stage4-pb115")
-                        log("stage4", status="pb115-ok", matched=len(matched))
+                        log("stage4", status="pb115-ok", matched=len(matched),
+                            oof_routed=(int(oof_glm_rows.size) if route_mask_oof else len(train_ids)))
                     except Exception as exc:
                         log("stage4", status="pb115-failed", err=repr(exc)[:160])
                         pb115_ok = False
@@ -3028,14 +3229,20 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                 ], dtype=np.float64))
                 W_g, g_oof = F["fit_offset_stage"](cur_oof, Xtr_g, y, prompts,
                                                    allowed_cols=GLM_COLS, lam=0.01)
-                before_g, after_g = _balanced_nll(cur_oof, y), _balanced_nll(g_oof, y)
+                if route_mask_oof:
+                    g_oof_use = cur_oof.copy()
+                    g_oof_use[oof_glm_int4_rows] = g_oof[oof_glm_int4_rows]
+                else:
+                    g_oof_use = g_oof
+                before_g, after_g = _balanced_nll(cur_oof, y), _balanced_nll(g_oof_use, y)
                 if np.isfinite(after_g) and after_g < before_g - 1e-12:
                     gm = np.array(g_rows, dtype=np.int64)
                     cur_test = cur_test.copy()
                     cur_test[gm] = F["apply_offset_stage"](cur_test[gm], Xg, W_g)
-                    cur_oof = g_oof
+                    cur_oof = g_oof_use
                     write_submission(test_ids, cur_test, "stage4-glm53-only")
                     log("stage4", status="glm53-only-fallback-ok", rows=len(g_rows),
+                        oof_routed=(int(oof_glm_int4_rows.size) if route_mask_oof else len(train_ids)),
                         nll_before=round(before_g, 6), nll_after=round(after_g, 6))
                 else:
                     log("stage4", status="glm53-only-fallback-no-cv-gain",
@@ -3088,12 +3295,19 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                 cur_test[m] = F["apply_hierarchical_cnn_gbw"](
                     cur_test[m], ctest, bt_t, family_cols=FAM_ALL, glm_cols=([9], [10]))
                 # Strict OOF (P0): train track takes the fitter's prompt-grouped
-                # cross-fitted log-probs (_boof), never the full-fit beta
-                # applied back to train rows. Test rows keep the exact
-                # full-fit bt_t application above.
-                cur_oof = np.asarray(_boof, dtype=np.float64)
+                # cross-fitted log-probs (_boof), masked to oof_glm_rows when
+                # route_mask_oof=1 so train/test routing matches. Test rows keep
+                # the exact full-fit bt_t application above.
+                _boof_arr = np.asarray(_boof, dtype=np.float64)
+                if route_mask_oof:
+                    _cnn_oof_use = cur_oof.copy()
+                    _cnn_oof_use[oof_glm_rows] = _boof_arr[oof_glm_rows]
+                    cur_oof = _cnn_oof_use
+                else:
+                    cur_oof = _boof_arr
                 write_submission(test_ids, cur_test, f"stage4-cnn-{kind}")
                 log("stage4", cnn=kind, beta=round(float(beta[pos]), 4), matched=len(matched),
+                    oof_routed=(int(oof_glm_rows.size) if route_mask_oof else len(train_ids)),
                     strict_oof=True)
         except Exception as exc:
             log("stage4", status="cnn-failed", err=repr(exc)[:160])
@@ -3117,16 +3331,20 @@ def _center_family_delta(delta: np.ndarray, counts: np.ndarray) -> np.ndarray:
 def _atlas14_include_gemini() -> bool:
     return os.environ.get("NTLLM_ATLAS14_GEMINI", "0") == "1"
 
-def _atlas_train_delta(train_ids) -> np.ndarray | None:
-    """Centered (N,18) train delta matching test routing (default: GPT+Claude for both 8B and 14B)."""
+def _atlas_train_delta(train_ids, *, include_a8: bool = True,
+                       include_a14: bool = True) -> np.ndarray | None:
+    """Centered (N,18) train delta matching active ATLAS sub-experts and test routing."""
     sum_delta = np.zeros((len(train_ids), C), dtype=np.float64)
     counts = np.zeros((len(train_ids), C), dtype=np.float64)
     a14_fams = (("Claude", "claude"), ("Gemini", "gemini"), ("GPT", "gpt")) \
         if _atlas14_include_gemini() else (("Claude", "claude"), ("GPT", "gpt"))
-    specs = (
-        ("train_atl8_oof.npz", (("Claude", "claude"), ("GPT", "gpt"))),
-        ("train_atl14_oof.npz", a14_fams),
-    )
+    specs = []
+    if include_a8:
+        specs.append(("train_atl8_oof.npz", (("Claude", "claude"), ("GPT", "gpt"))))
+    if include_a14:
+        specs.append(("train_atl14_oof.npz", a14_fams))
+    if not specs:
+        return None
     for fname, fam_pairs in specs:
         path = find_file(fname)
         if path is None:
@@ -3288,13 +3506,26 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
     """
     if not has_time(240) or test_lp is None:
         log("stage6", status="skipped"); return oof_lp, test_lp
+    skip_a8 = os.environ.get("NTLLM_SKIP_ATLAS8", "0") == "1"
+    skip_a14 = os.environ.get("NTLLM_SKIP_ATLAS14", "0") == "1"
+    if skip_a8 and skip_a14:
+        log("stage6", status="skipped-both-atlas-disabled")
+        return oof_lp, test_lp
     try:
         script = find_file("atlas_member2.py")
         w8, w14 = find_file("atl8_stage1.safetensors"), find_file("atl14_stage1.safetensors")
         base8 = base_for(["8b-base"], ["qwen-3", "8b"], ["8b"])
         base14 = base_for(["14b-base"], ["qwen-3", "14b"], ["14b"])
-        if script is None or w8 is None or w14 is None or base8 is None or base14 is None:
-            log("stage6", status="skipped-missing-assets", script=bool(script), w8=bool(w8), w14=bool(w14), base8=bool(base8), base14=bool(base14))
+        run_a8 = (not skip_a8) and (w8 is not None and base8 is not None)
+        run_a14 = (not skip_a14) and (w14 is not None and base14 is not None)
+        if skip_a8:
+            log("stage6", model="atlas8", status="skipped-atlas8-disabled")
+        if skip_a14:
+            log("stage6", model="atlas14", status="skipped-atlas14-disabled")
+        if script is None or (not run_a8 and not run_a14):
+            log("stage6", status="skipped-missing-assets", script=bool(script),
+                w8=bool(w8), w14=bool(w14), base8=bool(base8), base14=bool(base14),
+                skip_a8=skip_a8, skip_a14=skip_a14)
             return oof_lp, test_lp
         SCRATCH.mkdir(parents=True, exist_ok=True)
         # Exact topk=2 routing (NOT argmax): any family intersecting top-2 gets experts.
@@ -3310,8 +3541,9 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
         om, og2, oc2 = (SCRATCH / "atlas14_out_m.npy", SCRATCH / "atlas14_out_g.npy",
                         SCRATCH / "atlas14_out_c.npy")
         py = sys.executable
-        if not (og.exists() and oc.exists()):
-            a8_res = float(os.environ.get("NTLLM_ATLAS8_RESERVE_S", "3000"))
+        if run_a8 and not (og.exists() and oc.exists()):
+            a8_default_kimi = 9000.0 if not run_a14 else 10800.0
+            a8_res = _stage_reserve_s("NTLLM_ATLAS8_RESERVE_S", a8_default_kimi, 3000.0)
             a8_cap = remaining_s() - RESERVE_S - a8_res
             if a8_cap >= 300.0:
                 bud = int(max(60.0, a8_cap - 180.0))
@@ -3325,8 +3557,8 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
                     remaining_s=round(remaining_s()), reserve_s=round(a8_res))
         inc_gem = _atlas14_include_gemini()
         a14_needed = [om, og2, oc2] if inc_gem else [og2, oc2]
-        if not all(p.exists() for p in a14_needed):
-            a14_res = float(os.environ.get("NTLLM_ATLAS14_RESERVE_S", "2400"))
+        if run_a14 and not all(p.exists() for p in a14_needed):
+            a14_res = _stage_reserve_s("NTLLM_ATLAS14_RESERVE_S", 9000.0, 2400.0)
             a14_cap = remaining_s() - RESERVE_S - a14_res
             if a14_cap >= 300.0:
                 bud = int(max(60.0, a14_cap - 180.0))
@@ -3372,30 +3604,55 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
 
         a14_jobs = ([(rows_m, om, FAM_ATLAS["Gemini"])] if inc_gem else []) + [
             (rows_g, og2, FAM_ATLAS["GPT"]), (rows_c, oc2, FAM_ATLAS["Claude"])]
-        delta8, counts8 = _collect([(rows_g, og, FAM_ATLAS["GPT"]), (rows_c, oc, FAM_ATLAS["Claude"])])
-        delta14, counts14 = _collect(a14_jobs)
-        if not ((counts8 > 0).any() or (counts14 > 0).any()):
+        if run_a8:
+            delta8, counts8 = _collect([(rows_g, og, FAM_ATLAS["GPT"]), (rows_c, oc, FAM_ATLAS["Claude"])])
+        else:
+            delta8, counts8 = np.zeros((len(test_ids), C)), np.zeros((len(test_ids), C))
+        if run_a14:
+            delta14, counts14 = _collect(a14_jobs)
+        else:
+            delta14, counts14 = np.zeros((len(test_ids), C)), np.zeros((len(test_ids), C))
+        has_a8_test = bool((counts8 > 0).any())
+        has_a14_test = bool((counts14 > 0).any())
+        if not (has_a8_test or has_a14_test):
             log("stage6", status="skipped-no-outputs"); return oof_lp, test_lp
         if channels_sink is not None:
             train_atl = _atlas_train_channels(train_ids)
             a14_key = "a14" if inc_gem else "a14_gc"
-            test_atl = {
-                "a8_gc": _atlas_test_channel(
+            test_atl = {}
+            if has_a8_test:
+                test_atl["a8_gc"] = _atlas_test_channel(
                     [(rows_g, og, FAM_ATLAS["GPT"]), (rows_c, oc, FAM_ATLAS["Claude"])],
-                    len(test_ids)),
-                a14_key: _atlas_test_channel(a14_jobs, len(test_ids)),
-            }
-            _order = [k for k in ("a8_gc", a14_key) if k in train_atl]
-            channels_sink["train"] = [train_atl[k] for k in _order]
-            channels_sink["test"] = [test_atl[k] for k in _order]
+                    len(test_ids))
+            if has_a14_test:
+                test_atl[a14_key] = _atlas_test_channel(a14_jobs, len(test_ids))
+            # Strict train/test sub-expert parity: only include sub-experts that
+            # are enabled AND produced finite test scores, and mask train family
+            # columns that produced 0 finite test rows. Row-level partial coverage
+            # is handled cleanly by _joint_deltas per-row valid denominator.
+            _order = [k for k in ("a8_gc", a14_key)
+                      if k in train_atl and k in test_atl and np.isfinite(test_atl[k]).any()]
+            tr_list, te_list = [], []
+            for k in _order:
+                tr_a = train_atl[k].copy()
+                te_a = test_atl[k]
+                for cols in FAM_ATLAS.values():
+                    if np.isfinite(tr_a[:, cols]).any() and not np.isfinite(te_a[:, cols]).any():
+                        tr_a[:, cols] = np.nan
+                tr_list.append(tr_a)
+                te_list.append(te_a)
+            if _order:
+                channels_sink["train"] = tr_list
+                channels_sink["test"] = te_list
             log("stage6", status="channels-collected", sub_experts=_order,
-                atlas14_gemini=inc_gem)
+                atlas14_gemini=inc_gem, has_a8=has_a8_test, has_a14=has_a14_test)
         # Averaged centered test delta (8B+14B where available), like train averaging.
         both = (counts8 > 0) & (counts14 > 0)
         delta_test = np.where(both, 0.5 * (delta8 + delta14), np.where(counts8 > 0, delta8, delta14))
         gate = np.isin(np.argsort(-test_lp, 1)[:, :2],
                        [c for cols in FAM_ATLAS.values() for c in cols]).any(1)
-        delta_train = _atlas_train_delta(train_ids)
+        delta_train = _atlas_train_delta(
+            train_ids, include_a8=has_a8_test, include_a14=has_a14_test)
         if delta_train is not None and oof_lp is not None:
             # Exact topk=2 family mask applied to train and test deltas.
             fam_mask_train = F["family_topk_mask"](oof_lp, FAM_ATLAS, topk=2)
@@ -3978,7 +4235,7 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
         info_json = Path(str(out_npz)[:-4] + ".json")
         for stale in (out_npz, info_json):
             stale.unlink(missing_ok=True)
-        sp_res = float(os.environ.get("NTLLM_SANPIER_RESERVE_S", "1200"))
+        sp_res = _stage_reserve_s("NTLLM_SANPIER_RESERVE_S", 6600.0, 1200.0)
         sp_cap = remaining_s() - RESERVE_S - sp_res
         if sp_cap < 180.0:
             log(tag, status="skipped-preserve-downstream", remaining_s=round(remaining_s()),
@@ -4746,7 +5003,7 @@ def _score_clm_jobs_parallel_2gpu(run_jobs: list[dict], texts_rows: list[str],
     def _run_one(j: dict):
         gid = gpu_q.get()
         try:
-            clm_res = (float(os.environ.get("NTLLM_CLM_RESERVE_S", "1500"))
+            clm_res = (_stage_reserve_s("NTLLM_CLM_RESERVE_S", 7200.0, 1500.0)
                        if reserve_s is None else float(reserve_s))
             cap_s = remaining_s() - RESERVE_S - clm_res
             min_cap = 180.0 if reserve_s is not None else 300.0
@@ -4845,10 +5102,11 @@ def _traj_cnn_test_block(F, traj_dir: Path | None, chunk_dicts, fam_cols):
 
 def _apply_joint_family_fusion(F, base_oof, base_test, train_channels,
                                test_channels, y, prompts, test_ids):
-    """ONE joint family-mass fusion from the clean pre-fusion base (3 DOF, +1 when tagdiff is attached).
+    """ONE joint family-mass fusion from the clean pre-fusion base (3 DOF, +1/+2 with tagdiff).
 
     ``train_channels``/``test_channels`` map channel name ("atlas",
-    "clm", "traj_cnn", optional "tagdiff") to lists of [N,18] sub-expert
+    "clm", "traj_cnn", optional "tagdiff" or tokenizer-split
+    "tagdiff_qwen"/"tagdiff_gemma") to lists of [N,18] sub-expert
     arrays (NaN = missing/unscored).  Cross-fitted with topk=2, l2=5.0; applied and
     checkpointed only on a strict cross-fitted balanced-NLL gain with
     ``np.any(b > 0)``.  Returns (oof_after, test_after) or None.
@@ -5064,6 +5322,27 @@ def _tagdiff_test_delta18(F, chunk_dicts, scored, head_path, fam_cols, n_test, t
     delta[np.ix_(scored, list(fam_cols))] = blk
     return delta, int(valid.sum())
 
+
+_TAGDIFF_GEMMA_RE = re.compile(r"gemma|g4[_-]?(?:e[24]b|12b)")
+
+
+def _tagdiff_tok_bucket(pkg: dict) -> str:
+    """Classify a Stage-5b CLM package into its tokenizer-family tagdiff bucket.
+
+    Returns ``"tagdiff_gemma"`` for Gemma-family CLM backbones (``gemma`` or
+    ``g4e4b``/``g4e2b``/``g412b`` in backbone/tag/matched_slug/variant), and
+    ``"tagdiff_qwen"`` otherwise (covering ``ntl-clm-{gemini,claude,gpt}``,
+    ``q4b``, ``q8b``, ``clm17b``, and Qwen backbones).
+    """
+    hay = " ".join(
+        str(pkg.get(k) or "")
+        for k in ("backbone", "tag", "matched_slug", "variant")
+    ).lower()
+    if _TAGDIFF_GEMMA_RE.search(hay):
+        return "tagdiff_gemma"
+    return "tagdiff_qwen"
+
+
 def _joint_tagdiff_assets_for_family(fam_pkgs: list[dict]):
     """Find (joint_head_json, joint_eval_npz) pair inside a family's CLM packages."""
     pairs = (
@@ -5198,7 +5477,10 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
     (``tagdiff_head.json`` + sibling ``tagdiff_zero_shot_eval.npz``)
     additionally contribute a CPU-scored centered tagdiff delta, merged
     across non-overlapping families into one shared ``tagdiff`` channel
-    (+1 joint DOF; absent tagdiff leaves the 3-DOF fusion unchanged).
+    by default (``NTLLM_S5B_SEP_TOK=0``), or split by tokenizer family
+    into ``tagdiff_qwen`` and ``tagdiff_gemma`` when
+    ``NTLLM_S5B_SEP_TOK=1`` (+1 DOF when both tokenizer families are
+    present, falling back to non-empty buckets otherwise).
     When any channel with train OOF is available, all
     channels are fused JOINTLY in one family-mass-preserving call
     from the clean pre-ATLAS base (``base_oof``/``base_test``; defaults to
@@ -5242,15 +5524,25 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
     test_clm18 = np.full((len(test_ids), C), np.nan)
     train_traj18 = np.full((len(train_ids), C), np.nan)
     test_traj18 = np.full((len(test_ids), C), np.nan)
-    # Shared tagdiff slot: per-family centered deltas accumulated across
-    # backbones via exact per-row mean (auto row-level fallback if one
+    # Tagdiff slots: per-family centered deltas accumulated across backbones
+    # within each bucket via exact per-row mean (auto row-level fallback if one
     # backbone times out, and proven stronger than joint_v2 in strict CV).
-    train_tagdiff_sum = np.zeros((len(train_ids), C), dtype=np.float64)
-    train_tagdiff_cnt = np.zeros((len(train_ids), C), dtype=np.float64)
-    test_tagdiff_sum = np.zeros((len(test_ids), C), dtype=np.float64)
-    test_tagdiff_cnt = np.zeros((len(test_ids), C), dtype=np.float64)
-    train_tagdiff18 = np.full((len(train_ids), C), np.nan)
-    test_tagdiff18 = np.full((len(test_ids), C), np.nan)
+    # Default NTLLM_S5B_SEP_TOK=0 keeps the legacy shared "tagdiff" channel;
+    # NTLLM_S5B_SEP_TOK=1 routes Qwen vs Gemma CLMs into separate channels
+    # ("tagdiff_qwen", "tagdiff_gemma", +1 DOF when both are present).
+    sep_tok = os.environ.get("NTLLM_S5B_SEP_TOK", "0") == "1"
+    td_bucket_order = ("tagdiff_qwen", "tagdiff_gemma") if sep_tok else ("tagdiff",)
+    td_buckets: dict[str, dict[str, np.ndarray]] = {
+        bk: {
+            "tr_sum": np.zeros((len(train_ids), C), dtype=np.float64),
+            "tr_cnt": np.zeros((len(train_ids), C), dtype=np.float64),
+            "tr": np.full((len(train_ids), C), np.nan, dtype=np.float64),
+            "te_sum": np.zeros((len(test_ids), C), dtype=np.float64),
+            "te_cnt": np.zeros((len(test_ids), C), dtype=np.float64),
+            "te": np.full((len(test_ids), C), np.nan, dtype=np.float64),
+        }
+        for bk in td_bucket_order
+    }
     td_available = callable(F.get("predict_clm_tagdiff_head")) if hasattr(F, "get") else False
     jtd_available = callable(F.get("predict_joint_clm_tagdiff_head")) if hasattr(F, "get") else False
     scored_by_fam: dict[str, list[dict]] = {}
@@ -5321,7 +5613,7 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
             mask_oof = np.zeros(len(train_ids), dtype=bool)
             mask_oof[_topk_rows(route_oof_src, fam_cols, k=2)] = True
             routed_test = _topk_rows(route_test_src, fam_cols, k=2)
-            clm_res_chk = float(os.environ.get("NTLLM_CLM_RESERVE_S", "1500"))
+            clm_res_chk = _stage_reserve_s("NTLLM_CLM_RESERVE_S", 7200.0, 1500.0)
             if len(routed_test) == 0 or base_dir is None or (remaining_s() - RESERVE_S - clm_res_chk) < 300.0:
                 log("stage5b", family=tag, status="skipped-test-scoring",
                     routed_test=int(len(routed_test)), base=bool(base_dir),
@@ -5375,7 +5667,7 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                     continue
                 ll_test, chunk_dicts, scored = par_results[j["idx"]]
             else:
-                clm_res_s = float(os.environ.get("NTLLM_CLM_RESERVE_S", "1500"))
+                clm_res_s = _stage_reserve_s("NTLLM_CLM_RESERVE_S", 7200.0, 1500.0)
                 ser_cap = remaining_s() - RESERVE_S - clm_res_s
                 if ser_cap < 300.0:
                     log("stage5b", family=tag, status="skipped-low-time-serial",
@@ -5416,14 +5708,16 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                             F, chunk_dicts, scored, td_head, fam_cols,
                             len(test_ids), tag)
                         if td_delta_test is not None and int(td_ok_n) > 0:
-                            _accum_tagdiff(train_tagdiff_sum, train_tagdiff_cnt,
-                                           train_tagdiff18, None, fam_cols,
+                            td_bucket = _tagdiff_tok_bucket(pkg) if sep_tok else "tagdiff"
+                            bk = td_buckets[td_bucket]
+                            _accum_tagdiff(bk["tr_sum"], bk["tr_cnt"],
+                                           bk["tr"], None, fam_cols,
                                            j["td_delta_train"][:, list(fam_cols)])
-                            _accum_tagdiff(test_tagdiff_sum, test_tagdiff_cnt,
-                                           test_tagdiff18, scored, fam_cols,
+                            _accum_tagdiff(bk["te_sum"], bk["te_cnt"],
+                                           bk["te"], scored, fam_cols,
                                            td_delta_test[np.ix_(scored, list(fam_cols))])
                             log("stage5b", family=tag, tagdiff="paired-train-test-accum",
-                                ok=int(td_ok_n), scored=int(len(scored)))
+                                bucket=td_bucket, ok=int(td_ok_n), scored=int(len(scored)))
                 except Exception as exc:
                     log("stage5b", family=tag, status="joint-test-collect-failed",
                         err=repr(exc)[:140])
@@ -5462,6 +5756,9 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
     # per-row mean of calibrated backbones with automatic row fallback,
     # which beat joint_v2 by P(BA>0)=0.938 / P(NLL<0)=0.960 in strict CV).
     use_joint_td = os.environ.get("NTLLM_USE_JOINT_TAGDIFF_V2", "0") == "1"
+    if use_joint_td and sep_tok:
+        log("stage5b", status="joint-tagdiff-v2-ignored-under-sep-tok")
+        use_joint_td = False
     if collect_joint and jtd_available and use_joint_td:
         for fam, fam_entries in scored_by_fam.items():
             if len(fam_entries) < 2:
@@ -5519,9 +5816,9 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                 # Row-preserving overwrite: update ONLY valid common rows so
                 # single-backbone scores on rows where one backbone timed out
                 # are NEVER wiped to NaN.
-                train_tagdiff18[:, list(fam_cols)] = j_train[:, list(fam_cols)]
+                td_buckets["tagdiff"]["tr"][:, list(fam_cols)] = j_train[:, list(fam_cols)]
                 ok_rows = np.asarray(common_rows, dtype=np.int64)[valid_j]
-                test_tagdiff18[np.ix_(ok_rows, list(fam_cols))] = blk_j[valid_j]
+                td_buckets["tagdiff"]["te"][np.ix_(ok_rows, list(fam_cols))] = blk_j[valid_j]
                 log("stage5b", family=fam, joint_tagdiff="applied",
                     backbones=bb_names, rows_ok=int(valid_j.sum()), common=len(common_rows))
             except Exception as exc:
@@ -5529,9 +5826,10 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
                     err=repr(exc)[:160])
     if collect_joint:
         # Strict train/test family parity: drop train columns for any family that
-        # failed to produce any finite test scores.
+        # failed to produce any finite test scores (independently per tagdiff bucket).
+        td_pairs = [(td_buckets[bk]["tr"], td_buckets[bk]["te"]) for bk in td_bucket_order]
         for _fam_cols in CLM_FAM_COLS.values():
-            for tr_arr, te_arr in ((train_tagdiff18, test_tagdiff18),
+            for tr_arr, te_arr in (*td_pairs,
                                    (train_clm18, test_clm18),
                                    (train_traj18, test_traj18)):
                 if np.isfinite(tr_arr[:, _fam_cols]).any() and not np.isfinite(te_arr[:, _fam_cols]).any():
@@ -5544,7 +5842,11 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
             while len(_at_test) < len(train_channels["atlas"]):
                 _at_test.append(np.full((len(test_ids), C), np.nan))
             test_channels["atlas"] = _at_test[:len(train_channels["atlas"])]
-        has_td = bool(np.isfinite(train_tagdiff18).any() and np.isfinite(test_tagdiff18).any())
+        active_td_buckets = [
+            bk for bk in td_bucket_order
+            if np.isfinite(td_buckets[bk]["tr"]).any() and np.isfinite(td_buckets[bk]["te"]).any()
+        ]
+        has_td = bool(active_td_buckets)
         td_only = os.environ.get("NTLLM_STAGE5B_TAGDIFF_ONLY", "1") == "1"
         if not (has_td and td_only):
             if np.isfinite(train_clm18).any() and np.isfinite(test_clm18).any():
@@ -5553,10 +5855,12 @@ def stage5b_clm_traj(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_
             if np.isfinite(train_traj18).any() and np.isfinite(test_traj18).any():
                 train_channels["traj_cnn"] = [train_traj18]
                 test_channels["traj_cnn"] = [test_traj18]
-        if has_td:
-            # One shared tagdiff channel across families (+1 DOF total).
-            train_channels["tagdiff"] = [train_tagdiff18]
-            test_channels["tagdiff"] = [test_tagdiff18]
+        for bk in active_td_buckets:
+            # Default (NTLLM_S5B_SEP_TOK=0): one shared "tagdiff" channel (+1 DOF);
+            # NTLLM_S5B_SEP_TOK=1: non-empty tokenizer-family buckets
+            # ("tagdiff_qwen", "tagdiff_gemma") in deterministic order.
+            train_channels[bk] = [td_buckets[bk]["tr"]]
+            test_channels[bk] = [td_buckets[bk]["te"]]
         if train_channels:
             joint = _apply_joint_family_fusion(
                 F, joint_base_oof, joint_base_test, train_channels, test_channels,
@@ -5815,14 +6119,16 @@ def _fit_kimi_k1_oof_and_deploy(base_oof: np.ndarray, X4_train: np.ndarray,
 
 def _fit_svd_lr_probe(P_tr: np.ndarray, y_tr: np.ndarray, P_eval: np.ndarray,
                       n_classes: int = C, C_val: float = 0.01,
-                      zero_icpt: bool = True, tol: float = 1e-8) -> np.ndarray:
-    """Exact full-rank SVD L2 LogisticRegression on ``StandardScaler(pool_69)``.
+                      zero_icpt: bool = True, tol: float = 1e-6) -> np.ndarray:
+    """Exact full-rank L2 LogisticRegression on ``StandardScaler(pool_69)``.
 
-    Fitting multinomial L2 LR in the exact compact SVD basis ``US = U * S``
-    (where ``Z_tr = U diag(S) V^T``) is mathematically identical to full-rank
-    ``d``-dimensional LR on ``Z_tr`` while avoiding ``O(d)`` inner iterations.
-    Returns row-centered logits of shape ``(len(P_eval), n_classes)``.
+    When ``N_tr < D`` (e.g. ``1305 x 7168``), factors the symmetric Gram matrix
+    ``G = Z_tr @ Z_tr.T + eps I = L L^T`` via ``dsyrk + cholesky`` (falling back
+    to compact SVD on ``LinAlgError``), avoiding ``O(N^2 D)`` LAPACK ``dgesdd``
+    while preserving exact L2 invariance. When ``N_tr >= D``, fits directly on
+    ``Z_tr``. Returns row-centered logits of shape ``(len(P_eval), n_classes)``.
     """
+    from scipy.linalg import LinAlgError, blas, cholesky, solve_triangular
     from sklearn.linear_model import LogisticRegression
     from sklearn.preprocessing import StandardScaler
 
@@ -5832,13 +6138,27 @@ def _fit_svd_lr_probe(P_tr: np.ndarray, y_tr: np.ndarray, P_eval: np.ndarray,
     if P_tr.shape[0] < 3 or P_eval.shape[0] == 0 or np.unique(y_tr).size < 2:
         return np.zeros((P_eval.shape[0], int(n_classes)), dtype=np.float64)
     sc = StandardScaler().fit(P_tr)
-    Z_tr = sc.transform(P_tr)
-    Z_ev = sc.transform(P_eval)
-    U, S, Vt = np.linalg.svd(Z_tr, full_matrices=False)
-    US = U * S[None, :]
-    Z_ev_proj = Z_ev @ Vt.T
-    clf = LogisticRegression(C=float(C_val), solver="lbfgs", max_iter=500, tol=float(tol)).fit(US, y_tr)
-    coef_full = np.zeros((int(n_classes), US.shape[1]), dtype=np.float64)
+    Z_tr = np.ascontiguousarray(sc.transform(P_tr), dtype=np.float64)
+    Z_ev = np.ascontiguousarray(sc.transform(P_eval), dtype=np.float64)
+    n_tr, dim = Z_tr.shape
+    if n_tr < dim:
+        try:
+            G = blas.dsyrk(1.0, Z_tr, lower=1)
+            diag_mean = float(np.mean(np.diag(G)))
+            jitter = 1e-10 * max(diag_mean, 1.0)
+            G[np.diag_indices_from(G)] += jitter
+            X_tr = cholesky(G, lower=True, check_finite=False, overwrite_a=True)
+            K_ev = Z_ev @ Z_tr.T
+            X_ev = solve_triangular(X_tr, K_ev.T, lower=True, check_finite=False).T
+        except LinAlgError:
+            U, S, Vt = np.linalg.svd(Z_tr, full_matrices=False)
+            X_tr = U * S[None, :]
+            X_ev = Z_ev @ Vt.T
+    else:
+        X_tr = Z_tr
+        X_ev = Z_ev
+    clf = LogisticRegression(C=float(C_val), solver="lbfgs", max_iter=500, tol=float(tol)).fit(X_tr, y_tr)
+    coef_full = np.zeros((int(n_classes), X_tr.shape[1]), dtype=np.float64)
     icpt_full = np.zeros(int(n_classes), dtype=np.float64)
     classes = [int(c) for c in clf.classes_]
     if len(classes) == 2 and clf.coef_.shape[0] == 1:
@@ -5850,10 +6170,62 @@ def _fit_svd_lr_probe(P_tr: np.ndarray, y_tr: np.ndarray, P_eval: np.ndarray,
         for idx_c, cls_id in enumerate(classes):
             coef_full[cls_id] = clf.coef_[idx_c]
             icpt_full[cls_id] = float(clf.intercept_[idx_c])
-    pl = Z_ev_proj @ coef_full.T
+    pl = X_ev @ coef_full.T
     if not zero_icpt:
         pl = pl + icpt_full
     return pl - pl.mean(axis=1, keepdims=True)
+
+
+def _load_kimi_token_counter(kimi_stage_path: Path | None):
+    """Return ``(count_fn, source_tag)`` for Kimi-K3 INT3 single-pass budgeting.
+
+    Prefers Kimi's actual tokenizer under ``kimi-k3-int3-t4``
+    (``tokenizer.json`` via ``tokenizers``, else ``tiktoken.model`` via
+    ``kimi_reader.Tok``), falling back to GLM INT4's ``tokenizer.json`` and
+    finally ``max(1, len(text) // 4)``.
+    """
+    files = index_files()
+    kimi_tok_json = next(
+        (p for p in files if p.name == "tokenizer.json" and "kimi-k3-int3-t4" in str(p).lower()),
+        None,
+    )
+    if kimi_tok_json is not None:
+        try:
+            from tokenizers import Tokenizer
+            tk = Tokenizer.from_file(str(kimi_tok_json))
+            return (lambda s, _tk=tk: len(_tk.encode(s, add_special_tokens=False).ids)), "kimi-tokenizer.json"
+        except Exception as exc:
+            log("stage6k", status="kimi-tokenizer-json-load-failed", err=repr(exc)[:120])
+    kimi_tiktoken = next(
+        (p for p in files if p.name == "tiktoken.model" and "kimi-k3-int3-t4" in str(p).lower()),
+        None,
+    )
+    if kimi_tiktoken is not None and kimi_stage_path is not None:
+        kr_path = kimi_stage_path.parent / "kimi_reader.py"
+        if kr_path.is_file():
+            try:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("_kimi_reader_tok", kr_path)
+                kr_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(kr_mod)
+                ktok = kr_mod.Tok(str(kimi_tiktoken))
+                return (lambda s, _kt=ktok: len(_kt.encode(s))), "kimi-tiktoken.model"
+            except Exception as exc:
+                log("stage6k", status="kimi-tiktoken-load-failed", err=repr(exc)[:120])
+    int4_roots = sorted({p.parent for p in files
+                         if p.name in ("layer_000.safetensors", "layer_00.safetensors", "top.safetensors")
+                         and "int4" in str(p).lower()
+                         and (p.parent / "tokenizer.json").exists()}, key=str)
+    tok_json = next((r / "tokenizer.json" for r in int4_roots if "int4-g64-p1" in str(r).lower()),
+                    (int4_roots[0] / "tokenizer.json") if int4_roots else None)
+    if tok_json is not None:
+        try:
+            from tokenizers import Tokenizer
+            tk = Tokenizer.from_file(str(tok_json))
+            return (lambda s, _tk=tk: len(_tk.encode(s, add_special_tokens=False).ids)), "glm-int4-fallback"
+        except Exception:
+            pass
+    return (lambda s: max(1, len(s) // 4)), "char-div-4"
 
 
 def _load_kimi_live_train_data(train_kimi_path: Path, pb_train_path: Path,
@@ -5930,16 +6302,22 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
     tag = "stage6k"
     if cur_test is None or cur_oof is None:
         log(tag, status="skipped-no-base"); return cur_oof, cur_test
+    if os.environ.get("NTLLM_SKIP_KIMI", "0") == "1":
+        log(tag, status="skipped-kimi-disabled"); return cur_oof, cur_test
     kimi_stage = find_file("kimi_stage.py")
     kimi_attached = (kimi_stage is not None
                      and any("kimi-k3-int3-t4" in str(p) for p in index_files()))
     if not kimi_attached:
         log(tag, status="not-attached"); return cur_oof, cur_test
-    kimi_res = max(420.0, float(os.environ.get("NTLLM_KIMI_RESERVE_S", "420")))
+    kimi_res = _stage_reserve_s("NTLLM_KIMI_RESERVE_S", 900.0, 900.0)
     kimi_avail = remaining_s() - RESERVE_S - kimi_res
-    if kimi_avail < 600.0:
+    min_kimi_s = min(
+        float(os.environ.get("NTLLM_KIMI_MIN_LAUNCH_S", "2100")),
+        0.25 * HARD_BUDGET_S,
+    )
+    if kimi_avail < max(600.0, min_kimi_s):
         log(tag, status="skipped-low-time", remaining_s=round(remaining_s()),
-            reserve_s=round(kimi_res))
+            reserve_s=round(kimi_res), min_launch_s=round(max(600.0, min_kimi_s)))
         return cur_oof, cur_test
     try:
         kimi_prefix = find_file("kimi_prefix.txt")
@@ -6015,34 +6393,24 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                             continue
                 except Exception as exc:
                     log(tag, status="glm-out-fallback-failed", err=repr(exc)[:120])
-        tok = None
-        int4_roots = sorted({p.parent for p in index_files()
-                             if p.name in ("layer_000.safetensors", "layer_00.safetensors", "top.safetensors")
-                             and "int4" in str(p).lower()
-                             and (p.parent / "tokenizer.json").exists()}, key=str)
-        tok_json = next((r / "tokenizer.json" for r in int4_roots if "int4-g64-p1" in str(r).lower()),
-                        (int4_roots[0] / "tokenizer.json") if int4_roots else None)
-        if tok_json is not None:
-            try:
-                from tokenizers import Tokenizer
-                tok = Tokenizer.from_file(str(tok_json))
-            except Exception:
-                tok = None
+        kimi_tok_count, kimi_tok_src = _load_kimi_token_counter(kimi_stage)
         kimi_topk_use = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "5")))
-        kimi_tok_cap = int(os.environ.get("NTLLM_KIMI_TOK_CAP", "132000"))
+        kimi_tok_cap = int(os.environ.get("NTLLM_KIMI_TOK_CAP", "140000"))
+        kimi_pure_prio = os.environ.get("NTLLM_KIMI_PURE_PRIO", "1") == "1"
         cur_test = np.asarray(cur_test, dtype=np.float64).copy()
         cand_k = _topk_rows(cur_test, [KIMI_COL], k=kimi_topk_use).tolist()
         prio_k = {i: float(cur_test[i, KIMI_COL]) for i in cand_k}
-        cand_k_ordered = (
-            sorted((i for i in cand_k if i in sg_stats), key=lambda i: -prio_k[i])
-            + sorted((i for i in cand_k if i not in sg_stats), key=lambda i: -prio_k[i])
-        )
+        if kimi_pure_prio:
+            cand_k_ordered = sorted(cand_k, key=lambda i: -prio_k[i])
+        else:
+            cand_k_ordered = (
+                sorted((i for i in cand_k if i in sg_stats), key=lambda i: -prio_k[i])
+                + sorted((i for i in cand_k if i not in sg_stats), key=lambda i: -prio_k[i])
+            )
         total_k, sel_k = 0, []
         for i in cand_k_ordered:
-            if tok is not None:
-                e = min(512, len(tok.encode(texts[i], add_special_tokens=False).ids))
-            else:
-                e = max(1, min(512, len(texts[i]) // 4))
+            # kimi_stage.py prepends [pre[-1]] before the <=512 passage tokens -> 1 + min(512, n_tok).
+            e = 1 + min(512, int(kimi_tok_count(texts[i])))
             if total_k + e > kimi_tok_cap:
                 continue
             sel_k.append(i); total_k += e
@@ -6067,13 +6435,15 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                 except OSError:
                     pass
             kimi_max_b = float(os.environ.get("NTLLM_KIMI_MAX_BUDGET_S", "11400"))
-            kimi_bud = int(max(600.0, min(kimi_max_b, kimi_avail)))
-            cap_k = min(float(kimi_bud + 600), max(60.0, remaining_s() - RESERVE_S - 180.0))
+            cap_k = min(kimi_max_b + 600.0, max(60.0, remaining_s() - RESERVE_S - kimi_res))
+            kimi_bud = int(max(600.0, min(kimi_max_b, cap_k - 120.0)))
             cmd = [sys.executable, "-u", str(kimi_stage), str(ktexts), str(kout),
                    "--prefix", str(kimi_prefix), "--pool_layers", "69",
                    "--max_tokens", "512", "--budget", str(kimi_bud)]
             log(tag, status="launch-kimi", sel=len(sel_k), est_tok=total_k,
-                budget_s=kimi_bud, cap_s=round(cap_k), use_live=use_live)
+                tok_src=kimi_tok_src, pure_prio=kimi_pure_prio,
+                budget_s=kimi_bud, cap_s=round(cap_k), reserve_s=round(kimi_res),
+                use_live=use_live)
             if run_cmd(cmd, [kout], cap_s=cap_k):
                 try:
                     kmeta.write_text(json.dumps({"sig": k_sig, "n": len(sel_k)}))
@@ -7417,6 +7787,27 @@ def _fast_commit_smoke(test_path, test_ids) -> None:
     assets = index_files()
     log("fast_commit", assets=len(assets), sample=[p.name for p in assets[:20]])
     try:
+        hyb_p = _find_hybrid_v2_npz()
+        ng_s1 = [str(p.parent.parent.name) for p in assets
+                 if p.name == "adapter_and_head.safetensors" and p.parent.name == "stage1_best"]
+        g4_12b = base_for(["gemma-4", "12b"], ["gemma4", "12b"], ["gemma", "12b"])
+        emb8 = find_model_dir(["embedding", "8b"]) or find_model_dir(["embedding"])
+        bnb_whls = [p.name for p in assets if p.name.startswith("bitsandbytes-") and p.name.endswith(".whl")]
+        clms = [pk["tag"] for pk in _discover_clm_packages()]
+        log("fast_commit", hybrid_v2_npz=bool(hyb_p), nextgen_s1=ng_s1,
+            gemma4_12b_base=bool(g4_12b), emb8_base=bool(emb8),
+            bnb_wheels=len(bnb_whls), clm_pkgs=clms,
+            budget_h=round(HARD_BUDGET_S / 3600, 2),
+            skip_q8=os.environ.get("NTLLM_SKIP_Q8_MIX", "0"),
+            skip_pub_mb=os.environ.get("NTLLM_SKIP_PUB_MB", "0"),
+            skip_atlas14=os.environ.get("NTLLM_SKIP_ATLAS14", "0"),
+            force_direct_emb=os.environ.get("NTLLM_FORCE_DIRECT_EMB", "1"),
+            glm_1pass=os.environ.get("NTLLM_GLM_JOINT_1PASS", "1"),
+            kimi_pure_prio=os.environ.get("NTLLM_KIMI_PURE_PRIO", "1"),
+            q38r_s2_max_rows=os.environ.get("NTLLM_Q38R_S2_MAX_ROWS", "0"))
+    except Exception as exc:
+        log("fast_commit", asset_probe_err=repr(exc)[:140])
+    try:
         F = ntllm_imports(); log("fast_commit", imports="ok")
     except Exception as exc:
         log("fast_commit", imports="failed", err=repr(exc)[:160]); return
@@ -7533,14 +7924,19 @@ def main(argv=None) -> None:
             oof_lp, test_lp, train_texts, test_texts, y, prompts, test_ids=test_ids)
         oof_lp, test_lp = stage6k_kimi(
             F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
-        if test_lp is not None:
+    except Exception as exc:
+        log("stages3c-6k", status="failed-keep-checkpoint", err=repr(exc)[:160])
+    # Isolated Stage-7 Soft-DP block: an unexpected error in any earlier stage
+    # (3c..6k) can never prevent Stage-7 from decoding the last valid test_lp.
+    if test_lp is not None:
+        try:
             # Stage-7 Soft-DP uses its own decoupled zero-feedback clustering
             # (geom_tfidf by default) and never mutates GPU reader groups.
             test_lp = stage7_dp(F, groups_df, test_ids, test_lp,
                                 oof_lp=oof_lp, y=y, prompts=prompts,
                                 test_csv=test_path)
-    except Exception as exc:
-        log("stages4-7", status="failed-keep-checkpoint", err=repr(exc)[:160])
+        except Exception as exc:
+            log("stage7", status="failed-keep-checkpoint", err=repr(exc)[:160])
     df = pd.read_parquet(OUT_PATH)
     assert list(df.columns) == ["id", "model"]
     assert df["id"].astype(str).tolist() == test_ids

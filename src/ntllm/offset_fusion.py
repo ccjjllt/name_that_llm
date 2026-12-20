@@ -1951,7 +1951,13 @@ def _joint_deltas(base_logp, lists, names, families, mask, w,
     ``(s0/se) u_e - u_0`` on valid rows when ``se > 1e-12`` and 0 otherwise.
     When ``subtractive=False`` (additive F2 log-opinion-pool mode), it
     contributes ``(s0/se) u_e`` directly without shrinking ``u_0``.
+    Across sub-experts within a channel, each ``(row, family)`` contribution is
+    averaged by ``max(1, sum_e m_{ie})`` (the number of finite valid
+    contributing sub-experts on that row/family) rather than fixed
+    ``len(subs)``, preventing silent shrinkage when one sub-expert is missing
+    or timed out on a row.
     """
+    del denom_counts  # retained in signature for backward compatibility
     n, C = base_logp.shape
     H = len(names)
     Dstack = np.zeros((H, n, C), dtype=np.float64)
@@ -1961,11 +1967,7 @@ def _joint_deltas(base_logp, lists, names, families, mask, w,
     for hi, ch_name in enumerate(names):
         subs = lists[hi] if hi < len(lists) else []
         counts.append(int(len(subs)))
-        denom = len(subs)
-        if denom_counts is not None and hi < len(denom_counts):
-            denom = int(denom_counts[hi])
-        if denom <= 0:
-            denom = max(1, len(subs))
+        ch_valid_cnt = np.zeros((n, len(families)), dtype=np.int64)
         ch_scales = {}
         scales[ch_name] = ch_scales
         for e, S in enumerate(subs):
@@ -1996,11 +1998,20 @@ def _joint_deltas(base_logp, lists, names, families, mask, w,
                 if valid.any() and se > 1e-12:
                     idx = np.flatnonzero(valid)
                     has_expert[idx, f] = True
+                    ch_valid_cnt[idx, f] += 1
                     if subtractive:
                         d_valid = (s0 / se) * ue[idx] - u0[idx]
                     else:
                         d_valid = (s0 / se) * ue[idx]
-                    Dstack[hi][np.ix_(idx, cols_arr)] += d_valid / float(denom)
+                    Dstack[hi][np.ix_(idx, cols_arr)] += d_valid
+        for f, (_, cols) in enumerate(families):
+            active_f = ch_valid_cnt[:, f] > 1
+            if active_f.any():
+                cols_arr = np.asarray(cols, dtype=np.int64)
+                idx_f = np.flatnonzero(active_f)
+                Dstack[hi][np.ix_(idx_f, cols_arr)] /= (
+                    ch_valid_cnt[idx_f, f][:, None].astype(np.float64)
+                )
     return Dstack, scales, counts, has_expert
 
 
