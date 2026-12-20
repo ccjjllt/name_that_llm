@@ -33,7 +33,7 @@ exact top-k=2 routing. Missing assets skip a stage (loud log).
 """
 from __future__ import annotations
 
-import argparse, inspect, json, os, re, shutil, struct, subprocess, sys, time
+import argparse, inspect, json, math, os, re, shutil, struct, subprocess, sys, time
 from pathlib import Path
 from typing import Sequence
 
@@ -2072,6 +2072,19 @@ def _embed_source_tokens() -> list[str]:
     return [t.strip().lower() for t in str(raw).split(",") if t.strip()]
 
 
+def _lda_source_tokens() -> list[str]:
+    raw = os.environ.get("NTLLM_STAGE3C_LDA_SOURCES", "")
+    return [t.strip().lower() for t in str(raw).split(",") if t.strip()]
+
+
+def _voi_routing_mode() -> str:
+    raw = (os.environ.get("NTLLM_VOI_ROUTING", "raw") or "raw").strip().lower()
+    if raw in ("raw", "hybrid_sqrt"):
+        return raw
+    log("voi_routing", status="unknown-mode-fallback-raw", got=raw)
+    return "raw"
+
+
 def _embed_source_matches(name: str, tokens: Sequence[str]) -> bool:
     if not tokens:
         return False
@@ -2333,6 +2346,155 @@ def _fit_nested_embed_offset_probe(F, oof_d, y, prompts, tr_emb, te_emb, te_ok,
     }
 
 
+def _fit_shrink_lda_delta(
+    blocks_tr: Sequence[np.ndarray],
+    y_tr: np.ndarray,
+    blocks_ev: Sequence[np.ndarray],
+    n_cls: int = C,
+    alpha: float = 0.50,
+    tr_ok_list: Sequence[np.ndarray] | None = None,
+    ev_ok_list: Sequence[np.ndarray] | None = None,
+) -> tuple[np.ndarray, float]:
+    """Zero-leakage Shrink-LDA residual (row zero-centered, NO class intercept/prior).
+
+    Matches ``run_v57_lda768_shootout.py`` bit-for-bit:
+      1. Center on valid train-split mean ``mu_raw`` and row L2-normalize.
+      2. Compute per-class centroids ``mu_c`` on valid train rows.
+      3. Shared within-class covariance ``Cov = (R^T R) / n_tr`` symmetrized.
+      4. Shrinkage ``C_lam = (1 - alpha) * Cov + alpha * (tr(Cov) / D) * I``.
+      5. Solve ``C_lam W = mu^T`` via Cholesky positive-definite solve (with
+         safe ``lstsq`` fallback), score ``delta = X_ev @ W``, row-center,
+         and strictly zero ``delta[~ev_ok] = 0.0``.
+    """
+    from scipy import linalg as sp_linalg
+
+    X_tr, X_ev = _prep_centered_l2_blocks(
+        blocks_tr, blocks_ev, tr_ok_list=tr_ok_list, ev_ok_list=ev_ok_list)
+    n_ev = int(X_ev.shape[0])
+    tr_ok_j = (np.ones(X_tr.shape[0], dtype=bool) if tr_ok_list is None
+               else np.logical_and.reduce([np.asarray(m, dtype=bool).ravel() for m in tr_ok_list]))
+    ev_ok_j = (np.ones(n_ev, dtype=bool) if ev_ok_list is None
+               else np.logical_and.reduce([np.asarray(m, dtype=bool).ravel() for m in ev_ok_list]))
+    X_fit = X_tr[tr_ok_j]
+    y_fit = np.asarray(y_tr, dtype=np.int64).ravel()[tr_ok_j]
+    n_tr, D = X_fit.shape
+    delta = np.zeros((n_ev, int(n_cls)), dtype=np.float64)
+    if n_tr == 0 or D == 0 or not ev_ok_j.any():
+        return delta, 0.0
+    mu = np.zeros((int(n_cls), D), dtype=np.float64)
+    for c in range(int(n_cls)):
+        m = (y_fit == c)
+        if m.any():
+            mu[c] = X_fit[m].mean(axis=0)
+    R = X_fit - mu[y_fit]
+    Cov = (R.T @ R) / float(n_tr)
+    Cov = 0.5 * (Cov + Cov.T)
+    tr_mean = float(np.trace(Cov)) / float(D)
+    a = float(np.clip(alpha, 0.0, 1.0))
+    C_lam = (1.0 - a) * Cov
+    C_lam[np.diag_indices(D)] += a * tr_mean
+    try:
+        W = sp_linalg.solve(C_lam, mu.T, assume_a="pos")
+        if W.shape != (D, int(n_cls)) or not np.isfinite(W).all():
+            raise sp_linalg.LinAlgError("non-finite Shrink-LDA W")
+    except Exception:
+        W = np.linalg.lstsq(C_lam, mu.T, rcond=None)[0]
+    if W.shape != (D, int(n_cls)) or not np.isfinite(W).all():
+        raise RuntimeError(f"Non-finite Shrink-LDA W (alpha={a}, D={D})")
+    d_ok = X_ev[ev_ok_j] @ W
+    d_ok -= d_ok.mean(axis=1, keepdims=True)
+    delta[ev_ok_j] = d_ok
+    return delta, float(np.linalg.norm(W))
+
+
+def _fit_nested_shrink_lda_probe(F, oof_d, y, prompts, tr_emb, te_emb, te_ok,
+                                 alpha: float = 0.50, *,
+                                 nested_sa: list[dict] | None = None,
+                                 tr_ok=None) -> dict:
+    """Strict Outer-5 x Inner-4 leak-free Shrink-LDA embedding probe + full-train deploy."""
+    if isinstance(tr_emb, (list, tuple)):
+        tr_blocks = [np.asarray(b, dtype=np.float64) for b in tr_emb]
+        te_blocks = [np.asarray(b, dtype=np.float64) for b in te_emb]
+        te_ok_raw = list(te_ok)
+    else:
+        tr_blocks = [np.asarray(tr_emb, dtype=np.float64)]
+        te_blocks = [np.asarray(te_emb, dtype=np.float64)]
+        te_ok_raw = [te_ok]
+    if tr_ok is None:
+        tr_ok_list = [
+            np.isfinite(b).all(axis=1)
+            & (np.linalg.norm(np.where(np.isfinite(b), b, 0.0), axis=1) > 1e-6)
+            for b in tr_blocks
+        ]
+    elif isinstance(tr_ok, (list, tuple)) and len(tr_ok) == len(tr_blocks) \
+            and not isinstance(tr_ok[0], (bool, np.bool_)):
+        tr_ok_list = [
+            np.asarray(m, dtype=bool).ravel() & np.isfinite(b).all(axis=1)
+            for m, b in zip(tr_ok, tr_blocks)
+        ]
+    else:
+        m0 = np.asarray(tr_ok, dtype=bool).ravel()
+        tr_ok_list = [m0 & np.isfinite(b).all(axis=1) for b in tr_blocks]
+    te_ok_list = [
+        (np.isfinite(b).all(axis=1)
+         & (np.linalg.norm(np.where(np.isfinite(b), b, 0.0), axis=1) > 1e-6))
+        if m is None else (np.asarray(m, dtype=bool).ravel() & np.isfinite(b).all(axis=1))
+        for m, b in zip(te_ok_raw, te_blocks)
+    ]
+    tr_ok_joint = np.logical_and.reduce(tr_ok_list)
+    te_ok_joint = np.logical_and.reduce(te_ok_list)
+
+    y_arr = np.asarray(y, dtype=np.int64).ravel()
+    N = int(y_arr.size)
+    N_te = int(te_blocks[0].shape[0])
+    if nested_sa is None:
+        nested_sa = _build_nested_stage_a_folds(F, oof_d, y_arr, prompts, lam_alpha=LAM_ALPHA)
+
+    Z_oof = np.zeros((N, C), dtype=np.float64)
+    fold_z: list[tuple[np.ndarray, np.ndarray]] = []
+    for f_info in nested_sa:
+        tr5 = f_info["tr5"]
+        va5 = f_info["va5"]
+        tr5_ok_l = [m[tr5] for m in tr_ok_list]
+        va5_ok_l = [m[va5] for m in tr_ok_list]
+        Z_va5, _ = _fit_shrink_lda_delta(
+            [b[tr5] for b in tr_blocks], y_arr[tr5], [b[va5] for b in tr_blocks],
+            n_cls=C, alpha=alpha, tr_ok_list=tr5_ok_l, ev_ok_list=va5_ok_l)
+        Z_oof[va5] = Z_va5
+
+        Z_tr5 = np.zeros((len(tr5), C), dtype=np.float64)
+        for tr4, va4, _A_tr4_oof in f_info["inner4"]:
+            idx_tr4 = tr5[tr4]
+            idx_va4 = tr5[va4]
+            tr4_ok_l = [m[idx_tr4] for m in tr_ok_list]
+            va4_ok_l = [m[idx_va4] for m in tr_ok_list]
+            Z_va4, _ = _fit_shrink_lda_delta(
+                [b[idx_tr4] for b in tr_blocks], y_arr[idx_tr4], [b[idx_va4] for b in tr_blocks],
+                n_cls=C, alpha=alpha, tr_ok_list=tr4_ok_l, ev_ok_list=va4_ok_l)
+            Z_tr5[va4] = Z_va4
+        fold_z.append((Z_tr5, Z_va5))
+
+    Z_test = np.zeros((N_te, C), dtype=np.float64)
+    w_norm_full = 0.0
+    if tr_ok_joint.any() and te_ok_joint.any():
+        Z_te_ok, w_norm_full = _fit_shrink_lda_delta(
+            tr_blocks, y_arr, [b[te_ok_joint] for b in te_blocks],
+            n_cls=C, alpha=alpha, tr_ok_list=tr_ok_list,
+            ev_ok_list=[np.ones(int(te_ok_joint.sum()), dtype=bool) for _ in te_blocks])
+        Z_test[te_ok_joint] = Z_te_ok
+    Z_test[~te_ok_joint] = 0.0
+    return {
+        "Z_oof": Z_oof,
+        "Z_test": Z_test,
+        "fold_z": fold_z,
+        "te_ok": te_ok_joint,
+        "dim_total": int(sum(int(b.shape[1]) for b in tr_blocks)),
+        "te_ok_count": int(te_ok_joint.sum()),
+        "te_total": int(N_te),
+        "w_norm_full": float(w_norm_full),
+    }
+
+
 def _apply_multi_orth_masked(base_test: np.ndarray, x_test: Sequence[np.ndarray],
                              deltas_test: Sequence[np.ndarray], fit: dict,
                              ok_masks: Sequence[np.ndarray]) -> np.ndarray:
@@ -2454,29 +2616,30 @@ def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
         base_oof = np.asarray(oof_lp, dtype=np.float64)
         base_test = np.asarray(test_lp, dtype=np.float64)
 
-        # Optional 0-GPU nested Fisher-orthogonal embedding offset residual
+        # Optional 0-GPU nested Fisher-orthogonal embedding offset & Shrink-LDA residuals
         embed_resid_on = os.environ.get("NTLLM_STAGE3C_EMBED_RESID", "0").strip() == "1"
+        lda_tokens = _lda_source_tokens()
+        lda_resid_on = bool(lda_tokens)
+        try:
+            lda_alpha = float(os.environ.get("NTLLM_STAGE3C_LDA_ALPHA", "0.50") or "0.50")
+            if not np.isfinite(lda_alpha) or not (0.0 <= lda_alpha <= 1.0):
+                raise ValueError(f"bad lda_alpha={lda_alpha}")
+        except Exception:
+            log("stage3c", status="lda-bad-alpha-fallback-0.50")
+            lda_alpha = 0.50
+        lda_fixk = os.environ.get("NTLLM_STAGE3C_LDA_FIXK", "1").strip() == "1"
+
         emb_pairs_info: list[tuple[str, np.ndarray, np.ndarray, list[tuple[np.ndarray, np.ndarray]], np.ndarray]] = []
+        lda_pairs_info: list[tuple[str, np.ndarray, np.ndarray, list[tuple[np.ndarray, np.ndarray]], np.ndarray]] = []
         nested_sa: list[dict] = []
         emb_mode = "separate"
         lam_w = 1.0
         t_emb0 = time.time()
-        if embed_resid_on and embed_entries and names:
-            emb_tokens = _embed_source_tokens()
-            try:
-                lam_w = float(os.environ.get("NTLLM_STAGE3C_EMBED_LAM", "1.0") or "1.0")
-                if not np.isfinite(lam_w) or lam_w <= 0.0:
-                    raise ValueError(f"bad lam_w={lam_w}")
-            except Exception:
-                log("stage3c", status="embed-bad-lam-fallback-1.0")
-                lam_w = 1.0
-            emb_mode = (os.environ.get("NTLLM_STAGE3C_EMBED_MODE", "separate") or "separate").strip().lower()
-            if emb_mode not in ("separate", "concat"):
-                log("stage3c", status="embed-bad-mode-fallback-separate", mode=emb_mode)
-                emb_mode = "separate"
-            matched = []
-            for e in embed_entries:
-                if not isinstance(e, dict) or not _embed_source_matches(str(e.get("name", "")), emb_tokens):
+
+        def _filter_valid_embeds(tokens: Sequence[str], tag_prefix: str) -> list[dict]:
+            out_m = []
+            for e in (embed_entries or []):
+                if not isinstance(e, dict) or not _embed_source_matches(str(e.get("name", "")), tokens):
                     continue
                 try:
                     tr_e = np.asarray(e["tr_emb"], dtype=np.float64)
@@ -2486,27 +2649,54 @@ def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
                             and int(te_e.shape[0]) == int(base_test.shape[0])
                             and int(tr_e.shape[1]) > 0
                             and int(tr_e.shape[1]) == int(te_e.shape[1])):
-                        matched.append(e)
+                        out_m.append(e)
                     else:
                         log("stage3c", reader=str(e.get("name", "")),
-                            status="embed-skipped-bad-shape",
+                            status=f"{tag_prefix}-skipped-bad-shape",
                             tr_shape=tr_e.shape, te_shape=te_e.shape)
                 except Exception as exc:
                     log("stage3c", reader=str(e.get("name", "")),
-                        status="embed-skipped-invalid", err=repr(exc)[:120])
-            if not matched:
-                log("stage3c", status="embed-no-match", sources=emb_tokens,
-                    available=[str(e.get("name", "")) for e in embed_entries if isinstance(e, dict)])
-            else:
+                        status=f"{tag_prefix}-skipped-invalid", err=repr(exc)[:120])
+            return out_m
+
+        matched_log: list[dict] = []
+        matched_lda: list[dict] = []
+        if embed_entries and names:
+            if embed_resid_on:
+                emb_tokens = _embed_source_tokens()
+                try:
+                    lam_w = float(os.environ.get("NTLLM_STAGE3C_EMBED_LAM", "1.0") or "1.0")
+                    if not np.isfinite(lam_w) or lam_w <= 0.0:
+                        raise ValueError(f"bad lam_w={lam_w}")
+                except Exception:
+                    log("stage3c", status="embed-bad-lam-fallback-1.0")
+                    lam_w = 1.0
+                emb_mode = (os.environ.get("NTLLM_STAGE3C_EMBED_MODE", "separate") or "separate").strip().lower()
+                if emb_mode not in ("separate", "concat"):
+                    log("stage3c", status="embed-bad-mode-fallback-separate", mode=emb_mode)
+                    emb_mode = "separate"
+                matched_log = _filter_valid_embeds(emb_tokens, "embed")
+                if not matched_log:
+                    log("stage3c", status="embed-no-match", sources=emb_tokens,
+                        available=[str(e.get("name", "")) for e in embed_entries if isinstance(e, dict)])
+            if lda_resid_on:
+                matched_lda = _filter_valid_embeds(lda_tokens, "lda")
+                if not matched_lda:
+                    log("stage3c", status="lda-no-match", sources=lda_tokens,
+                        available=[str(e.get("name", "")) for e in embed_entries if isinstance(e, dict)])
+
+            if matched_log or matched_lda:
                 sa_oof_d = {k: oof_d[k] for k in names}
                 nested_sa = _build_nested_stage_a_folds(F, sa_oof_d, y, prompts, lam_alpha=LAM_ALPHA)
+
+            if matched_log:
                 if emb_mode == "concat":
-                    g_name = (str(matched[0]["name"]) if len(matched) == 1
+                    g_name = (str(matched_log[0]["name"]) if len(matched_log) == 1
                               else "emb_concat_" + "_".join(
-                                  str(e["name"]).removeprefix("emb_") for e in matched))
-                    groups = [(g_name, matched)]
+                                  str(e["name"]).removeprefix("emb_") for e in matched_log))
+                    groups = [(g_name, matched_log)]
                 else:
-                    groups = [(str(e["name"]), [e]) for e in matched]
+                    groups = [(str(e["name"]), [e]) for e in matched_log]
                 for g_name, g_entries in groups:
                     try:
                         tr_list = [e["tr_emb"] for e in g_entries]
@@ -2544,11 +2734,62 @@ def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
                         log("stage3c", reader=g_name, status="embed-probe-failed",
                             err=repr(exc)[:140])
 
-        if not pairs and not emb_pairs_info:
+            if matched_lda:
+                for e in matched_lda:
+                    l_name = f"lda_{str(e['name'])}"
+                    try:
+                        probe = _fit_nested_shrink_lda_probe(
+                            F, sa_oof_d, y, prompts,
+                            e["tr_emb"], e["te_emb"], e.get("te_ok"),
+                            alpha=lda_alpha, nested_sa=nested_sa,
+                            tr_ok=e.get("tr_ok"))
+                        z_oof = probe["Z_oof"]
+                        z_test = probe["Z_test"]
+                        te_ok_j = probe["te_ok"]
+                        if not np.isfinite(z_oof).all() or not np.isfinite(z_test).all():
+                            log("stage3c", reader=l_name, status="lda-skipped-nonfinite")
+                            continue
+                        d_oof_z, _ = _rms_centered_delta(z_oof, np.zeros_like(z_oof), scale=1.0)
+                        d_test_z, _ = _rms_centered_delta(z_test, np.zeros_like(z_test), scale=1.0)
+                        d_test_z[~te_ok_j] = 0.0
+                        lda_pairs_info.append((l_name, d_oof_z, d_test_z, probe["fold_z"], te_ok_j))
+                        log("stage3c", reader=l_name, status="lda-probe-ok",
+                            dim=probe["dim_total"], alpha=lda_alpha,
+                            w_norm=round(probe["w_norm_full"], 4),
+                            te_ok=f"{probe['te_ok_count']}/{probe['te_total']}")
+                    except Exception as exc:
+                        log("stage3c", reader=l_name, status="lda-probe-failed",
+                            err=repr(exc)[:140])
+
+        all_emb_info = emb_pairs_info + lda_pairs_info
+        n_lda = len(lda_pairs_info)
+        if not pairs and not all_emb_info:
             log("stage3c", status="skipped-no-pairs"); return oof_lp, test_lp
         before = _balanced_nll(base_oof, y)
-        if use_multi and emb_pairs_info and nested_sa and ("fit_multi_orthogonal_stage2_residual" in F):
-            all_names = [p[0] for p in pairs] + [e[0] for e in emb_pairs_info]
+
+        def _resolve_k_pen(d_list: Sequence[np.ndarray]) -> int | None:
+            if not (lda_fixk and n_lda > 0):
+                return None
+            total_k = len(d_list)
+            lda_start = total_k - n_lda
+            n_act_all = 0
+            n_act_lda = 0
+            for idx_d, d_arr in enumerate(d_list):
+                dc = np.asarray(d_arr, dtype=np.float64)
+                dc = dc - dc.mean(axis=1, keepdims=True)
+                if dc.size and float(np.sqrt(np.mean(dc * dc))) > 1e-12:
+                    n_act_all += 1
+                    if idx_d >= lda_start:
+                        n_act_lda += 1
+            return max(1, n_act_all - n_act_lda)
+
+        fit_multi_fn = F.get("fit_multi_orthogonal_stage2_residual")
+        supports_k_pen = (
+            fit_multi_fn is not None
+            and "penalty_k_override" in inspect.signature(fit_multi_fn).parameters
+        )
+        if use_multi and all_emb_info and nested_sa and (fit_multi_fn is not None):
+            all_names = [p[0] for p in pairs] + [e[0] for e in all_emb_info]
             y_arr = np.asarray(y, dtype=np.int64).ravel()
             prompts_arr = np.asarray(prompts).ravel()
             oof_after = np.zeros_like(base_oof)
@@ -2558,29 +2799,37 @@ def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
                 va5 = f_info["va5"]
                 A_tr5 = f_info["A_tr5_oof"]
                 A_va5 = f_info["A_va5"]
-                d_tr = [d[tr5] for _, d, _ in pairs] + [e[3][fi][0] for e in emb_pairs_info]
-                d_va = [d[va5] for _, d, _ in pairs] + [e[3][fi][1] for e in emb_pairs_info]
-                fit_tr = F["fit_multi_orthogonal_stage2_residual"](
-                    A_tr5, [x[tr5] for x in x_oof], d_tr, y_arr[tr5], prompts=prompts_arr[tr5])
+                d_tr = [d[tr5] for _, d, _ in pairs] + [e[3][fi][0] for e in all_emb_info]
+                d_va = [d[va5] for _, d, _ in pairs] + [e[3][fi][1] for e in all_emb_info]
+                k_pen_tr = _resolve_k_pen(d_tr)
+                fit_kw = {"prompts": prompts_arr[tr5]}
+                if k_pen_tr is not None and supports_k_pen:
+                    fit_kw["penalty_k_override"] = k_pen_tr
+                fit_tr = fit_multi_fn(
+                    A_tr5, [x[tr5] for x in x_oof], d_tr, y_arr[tr5], **fit_kw)
                 fold_betas.append(np.asarray(fit_tr["beta"], dtype=np.float64).ravel())
                 oof_after[va5] = F["apply_multi_orthogonal_stage2_residual"](
                     A_va5, [x[va5] for x in x_oof], d_va, fit_tr)
             oof_after = to_logprobs(oof_after)
-            d_full_oof = [d for _, d, _ in pairs] + [e[1] for e in emb_pairs_info]
-            d_full_test = [d for _, _, d in pairs] + [e[2] for e in emb_pairs_info]
-            full = F["fit_multi_orthogonal_stage2_residual"](
-                base_oof, x_oof, d_full_oof, y_arr, prompts=prompts_arr)
+            d_full_oof = [d for _, d, _ in pairs] + [e[1] for e in all_emb_info]
+            d_full_test = [d for _, _, d in pairs] + [e[2] for e in all_emb_info]
+            k_pen_full = _resolve_k_pen(d_full_oof)
+            full_kw = {"prompts": prompts_arr}
+            if k_pen_full is not None and supports_k_pen:
+                full_kw["penalty_k_override"] = k_pen_full
+            full = fit_multi_fn(
+                base_oof, x_oof, d_full_oof, y_arr, **full_kw)
             beta = np.asarray(full.get("beta", []), dtype=np.float64).ravel() \
                 if isinstance(full, dict) else np.empty(0)
             after = _balanced_nll(oof_after, y)
             if not np.any(beta > 0) or not np.isfinite(after) or after >= before - 1e-12:
                 log("stage3c", status="skipped-no-cv-gain",
                     beta=[round(float(b), 4) for b in beta],
-                    pairs=all_names,
+                    pairs=all_names, k_pen=k_pen_full,
                     nll_before=round(float(before), 6), nll_after=round(float(after), 6))
                 return oof_lp, test_lp
             te_ok_masks = ([np.ones(len(test_ids), dtype=bool) for _ in pairs]
-                           + [e[4] for e in emb_pairs_info])
+                           + [e[4] for e in all_emb_info])
             if all(bool(m.all()) for m in te_ok_masks):
                 cand = to_logprobs(F["apply_multi_orthogonal_stage2_residual"](
                     base_test, x_test, d_full_test, full))
@@ -2595,14 +2844,23 @@ def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
                 beta_cv=[round(float(b), 4) for b in fold_b_mean],
                 pairs=all_names,
                 embed_mode=emb_mode, embed_lam=round(lam_w, 4),
+                lda_sources=lda_tokens, lda_alpha=round(lda_alpha, 4),
+                lda_fixk=lda_fixk, k_pen=full.get("k_pen", k_pen_full),
                 nll_before=round(float(before), 6), nll_after=round(float(after), 6),
                 readers=len(names), embed_s=round(time.time() - t_emb0, 2))
             return oof_after, cand
-        if emb_pairs_info:
-            pairs.extend((e[0], e[1], e[2]) for e in emb_pairs_info)
+        te_ok_fallback = [np.ones(len(test_ids), dtype=bool) for _ in pairs]
+        if all_emb_info:
+            pairs.extend((e[0], e[1], e[2]) for e in all_emb_info)
+            te_ok_fallback.extend(e[4] for e in all_emb_info)
         if use_multi:
-            fit = F["crossfit_multi_orthogonal_stage2_residual"](
-                base_oof, x_oof, [d for _, d, _ in pairs], y, prompts)
+            d_oof_list = [d for _, d, _ in pairs]
+            cf_fn = F["crossfit_multi_orthogonal_stage2_residual"]
+            cf_kw = {}
+            k_pen_cf = _resolve_k_pen(d_oof_list)
+            if k_pen_cf is not None and "penalty_k_override" in inspect.signature(cf_fn).parameters:
+                cf_kw["penalty_k_override"] = k_pen_cf
+            fit = cf_fn(base_oof, x_oof, d_oof_list, y, prompts, **cf_kw)
             full = fit.get("fit", fit) if isinstance(fit, dict) else {}
             beta = np.asarray(full.get("beta", []), dtype=np.float64).ravel() \
                 if isinstance(full, dict) else np.empty(0)
@@ -2615,8 +2873,13 @@ def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
                     pairs=[p[0] for p in pairs],
                     nll_before=round(float(before), 6), nll_after=round(float(after), 6))
                 return oof_lp, test_lp
-            cand = to_logprobs(F["apply_multi_orthogonal_stage2_residual"](
-                base_test, x_test, [d for _, _, d in pairs], full))
+            d_test_list = [d for _, _, d in pairs]
+            if all(bool(m.all()) for m in te_ok_fallback):
+                cand = to_logprobs(F["apply_multi_orthogonal_stage2_residual"](
+                    base_test, x_test, d_test_list, full))
+            else:
+                cand = _apply_multi_orth_masked(
+                    base_test, x_test, d_test_list, full, te_ok_fallback)
             write_submission(test_ids, cand, "stage3c-multi-orth")
             log("stage3c", status="ok-multi",
                 beta=[round(float(b), 4) for b in beta], pairs=[p[0] for p in pairs],
@@ -3231,7 +3494,8 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None, embed_sink=No
                 log("stage2", reader=name, status="resid-pair-failed",
                     err=repr(exc)[:140])
     # Optional opt-in Stage-1 Qwen3-Embedding-8B (loaded only when explicitly selected by filter)
-    if embed_sink is not None and _embed_source_matches("emb_qwen3_emb", _embed_source_tokens()):
+    if embed_sink is not None and _embed_source_matches(
+            "emb_qwen3_emb", _embed_source_tokens() + _lda_source_tokens()):
         try:
             e_test_p = SCRATCH / "qwen3_emb_test.npy"
             off_e_p = find_file("off_qwen3_emb_fp16.npz")
@@ -3420,21 +3684,26 @@ def _select_glm_stage4_rows(
     joint_1pass: bool = True,
     glm_1pass_cap: int = 199500,
     glm_floor_frac: float = 0.65,
+    voi_routing: str = "raw",
 ) -> tuple[list[int], list[int], list[int], int, int]:
     """Select GLM-5.3 INT4 and Flash IQ3 candidate rows.
 
     Returns ``(glm_int4_sel, flash_sel, kimi_only_sel, flash_tok, glm_int4_tok)``.
     When ``joint_1pass=True`` (Codex 1-pass joint schedule):
-    - Ranks the union ``glm_cand | kimi_cand`` by ``r_i = max(u_i, v_i)`` where
+    - Under ``voi_routing="raw"`` (v56 default): ranks the union
+      ``glm_cand | kimi_cand`` by ``r_i = max(u_i, v_i)`` where
       ``u_i = max_{c in glm_cols} p_ic`` (for ``i in glm_cand``, else 0) and
       ``v_i = p_{i, KIMI_COL}`` (for ``i in kimi_cand``, else 0).
+    - Under ``voi_routing="hybrid_sqrt"`` (v57 ``P2_HYBRID_SQRT`` fractional-
+      knapsack VOI): ranks union by ``max(sqrt(u_i * voi_gf_i), sqrt(v_i * voi_k_i)) / sqrt(1 + L_i)``
+      and Flash subset by ``sqrt(u_i * voi_gf_i) / sqrt(max(1, L_i))``.
     - Caps total GLM INT4 tokens ``sum(1 + L_i)`` strictly at
       ``min(glm_tok_cap, glm_1pass_cap)`` (default 199.5k -> guaranteed single
       217 GB pass on 2xT4).
     - Protects GLM/Flash/Fable with a token floor
       ``req_glm_tok = min(int(eff_cap * glm_floor_frac), glm_demand)`` so
       Kimi-only rows cannot starve GLM/Flash/Fable at N=6,000 while matching
-      pure ``r_i`` order at N<=4,000.
+      pure order at N<=4,000.
     - Runs Flash IQ3 ONLY on selected GLM/Flash/Fable candidates (never on
       Kimi-only rows), capped at ``flash_tok_cap``.
     """
@@ -3442,9 +3711,10 @@ def _select_glm_stage4_rows(
     kimi_cand_list = list(kimi_cand)
     glm_cand_set = set(glm_cand_list)
     kimi_cand_set = set(kimi_cand_list)
+    glm_cols_list = [int(c) for c in glm_cols]
 
     if not joint_1pass:
-        glm_prio = cur_test[:, list(glm_cols)].max(axis=1)
+        glm_prio = cur_test[:, glm_cols_list].max(axis=1)
         glm_sel, glm_tok = [], 0
         for i in sorted(glm_cand_list, key=lambda idx: -float(glm_prio[idx])):
             if glm_tok + est[i] > flash_tok_cap:
@@ -3464,16 +3734,44 @@ def _select_glm_stage4_rows(
     probs = np.exp(to_logprobs(cur_test))
     eff_glm_cap = min(int(glm_tok_cap), int(glm_1pass_cap))
     all_cand = sorted(glm_cand_set | kimi_cand_set)
-    u_score = {
-        i: (float(probs[i, list(glm_cols)].max()) if i in glm_cand_set else 0.0)
+    u_raw = {
+        i: (float(probs[i, glm_cols_list].max()) if i in glm_cand_set else 0.0)
         for i in all_cand
     }
-    v_score = {
+    v_raw = {
         i: (float(probs[i, KIMI_COL]) if i in kimi_cand_set else 0.0)
         for i in all_cand
     }
-    r_score = {i: max(u_score[i], v_score[i]) for i in all_cand}
-    ordered = sorted(all_cand, key=lambda i: (-r_score[i], -u_score[i], -v_score[i], i))
+    routing = str(voi_routing or "raw").strip().lower()
+    if routing == "hybrid_sqrt":
+        glm_cols_sorted = sorted(glm_cols_list)
+        glm_cols_set = set(glm_cols_sorted)
+        other_gf = [c for c in range(probs.shape[1]) if c not in glm_cols_set]
+        other_k = [c for c in range(probs.shape[1]) if c != KIMI_COL]
+        m_O = probs[:, other_gf].max(axis=1)
+        m_notK = probs[:, other_k].max(axis=1)
+        p_g_cols = [probs[:, c] for c in glm_cols_sorted]
+        p_g_sum = p_g_cols[0].copy()
+        for _pg in p_g_cols[1:]:
+            p_g_sum = p_g_sum + _pg
+        V_GF_all = np.maximum(0.0, p_g_sum + m_O - np.maximum.reduce(p_g_cols + [m_O]))
+        V_K4_all = np.maximum(0.0, np.minimum(probs[:, KIMI_COL], m_notK))
+        r_score: dict[int, float] = {}
+        f_score: dict[int, float] = {}
+        for i in all_cand:
+            vgf = float(V_GF_all[i]) if i in glm_cand_set else 0.0
+            vk4 = float(V_K4_all[i]) if i in kimi_cand_set else 0.0
+            lg = int(est[i])
+            tg = float(max(1, 1 + lg))
+            tf = float(max(1, lg))
+            h_gf = math.sqrt(max(u_raw[i] * vgf, 0.0))
+            h_k4 = math.sqrt(max(v_raw[i] * vk4, 0.0))
+            r_score[i] = max(h_gf, h_k4) / math.sqrt(tg)
+            f_score[i] = h_gf / math.sqrt(tf)
+    else:
+        r_score = {i: max(u_raw[i], v_raw[i]) for i in all_cand}
+        f_score = dict(u_raw)
+    ordered = sorted(all_cand, key=lambda i: (-r_score[i], -u_raw[i], -v_raw[i], i))
 
     floor_frac = float(np.clip(glm_floor_frac, 0.0, 1.0))
     glm_demand = sum(1 + int(est[i]) for i in glm_cand_set)
@@ -3510,7 +3808,7 @@ def _select_glm_stage4_rows(
     glm_picked = [i for i in glm_int4_sel if i in glm_cand_set]
     flash_picked: list[int] = []
     flash_tok = 0
-    for i in sorted(glm_picked, key=lambda idx: (-u_score[idx], idx)):
+    for i in sorted(glm_picked, key=lambda idx: (-f_score[idx], idx)):
         tok_i = int(est[i])
         if flash_tok + tok_i > flash_tok_cap:
             continue
@@ -3518,6 +3816,60 @@ def _select_glm_stage4_rows(
         flash_tok += tok_i
     kimi_only_sel = [i for i in glm_int4_sel if i not in glm_cand_set]
     return glm_int4_sel, sorted(flash_picked), kimi_only_sel, int(flash_tok), int(glm_int4_tok)
+
+
+def _fit_glm_pb37_offset(
+    F,
+    base_oof: np.ndarray,
+    pb_train_path: Path,
+    pbfeat,
+    train_ids: list[str],
+    y,
+    prompts,
+    sg: dict[int, np.ndarray],
+    texts: Sequence[str],
+    target_rows: Sequence[int],
+    oof_mask_rows: np.ndarray | None = None,
+    route_mask_oof: bool = True,
+) -> dict | None:
+    """Fit 37-d GLM-5.3-only PB37 offset on ``base_oof`` (lam=0.01) for ``target_rows``."""
+    rows = sorted(
+        int(i) for i in target_rows
+        if i in sg and sg[i].ndim == 2 and sg[i].shape[1] >= 4
+        and len(sg[i]) > 0 and np.isfinite(sg[i]).all()
+    )
+    if not rows:
+        return None
+    pb_df = pd.read_parquet(pb_train_path)
+    if "id" not in pb_df:
+        raise ValueError("pb_train parquet needs id")
+    pb_df = pb_df.set_index(pb_df["id"].astype(str))
+    g_names = [f"glm53:{k}" for k in pbfeat.F54] + [f"glm53:{k}" for k in pbfeat.X13]
+    Xtr_g = _clip_feats(pb_df.loc[train_ids, g_names].to_numpy(np.float64))
+    Xg = _clip_feats(np.array([
+        [float(d1[k]) for k in pbfeat.F54] + [float(d2[k]) for k in pbfeat.X13]
+        for i in rows
+        for s_arr in (np.asarray(sg[i], dtype=np.float64)[:512],)
+        for d1, d2 in ((pbfeat.one(s_arr, len(texts[i])), pbfeat.single_extra(s_arr)),)
+    ], dtype=np.float64))
+    W_g, g_oof = F["fit_offset_stage"](base_oof, Xtr_g, y, prompts,
+                                       allowed_cols=GLM_COLS, lam=0.01)
+    if route_mask_oof and oof_mask_rows is not None:
+        g_oof_use = np.asarray(base_oof, dtype=np.float64).copy()
+        g_oof_use[oof_mask_rows] = g_oof[oof_mask_rows]
+    else:
+        g_oof_use = g_oof
+    before_g = float(_balanced_nll(base_oof, y))
+    after_g = float(_balanced_nll(g_oof_use, y))
+    return {
+        "rows": rows,
+        "W": W_g,
+        "Xg": Xg,
+        "oof_lp": g_oof_use,
+        "nll_before": before_g,
+        "nll_after": after_g,
+        "improved": bool(np.isfinite(after_g) and after_g < before_g - 1e-12),
+    }
 
 def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp):
     """Real public GLM-5.3 INT4 + decoupled Flash IQ3 (pbfeat/CNN + GLM-only fallback).
@@ -3591,10 +3943,11 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
     glm_floor_frac = float(os.environ.get("NTLLM_GLM_1PASS_GLM_FLOOR_FRAC", "0.65"))
     glm_tok_cap_raw = int(os.environ.get("NTLLM_GLM_TOK_CAP", "220000"))
     glm_tok_cap = glm_tok_cap_raw if joint_1pass else max(flash_tok_cap, glm_tok_cap_raw)
+    voi_routing = _voi_routing_mode()
     glm_int4_sel, flash_sel, kimi_sel, glm_tok, glm_int4_tok = _select_glm_stage4_rows(
         cur_test, est, glm_cand, kimi_cand, glm_cols, flash_tok_cap, glm_tok_cap,
         joint_1pass=joint_1pass, glm_1pass_cap=glm_1pass_cap,
-        glm_floor_frac=glm_floor_frac)
+        glm_floor_frac=glm_floor_frac, voi_routing=voi_routing)
     if not glm_int4_sel:
         log("stage4", status="skipped-no-candidates", glm_cand=len(glm_cand), kimi_cand=len(kimi_cand))
         return cur_oof, cur_test
@@ -3678,12 +4031,15 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                  tail_from=np.int64(tail_k))
         os.replace(tmp_st, stats_p)
         log("stage4", status="glm-int4-ok", joint_1pass=joint_1pass,
+            routing=voi_routing,
             sg_rows=len(sg), stats_rows=len(st_rows),
             glm_sel=len(flash_sel), kimi_extra=len(kimi_sel),
             flash_tok=glm_tok, glm_int4_tok=glm_int4_tok)
     except Exception as exc:
         log("stage4", status="glm-stats-save-failed", err=repr(exc)[:140])
 
+    # Save pre-PB115 Stage-3c OOF so defensive PB37 fallback fits on untouched Stage-3c distribution.
+    pre_pb115_oof = np.asarray(cur_oof, dtype=np.float64).copy()
     # Flash IQ3 via ntl-segrun over NTLK tokens (glm_sel ONLY), segments ASCENDING.
     flash_reserve_s = float(os.environ.get("NTLLM_FLASH_RESERVE_S", "2400"))
     flash_seg_cap_s = float(os.environ.get("NTLLM_FLASH_SEG_CAP_S", "900"))
@@ -3819,41 +4175,25 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
     # GLM-5.3-only 37-feature OOF fallback when Flash/PB115 failed (strict OOF NLL gate).
     if not pb115_ok and sg:
         try:
-            pb_df = pd.read_parquet(pb_train_path)
-            if "id" not in pb_df:
-                raise ValueError("pb_train parquet needs id")
-            pb_df = pb_df.set_index(pb_df["id"].astype(str))
-            g_names = [f"glm53:{k}" for k in pbfeat.F54] + [f"glm53:{k}" for k in pbfeat.X13]
-            Xtr_g = _clip_feats(pb_df.loc[train_ids, g_names].to_numpy(np.float64))
-            g_rows = sorted(i for i in sg if sg[i].ndim == 2 and sg[i].shape[1] >= 4
-                            and len(sg[i]) > 0 and np.isfinite(sg[i]).all())
-            if g_rows:
-                Xg = _clip_feats(np.array([
-                    [float(d1[k]) for k in pbfeat.F54] + [float(d2[k]) for k in pbfeat.X13]
-                    for i in g_rows
-                    for s_arr in (np.asarray(sg[i], dtype=np.float64)[:512],)
-                    for d1, d2 in ((pbfeat.one(s_arr, len(texts[i])), pbfeat.single_extra(s_arr)),)
-                ], dtype=np.float64))
-                W_g, g_oof = F["fit_offset_stage"](cur_oof, Xtr_g, y, prompts,
-                                                   allowed_cols=GLM_COLS, lam=0.01)
-                if route_mask_oof:
-                    g_oof_use = cur_oof.copy()
-                    g_oof_use[oof_glm_int4_rows] = g_oof[oof_glm_int4_rows]
-                else:
-                    g_oof_use = g_oof
-                before_g, after_g = _balanced_nll(cur_oof, y), _balanced_nll(g_oof_use, y)
-                if np.isfinite(after_g) and after_g < before_g - 1e-12:
-                    gm = np.array(g_rows, dtype=np.int64)
+            pb37_res = _fit_glm_pb37_offset(
+                F, cur_oof, pb_train_path, pbfeat, train_ids, y, prompts,
+                sg, texts, sorted(sg.keys()),
+                oof_mask_rows=oof_glm_int4_rows, route_mask_oof=route_mask_oof)
+            if pb37_res is not None:
+                if pb37_res["improved"]:
+                    gm = np.array(pb37_res["rows"], dtype=np.int64)
                     cur_test = cur_test.copy()
-                    cur_test[gm] = F["apply_offset_stage"](cur_test[gm], Xg, W_g)
-                    cur_oof = g_oof_use
+                    cur_test[gm] = F["apply_offset_stage"](cur_test[gm], pb37_res["Xg"], pb37_res["W"])
+                    cur_oof = pb37_res["oof_lp"]
                     write_submission(test_ids, cur_test, "stage4-glm53-only")
-                    log("stage4", status="glm53-only-fallback-ok", rows=len(g_rows),
+                    log("stage4", status="glm53-only-fallback-ok", rows=len(pb37_res["rows"]),
                         oof_routed=(int(oof_glm_int4_rows.size) if route_mask_oof else len(train_ids)),
-                        nll_before=round(before_g, 6), nll_after=round(after_g, 6))
+                        nll_before=round(pb37_res["nll_before"], 6),
+                        nll_after=round(pb37_res["nll_after"], 6))
                 else:
                     log("stage4", status="glm53-only-fallback-no-cv-gain",
-                        nll_before=round(before_g, 6), nll_after=round(after_g, 6))
+                        nll_before=round(pb37_res["nll_before"], 6),
+                        nll_after=round(pb37_res["nll_after"], 6))
         except Exception as exc:
             log("stage4", status="glm53-only-fallback-failed", err=repr(exc)[:160])
 
@@ -3918,6 +4258,45 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                     strict_oof=True)
         except Exception as exc:
             log("stage4", status="cnn-failed", err=repr(exc)[:160])
+
+    # Mutually exclusive defensive PB37 fallback on uncovered GLM candidates (G \ F) ∩ R_G.
+    if pb115_ok and sg and os.environ.get("NTLLM_GLM_PB37_FALLBACK", "0").strip() == "1":
+        try:
+            glm_cand_set = set(glm_cand)
+            matched_set = set(matched)
+            pb37_cand = sorted(
+                i for i in sg
+                if i in glm_cand_set and i not in matched_set
+                and sg[i].ndim == 2 and sg[i].shape[1] >= 4
+                and len(sg[i]) > 0 and np.isfinite(sg[i]).all()
+            )
+            assert matched_set.isdisjoint(pb37_cand), \
+                "PB37 defensive fallback rows must be strictly disjoint from PB115 matched!"
+            if not pb37_cand:
+                log("stage4", status="pb37-fallback-skip", pb37_fallback_rows=0)
+            else:
+                pb37_res = _fit_glm_pb37_offset(
+                    F, pre_pb115_oof, pb_train_path, pbfeat, train_ids, y, prompts,
+                    sg, texts, pb37_cand,
+                    oof_mask_rows=oof_glm_rows, route_mask_oof=route_mask_oof)
+                if pb37_res is not None and pb37_res["improved"]:
+                    pm = np.array(pb37_res["rows"], dtype=np.int64)
+                    assert matched_set.isdisjoint(pb37_res["rows"]), \
+                        "PB37 defensive fallback rows overlapped PB115 matched!"
+                    cur_test = cur_test.copy()
+                    cur_test[pm] = F["apply_offset_stage"](cur_test[pm], pb37_res["Xg"], pb37_res["W"])
+                    write_submission(test_ids, cur_test, "stage4-pb37-fallback")
+                    log("stage4", status="pb37-fallback-ok",
+                        pb37_fallback_rows=len(pb37_res["rows"]),
+                        nll_before=round(pb37_res["nll_before"], 6),
+                        nll_after=round(pb37_res["nll_after"], 6))
+                else:
+                    log("stage4", status="pb37-fallback-no-cv-gain",
+                        pb37_fallback_rows=len(pb37_cand),
+                        nll_before=(round(pb37_res["nll_before"], 6) if pb37_res else None),
+                        nll_after=(round(pb37_res["nll_after"], 6) if pb37_res else None))
+        except Exception as exc:
+            log("stage4", status="pb37-fallback-failed", err=repr(exc)[:160])
     return cur_oof, cur_test
 
 def json_cfg(name: str) -> dict:
@@ -6894,6 +7273,59 @@ def _load_kimi_live_train_data(train_kimi_path: Path, pb_train_path: Path,
         return None
 
 
+def _select_kimi_stage6k_rows(
+    cur_test: np.ndarray,
+    cand_k: Sequence[int],
+    cost_k: dict[int, int],
+    kimi_tok_cap: int,
+    *,
+    kimi_pure_prio: bool = True,
+    sg_stats_keys: set[int] | None = None,
+    voi_routing: str = "raw",
+) -> tuple[list[int], int]:
+    """Select Stage-6k Kimi INT3 rows under token cap ``kimi_tok_cap``.
+
+    Under ``voi_routing="raw"`` (v56 default), ranks by descending Kimi log-prob.
+    Under ``voi_routing="hybrid_sqrt"`` (v57 ``P2_HYBRID_SQRT``), ranks by
+    ``sqrt(max(p_k * min(p_k, p_rival), 0)) / sqrt(max(1, cost_i))`` with exact
+    tie-break ``(-prio_k[i], i)``.
+    """
+    cand_list = list(cand_k)
+    if not cand_list:
+        return [], 0
+    prio_k = {i: float(cur_test[i, KIMI_COL]) for i in cand_list}
+    routing = str(voi_routing or "raw").strip().lower()
+    if routing == "hybrid_sqrt":
+        probs = np.exp(to_logprobs(cur_test))
+        pK = probs[:, KIMI_COL]
+        other_k = [c for c in range(probs.shape[1]) if c != KIMI_COL]
+        m_notK = probs[:, other_k].max(axis=1)
+        V_K = np.maximum(0.0, np.minimum(pK, m_notK))
+        score_k = {
+            i: math.sqrt(max(float(pK[i]) * float(V_K[i]), 0.0))
+               / math.sqrt(float(max(1, int(cost_k[i]))))
+            for i in cand_list
+        }
+        key_fn = lambda i: (-score_k[i], -prio_k[i], i)
+    else:
+        key_fn = lambda i: (-prio_k[i], i)
+    if kimi_pure_prio or sg_stats_keys is None:
+        ordered = sorted(cand_list, key=key_fn)
+    else:
+        ordered = (
+            sorted((i for i in cand_list if i in sg_stats_keys), key=key_fn)
+            + sorted((i for i in cand_list if i not in sg_stats_keys), key=key_fn)
+        )
+    total_k, sel_k = 0, []
+    for i in ordered:
+        e = int(cost_k[i])
+        if total_k + e > kimi_tok_cap:
+            continue
+        sel_k.append(i)
+        total_k += e
+    return sel_k, int(total_k)
+
+
 def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test):
     """Standalone Kimi-K3 INT3 + layer-69 probe stage (after Stage-6s/6x/6t, before Stage-7 DP).
 
@@ -7004,25 +7436,18 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
         kimi_topk_use = max(3, int(os.environ.get("NTLLM_KIMI_TOPK", "5")))
         kimi_tok_cap = int(os.environ.get("NTLLM_KIMI_TOK_CAP", "140000"))
         kimi_pure_prio = os.environ.get("NTLLM_KIMI_PURE_PRIO", "1") == "1"
+        voi_routing = _voi_routing_mode()
         cur_test = np.asarray(cur_test, dtype=np.float64).copy()
         cand_k = _topk_rows(cur_test, [KIMI_COL], k=kimi_topk_use).tolist()
-        prio_k = {i: float(cur_test[i, KIMI_COL]) for i in cand_k}
-        if kimi_pure_prio:
-            cand_k_ordered = sorted(cand_k, key=lambda i: -prio_k[i])
-        else:
-            cand_k_ordered = (
-                sorted((i for i in cand_k if i in sg_stats), key=lambda i: -prio_k[i])
-                + sorted((i for i in cand_k if i not in sg_stats), key=lambda i: -prio_k[i])
-            )
-        total_k, sel_k = 0, []
-        for i in cand_k_ordered:
-            # kimi_stage.py prepends [pre[-1]] before the <=512 passage tokens -> 1 + min(512, n_tok).
-            e = 1 + min(512, int(kimi_tok_count(texts[i])))
-            if total_k + e > kimi_tok_cap:
-                continue
-            sel_k.append(i); total_k += e
+        # kimi_stage.py prepends [pre[-1]] before <=512 passage tokens -> 1 + min(512, n_tok).
+        cost_k = {i: 1 + min(512, int(kimi_tok_count(texts[i]))) for i in cand_k}
+        sel_k, total_k = _select_kimi_stage6k_rows(
+            cur_test, cand_k, cost_k, kimi_tok_cap,
+            kimi_pure_prio=kimi_pure_prio, sg_stats_keys=set(sg_stats),
+            voi_routing=voi_routing)
         if not sel_k:
-            log(tag, status="skipped-no-candidates", cand=len(cand_k)); return cur_oof, cur_test
+            log(tag, status="skipped-no-candidates", cand=len(cand_k), routing=voi_routing)
+            return cur_oof, cur_test
         import hashlib as _hl
         k_sig = _hl.sha256(",".join(str(i) for i in sel_k).encode()).hexdigest()[:16]
         ktexts = work4 / "kimi_texts.tsv"
@@ -7049,6 +7474,7 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                    "--max_tokens", "512", "--budget", str(kimi_bud)]
             log(tag, status="launch-kimi", sel=len(sel_k), est_tok=total_k,
                 tok_src=kimi_tok_src, pure_prio=kimi_pure_prio,
+                routing=voi_routing,
                 budget_s=kimi_bud, cap_s=round(cap_k), reserve_s=round(kimi_res),
                 use_live=use_live)
             if run_cmd(cmd, [kout], cap_s=cap_k):
@@ -7070,7 +7496,11 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                         kimi_lp[ridx] = vals
                 except Exception:
                     continue
-        both = [i for i in sel_k if i in kimi_lp and i in sg_stats]
+        k1_rows = [i for i in sel_k if i in kimi_lp and i in sg_stats]
+        k2_rows = [i for i in sel_k if i in kimi_lp and i not in sg_stats]
+        assert set(k1_rows).isdisjoint(k2_rows), "K1 and K2 rows must be mutually exclusive!"
+        both = k1_rows
+        use_k2_fallback = os.environ.get("NTLLM_KIMI_K2_FALLBACK", "0").strip() == "1"
         kprobe_mode = os.environ.get("NTLLM_KPROBE_MODE", "zero_icpt").strip().lower()
         if kprobe_mode not in ("zero_icpt", "off", "raw"):
             log(tag, status="unknown-kprobe-mode-default-zero-icpt", got=kprobe_mode)
@@ -7089,17 +7519,19 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
             cur_nll = oof_nll_before
             rows_aff_test: list[int] = []
             rows_aff_oof: set[int] = set()
+            lam_theta = float(os.environ.get("NTLLM_KIMI_K1_LAM_THETA", "0.50"))
+            lam_b = float(os.environ.get("NTLLM_KIMI_K1_LAM_B", "80.0"))
             k1_beta_list: list[float] = []
+            k2_beta_list: list[float] = []
             k1_applied = False
+            k2_applied = False
             probe_applied = False
 
-            if both:
+            if k1_rows:
                 Xk_te = np.array([[float(kimi_lp[i].mean()),
                                    _tail_mean(kimi_lp[i], 16),
                                    sg_stats[i][0],
-                                   sg_stats[i][2]] for i in both], dtype=np.float64)
-                lam_theta = float(os.environ.get("NTLLM_KIMI_K1_LAM_THETA", "0.50"))
-                lam_b = float(os.environ.get("NTLLM_KIMI_K1_LAM_B", "80.0"))
+                                   sg_stats[i][2]] for i in k1_rows], dtype=np.float64)
                 oof_k1, shift_te, beta_full = _fit_kimi_k1_oof_and_deploy(
                     base_oof, live_data["X4"], live_data["k_rows"], y, prompts, Xk_te,
                     lam_theta=lam_theta, lam_b=lam_b)
@@ -7107,11 +7539,30 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                 nll_k1 = float(_balanced_nll(oof_k1, y)) if np.isfinite(oof_k1).all() else float("inf")
                 if np.isfinite(nll_k1) and nll_k1 < cur_nll and np.isfinite(shift_te).all():
                     new_oof = oof_k1
-                    new_test[np.array(both, dtype=np.int64), KIMI_COL] += shift_te
-                    rows_aff_test.extend(both)
+                    new_test[np.array(k1_rows, dtype=np.int64), KIMI_COL] += shift_te
+                    rows_aff_test.extend(k1_rows)
                     rows_aff_oof.update(int(r) for r in live_data["k_rows"].tolist())
                     cur_nll = nll_k1
                     k1_applied = True
+
+            # Mutually exclusive K2 fallback on K \ G (fitted on pre-K1 base_oof using X4[:, :2]).
+            if use_k2_fallback and k2_rows:
+                assert set(k1_rows).isdisjoint(k2_rows), "K1 and K2 rows must be mutually exclusive!"
+                Xk2_te = np.array([[float(kimi_lp[i].mean()),
+                                    _tail_mean(kimi_lp[i], 16)] for i in k2_rows], dtype=np.float64)
+                oof_k2, shift_k2, beta_k2 = _fit_kimi_k1_oof_and_deploy(
+                    base_oof, live_data["X4"][:, :2], live_data["k_rows"], y, prompts, Xk2_te,
+                    lam_theta=lam_theta, lam_b=lam_b)
+                k2_beta_list = [round(float(v), 4) for v in beta_k2.tolist()]
+                nll_k2 = float(_balanced_nll(oof_k2, y)) if np.isfinite(oof_k2).all() else float("inf")
+                if np.isfinite(nll_k2) and nll_k2 < oof_nll_before and np.isfinite(shift_k2).all():
+                    new_test[np.array(k2_rows, dtype=np.int64), KIMI_COL] += shift_k2
+                    rows_aff_test.extend(k2_rows)
+                    k2_applied = True
+                    if not k1_applied:
+                        new_oof = oof_k2
+                        rows_aff_oof.update(int(r) for r in live_data["k_rows"].tolist())
+                        cur_nll = nll_k2
 
             if kprobe_mode != "off" and pooled_path.exists() \
                     and live_data["pool_69"] is not None and live_data["pool_rows"] is not None:
@@ -7171,16 +7622,22 @@ def stage6k_kimi(F, test_csv, train_ids, test_ids, y, prompts, cur_oof, cur_test
                 new_test[uniq] = to_logprobs(new_test[uniq])
                 write_submission(test_ids, new_test, "stage6k-kimi")
                 log(tag, status="kimi-ok", mode="live-k1-svd",
+                    routing=voi_routing,
                     oof_nll_before=round(oof_nll_before, 6),
                     oof_nll_after=round(cur_nll, 6),
-                    k1_applied=k1_applied, probe_applied=probe_applied,
-                    k1_beta=k1_beta_list, rows_oof=len(rows_aff_oof),
+                    k1_applied=k1_applied, k2_applied=k2_applied, probe_applied=probe_applied,
+                    k1_rows=len(k1_rows), k2_rows=len(k2_rows),
+                    k1_beta=k1_beta_list, k2_weights=k2_beta_list,
+                    rows_oof=len(rows_aff_oof),
                     rows_test=int(uniq.size), both=len(both),
                     sg_stats=len(sg_stats), kprobe_mode=kprobe_mode)
                 return new_oof, new_test
             log(tag, status="kimi-no-rows-updated", mode="live-k1-svd",
+                routing=voi_routing,
                 oof_nll_before=round(oof_nll_before, 6),
-                oof_nll_after=round(cur_nll, 6), k1_beta=k1_beta_list,
+                oof_nll_after=round(cur_nll, 6),
+                k1_rows=len(k1_rows), k2_rows=len(k2_rows),
+                k1_beta=k1_beta_list, k2_weights=k2_beta_list,
                 sel=len(sel_k), kimi_lp=len(kimi_lp), both=len(both),
                 sg_stats=len(sg_stats), kprobe_mode=kprobe_mode)
             return cur_oof, cur_test
@@ -8411,7 +8868,15 @@ def _fast_commit_smoke(test_path, test_ids) -> None:
             force_direct_emb=os.environ.get("NTLLM_FORCE_DIRECT_EMB", "1"),
             glm_1pass=os.environ.get("NTLLM_GLM_JOINT_1PASS", "1"),
             kimi_pure_prio=os.environ.get("NTLLM_KIMI_PURE_PRIO", "1"),
-            q38r_s2_max_rows=os.environ.get("NTLLM_Q38R_S2_MAX_ROWS", "0"))
+            q38r_s2_max_rows=os.environ.get("NTLLM_Q38R_S2_MAX_ROWS", "0"),
+            s3c_embed=os.environ.get("NTLLM_STAGE3C_EMBED_RESID", "0"),
+            s3c_embed_src=os.environ.get("NTLLM_STAGE3C_EMBED_SOURCES", "gemma4"),
+            s3c_lda_src=os.environ.get("NTLLM_STAGE3C_LDA_SOURCES", ""),
+            s3c_lda_alpha=os.environ.get("NTLLM_STAGE3C_LDA_ALPHA", "0.50"),
+            s3c_lda_fixk=os.environ.get("NTLLM_STAGE3C_LDA_FIXK", "1"),
+            voi_routing=os.environ.get("NTLLM_VOI_ROUTING", "raw"),
+            kimi_k2_fb=os.environ.get("NTLLM_KIMI_K2_FALLBACK", "0"),
+            glm_pb37_fb=os.environ.get("NTLLM_GLM_PB37_FALLBACK", "0"))
     except Exception as exc:
         log("fast_commit", asset_probe_err=repr(exc)[:140])
     try:
@@ -8500,9 +8965,10 @@ def main(argv=None) -> None:
     resid_pairs: list[dict] = []
     embed_entries: list[dict] = []
     embed_resid_on = os.environ.get("NTLLM_STAGE3C_EMBED_RESID", "0").strip() == "1"
+    lda_resid_on = bool(_lda_source_tokens())
     oof_d, test_d, run6a_lp, dual_d = stage2_readers(
         test_path, train_ids, test_ids, resid_sink=resid_pairs,
-        embed_sink=(embed_entries if embed_resid_on else None))
+        embed_sink=(embed_entries if (embed_resid_on or lda_resid_on) else None))
     oof_lp, test_lp = stage3_simplex(F, oof_d, test_d, run6a_lp, y, prompts, test_ids)
     try:
         oof_lp, test_lp = stage3c_q38r4_residual(

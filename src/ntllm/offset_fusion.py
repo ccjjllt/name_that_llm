@@ -1592,7 +1592,7 @@ def _multi_R(Xstack, Ustack, scales, active, gamma):
     return D
 
 
-def _multi_core(A, Xstack, Ustack, codes, w, G, tau):
+def _multi_core(A, Xstack, Ustack, codes, w, G, tau, penalty_k_override=None):
     n, C = A.shape
     M, K = Xstack.shape[0], Ustack.shape[0]
     G = max(1, int(G))
@@ -1603,6 +1603,12 @@ def _multi_core(A, Xstack, Ustack, codes, w, G, tau):
         scales = np.sqrt(np.maximum(norms @ w, 0.0) / (C * float(w.sum())))
     active = scales > 1e-12
     n_active = int(active.sum())
+    if penalty_k_override is None:
+        k_pen = float(n_active)
+    else:
+        k_pen = float(penalty_k_override)
+        if not np.isfinite(k_pen) or k_pen < 0.0:
+            raise ValueError("penalty_k_override must be finite and >= 0")
     D = _multi_scaled_D(Ustack, scales, active)
     p = np.exp(log_softmax(A, axis=1))
     B_cond = 1.0
@@ -1675,13 +1681,13 @@ def _multi_core(A, Xstack, Ustack, codes, w, G, tau):
         lp = log_softmax(Z, axis=1)
         loss = float(-np.sum(wn * lp[rows, codes])
                      + tau * float(np.sum(beta))
-                     + (n_active / (2.0 * G)) * float(np.sum(beta ** 2)))
+                     + (k_pen / (2.0 * G)) * float(np.sum(beta ** 2)))
         if not K:
             return loss, np.empty(0, dtype=np.float64)
         q = np.exp(lp)
         q[rows, codes] -= 1.0
         grad = np.einsum("nck,nc->k", R, q * wn[:, None]) \
-            + tau + (n_active / G) * beta
+            + tau + (k_pen / G) * beta
         return loss, np.asarray(grad, dtype=np.float64)
 
     beta = np.zeros(K, dtype=np.float64)
@@ -1704,6 +1710,7 @@ def _multi_core(A, Xstack, Ustack, codes, w, G, tau):
         lp_after = log_softmax(A, axis=1)
     return {"beta": beta, "gamma": gamma, "scales": scales,
             "active": active, "n_prompts": int(G), "n_active": n_active,
+            "k_pen": float(k_pen),
             "loss": float(loss), "oof_lp": lp_after, "R": R,
             "orth_err": float(orth_err), "B_cond": float(B_cond),
             "H_R_cond": float(H_R_cond), "H_R_erank": float(H_R_erank)}
@@ -1713,7 +1720,9 @@ def _multi_public_fit(core):
     return {"beta": core["beta"], "gamma": core["gamma"],
             "scales": core["scales"], "active": core["active"],
             "n_prompts": int(core["n_prompts"]),
-            "n_active": int(core["n_active"]), "loss": float(core["loss"]),
+            "n_active": int(core["n_active"]),
+            "k_pen": float(core.get("k_pen", core["n_active"])),
+            "loss": float(core["loss"]),
             "oof_lp": core["oof_lp"], "B_cond": float(core["B_cond"]),
             "H_R_cond": float(core["H_R_cond"]),
             "H_R_erank": float(core["H_R_erank"])}
@@ -1726,7 +1735,8 @@ def _multi_mean_nll(lp, codes, w):
 
 def fit_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, y,
                                          prompts=None, tau=0.0, n_splits=5,
-                                         groups=None):
+                                         groups=None,
+                                         penalty_k_override=None):
     """Joint Fisher-orthogonal Stage-2 residual for K deltas.
 
     ``base_lp`` is ``[N, C]`` frozen OOS log-probs ``A``; ``oos_list`` is a
@@ -1773,7 +1783,8 @@ def fit_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, y,
         raise ValueError("tau must be finite")
     G = _orth_n_prompts(prompts, n)
     core = _multi_core(A, Xstack, Ustack, codes,
-                       _balanced_weights(codes, C, True), G, tau_f)
+                       _balanced_weights(codes, C, True), G, tau_f,
+                       penalty_k_override=penalty_k_override)
     return _multi_public_fit(core)
 
 
@@ -1803,7 +1814,8 @@ def apply_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, fit):
 
 def crossfit_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, y,
                                               prompts=None, tau=0.0,
-                                              n_splits=5, groups=None):
+                                              n_splits=5, groups=None,
+                                              penalty_k_override=None):
     """Strict prompt-grouped cross-fitting of the multi-model residual.
 
     Scales, gamma and beta are refitted inside each fold-train and applied
@@ -1827,7 +1839,8 @@ def crossfit_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, y,
         raise ValueError("tau must be finite")
     w = _balanced_weights(codes, C, True)
     G = _orth_n_prompts(prompts, n)
-    full = _multi_core(A, Xstack, Ustack, codes, w, G, tau_f)
+    full = _multi_core(A, Xstack, Ustack, codes, w, G, tau_f,
+                       penalty_k_override=penalty_k_override)
     base_nll = _multi_mean_nll(log_softmax(A, axis=1), codes, w)
     folds = _group_folds(prompts, n, int(n_splits)) if prompts is not None else []
     if not folds:
@@ -1846,7 +1859,8 @@ def crossfit_multi_orthogonal_stage2_residual(base_lp, oos_list, deltas_raw, y,
         G_tr = _orth_n_prompts(prompts_arr[train_idx], train_idx.size)
         core_tr = _multi_core(A[train_idx], Xstack[:, train_idx, :],
                               Ustack[:, train_idx, :], codes[train_idx],
-                              w_tr, G_tr, tau_f)
+                              w_tr, G_tr, tau_f,
+                              penalty_k_override=penalty_k_override)
         if Ustack.shape[0]:
             R_te = _multi_R(Xstack[:, test_idx, :], Ustack[:, test_idx, :],
                             core_tr["scales"], core_tr["active"],
