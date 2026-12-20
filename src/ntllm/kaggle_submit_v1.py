@@ -191,6 +191,7 @@ def ntllm_imports() -> dict:
         fit_hierarchical_cnn_gbw, fit_offset_stage, fit_simplex_global_temp,
         apply_orthogonal_stage2_residual, crossfit_orthogonal_stage2_residual,
         fit_orthogonal_stage2_residual,
+        fit_multi_orthogonal_stage2_residual,
         crossfit_multi_orthogonal_stage2_residual,
         apply_multi_orthogonal_stage2_residual,
         fit_joint_family_experts,
@@ -376,6 +377,79 @@ def _align_dual_scores(path: Path | None, target_ids: list[str]):
     lp = _permute18(lp_arr, ids, cols, target_ids) if lp_arr is not None else None
     sg = _permute18(sg_arr, ids, cols, target_ids) if sg_arr is not None else None
     return lp, sg
+
+def _align_embeds(path: Path | None, target_ids: list[str],
+                  key: str = "embeds") -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Read 2D float64 embeddings from .npz, aligned strictly by ids to target_ids.
+
+    Tries ``allow_pickle=False`` first and falls back to ``allow_pickle=True``
+    only for legacy object-dtype ``ids`` arrays (e.g. ``oof_mb_s1.npz``).
+    Missing, non-finite, or zero-norm (<= 1e-6, e.g. deadline-unscored) rows
+    get ``finite_mask[i] = False`` and zero vectors without crashing.
+    """
+    if path is None or not Path(path).is_file():
+        return None, None
+    p = Path(path)
+
+    def _read(allow_pickle: bool):
+        with np.load(p, allow_pickle=allow_pickle) as z:
+            ek = key if key in z.files else (
+                "embeds" if "embeds" in z.files else (
+                    "emb_fp16" if "emb_fp16" in z.files else None))
+            if ek is None:
+                return None, None
+            arr = np.asarray(z[ek], dtype=np.float64)
+            ids = [str(x) for x in z["ids"].tolist()] if "ids" in z.files else None
+            return arr, ids
+
+    try:
+        try:
+            arr, ids = _read(False)
+        except ValueError:
+            arr, ids = _read(True)
+    except Exception as exc:
+        log("align-embeds", file=p.name, err=repr(exc)[:120])
+        return None, None
+    if arr is None or arr.ndim != 2 or int(arr.shape[1]) <= 0:
+        return None, None
+    n_tgt = len(target_ids)
+    dim = int(arr.shape[1])
+    E = np.zeros((n_tgt, dim), dtype=np.float64)
+    ok = np.zeros(n_tgt, dtype=bool)
+    if ids is None:
+        if int(arr.shape[0]) != n_tgt:
+            return None, None
+        fin = np.isfinite(arr).all(axis=1)
+        norms = np.zeros(n_tgt, dtype=np.float64)
+        if fin.any():
+            norms[fin] = np.linalg.norm(arr[fin], axis=1)
+        good = fin & (norms > 1e-6)
+        if good.any():
+            E[good] = arr[good]
+            ok[good] = True
+        return E, ok
+    if len(ids) != int(arr.shape[0]):
+        return None, None
+    pos = {tid: i for i, tid in enumerate(ids)}
+    hit_t: list[int] = []
+    hit_s: list[int] = []
+    for j, tid in enumerate(target_ids):
+        idx = pos.get(str(tid))
+        if idx is not None:
+            hit_t.append(j)
+            hit_s.append(idx)
+    if hit_t:
+        sub = arr[np.asarray(hit_s, dtype=np.int64)]
+        fin = np.isfinite(sub).all(axis=1)
+        norms = np.zeros(sub.shape[0], dtype=np.float64)
+        if fin.any():
+            norms[fin] = np.linalg.norm(sub[fin], axis=1)
+        good = fin & (norms > 1e-6)
+        if good.any():
+            t_arr = np.asarray(hit_t, dtype=np.int64)[good]
+            E[t_arr] = sub[good]
+            ok[t_arr] = True
+    return E, ok
 
 def _lse(a: np.ndarray, axis: int = 1) -> np.ndarray:
     a = np.asarray(a, dtype=np.float64)
@@ -1993,19 +2067,321 @@ def _npz_test_lp(path: Path | None, target_ids: list[str]) -> np.ndarray | None:
     return _permute18(arr, ids, cols, target_ids)
 
 
+def _embed_source_tokens() -> list[str]:
+    raw = os.environ.get("NTLLM_STAGE3C_EMBED_SOURCES", "gemma4")
+    return [t.strip().lower() for t in str(raw).split(",") if t.strip()]
+
+
+def _embed_source_matches(name: str, tokens: Sequence[str]) -> bool:
+    if not tokens:
+        return False
+    if any(t in ("*", "all") for t in tokens):
+        return True
+    nl = str(name).lower()
+    return any(t in nl for t in tokens)
+
+
+def _emb_group_folds(prompts, n: int, n_splits: int = 5):
+    if prompts is None:
+        return []
+    arr = np.asarray(prompts).ravel()
+    n_u = int(np.unique(arr).size)
+    if arr.size != n or n_u < 2:
+        return []
+    from sklearn.model_selection import GroupKFold
+    k = int(min(int(n_splits), n_u))
+    return list(GroupKFold(n_splits=k).split(np.zeros(n), np.zeros(n), arr))
+
+
+def _build_nested_stage_a_folds(F, oof_d: dict[str, np.ndarray], y, prompts,
+                                lam_alpha: float = LAM_ALPHA) -> list[dict]:
+    """Precompute strict Outer-5 x Inner-4 x Inner-3 Stage-A offsets once."""
+    N = int(len(y))
+    folds5 = _emb_group_folds(prompts, N, n_splits=5)
+    if not folds5:
+        return []
+    prompts_arr = np.asarray(prompts).ravel()
+    y_arr = np.asarray(y, dtype=np.int64).ravel()
+    out: list[dict] = []
+    for fi, (tr5, va5) in enumerate(folds5):
+        tr5 = np.asarray(tr5, dtype=np.int64)
+        va5 = np.asarray(va5, dtype=np.int64)
+        sa_tr5 = {k: v[tr5] for k, v in oof_d.items()}
+        sa_va5 = {k: v[va5] for k, v in oof_d.items()}
+        n_in4 = min(4, int(np.unique(prompts_arr[tr5]).size))
+        a5, t5, A_tr5_oof = F["fit_simplex_global_temp"](
+            sa_tr5, y_arr[tr5], prompts_arr[tr5],
+            lam_alpha=lam_alpha, n_splits=max(2, n_in4))
+        A_va5 = F["apply_simplex_global_temp"](sa_va5, a5, t5)
+        inner4: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for tr4, va4 in _emb_group_folds(prompts_arr[tr5], len(tr5), n_splits=4):
+            tr4 = np.asarray(tr4, dtype=np.int64)
+            va4 = np.asarray(va4, dtype=np.int64)
+            idx_tr4 = tr5[tr4]
+            sa_tr4 = {k: v[idx_tr4] for k, v in oof_d.items()}
+            n_in3 = min(3, int(np.unique(prompts_arr[idx_tr4]).size))
+            _, _, A_tr4_oof = F["fit_simplex_global_temp"](
+                sa_tr4, y_arr[idx_tr4], prompts_arr[idx_tr4],
+                lam_alpha=lam_alpha, n_splits=max(2, n_in3))
+            inner4.append((tr4, va4, A_tr4_oof))
+        out.append({
+            "fold": fi, "tr5": tr5, "va5": va5,
+            "A_tr5_oof": A_tr5_oof, "A_va5": A_va5, "inner4": inner4,
+        })
+    return out
+
+
+def _prep_centered_l2_blocks(blocks_tr: Sequence[np.ndarray],
+                             blocks_ev: Sequence[np.ndarray],
+                             tr_ok_list: Sequence[np.ndarray] | None = None,
+                             ev_ok_list: Sequence[np.ndarray] | None = None
+                             ) -> tuple[np.ndarray, np.ndarray]:
+    """Fold-mean center strictly on valid train rows, L2-normalize, concat with 1/sqrt(M)."""
+    M = len(blocks_tr)
+    inv_sqrt_m = 1.0 / np.sqrt(float(M))
+    Xtr_list: list[np.ndarray] = []
+    Xev_list: list[np.ndarray] = []
+    for mi, (h_tr, h_ev) in enumerate(zip(blocks_tr, blocks_ev)):
+        h_tr = np.asarray(h_tr, dtype=np.float64)
+        h_ev = np.asarray(h_ev, dtype=np.float64)
+        ok_tr = (np.ones(h_tr.shape[0], dtype=bool)
+                 if tr_ok_list is None else np.asarray(tr_ok_list[mi], dtype=bool).ravel())
+        ok_ev = (np.ones(h_ev.shape[0], dtype=bool)
+                 if ev_ok_list is None else np.asarray(ev_ok_list[mi], dtype=bool).ravel())
+        c_tr = np.zeros_like(h_tr, dtype=np.float64)
+        c_ev = np.zeros_like(h_ev, dtype=np.float64)
+        if ok_tr.any():
+            mu = h_tr[ok_tr].mean(axis=0, keepdims=True)
+            sub_tr = h_tr[ok_tr] - mu
+            sub_tr /= np.maximum(np.linalg.norm(sub_tr, axis=1, keepdims=True), 1e-8)
+            c_tr[ok_tr] = sub_tr * inv_sqrt_m
+            if ok_ev.any():
+                sub_ev = h_ev[ok_ev] - mu
+                sub_ev /= np.maximum(np.linalg.norm(sub_ev, axis=1, keepdims=True), 1e-8)
+                c_ev[ok_ev] = sub_ev * inv_sqrt_m
+        Xtr_list.append(c_tr)
+        Xev_list.append(c_ev)
+    return (Xtr_list[0] if M == 1 else np.hstack(Xtr_list),
+            Xev_list[0] if M == 1 else np.hstack(Xev_list))
+
+
+def _fit_emb_offset_W(X_tr: np.ndarray, A_tr: np.ndarray, y_tr: np.ndarray,
+                      lam_w: float = 1.0,
+                      row_mask: np.ndarray | None = None) -> np.ndarray:
+    """Zero-intercept L-BFGS-B: min_W sum_i w_i CE(A_i + X_i W, y_i) + 0.5*lam_w*||W||_F^2."""
+    from scipy.optimize import minimize
+    from scipy.special import log_softmax as _sp_lsm
+
+    X = np.asarray(X_tr, dtype=np.float64)
+    A = np.asarray(A_tr, dtype=np.float64)
+    codes = np.asarray(y_tr, dtype=np.int64).ravel()
+    if row_mask is not None:
+        m = np.asarray(row_mask, dtype=bool).ravel()
+        X, A, codes = X[m], A[m], codes[m]
+    n_tr, D = X.shape
+    n_cls = int(A.shape[1])
+    if n_tr == 0 or D == 0:
+        return np.zeros((D, n_cls), dtype=np.float64)
+    counts = np.bincount(codes, minlength=n_cls).astype(np.float64)
+    present = int((counts > 0).sum())
+    if present == 0:
+        return np.zeros((D, n_cls), dtype=np.float64)
+    w = n_tr / (present * counts[codes])
+    rows = np.arange(n_tr)
+    lam_f = float(lam_w)
+
+    def _fg(w_flat: np.ndarray) -> tuple[float, np.ndarray]:
+        W = w_flat.reshape(D, n_cls)
+        Z = A + X @ W
+        lp = _sp_lsm(Z, axis=1)
+        loss = float(-np.sum(w * lp[rows, codes]) + 0.5 * lam_f * np.sum(W * W))
+        q = np.exp(lp)
+        q[rows, codes] -= 1.0
+        q *= w[:, None]
+        G = X.T @ q + lam_f * W
+        return loss, G.ravel()
+
+    res = minimize(
+        _fg, np.zeros(D * n_cls, dtype=np.float64),
+        jac=True, method="L-BFGS-B",
+        options={"maxiter": 300, "ftol": 1e-12},
+    )
+    W = np.asarray(res.x, dtype=np.float64).reshape(D, n_cls)
+    if not np.isfinite(W).all():
+        raise RuntimeError(f"Non-finite W from L-BFGS-B: {res.message}")
+    return W
+
+
+def _fit_nested_embed_offset_probe(F, oof_d, y, prompts, tr_emb, te_emb, te_ok,
+                                   lam_w: float = 1.0, *,
+                                   oof_lp: np.ndarray | None = None,
+                                   nested_sa: list[dict] | None = None,
+                                   tr_ok=None) -> dict:
+    """Strict Outer-5 x Inner-4 x Inner-3 leak-free embedding offset probe.
+
+    Matches ``run_v55_embed_fisher.py`` & Codex P0 bit-for-bit:
+      - Outer fold k fits ``W_k`` on ``tr_k`` using inner-4 Stage-A OOF ``A_tr_k``
+        and fold-``tr_k`` mean-centered L2-normalized embeddings, scoring
+        ``Z_oof[va_k] = X_va_k @ W_k``.
+      - Inner-4 x Inner-3 produces strictly leak-free ``Z_tr_k`` inside ``tr_k``
+        so Stage-3c Fisher-orthogonal fitting on ``tr_k`` never sees ``va_k``.
+      - Full-train deploy fits ``W_full`` on all rows with 5-fold Stage-A
+        ``oof_lp`` as offset, scoring ``Z_test[te_ok] = X_test[te_ok] @ W_full``
+        and strictly zeroing ``Z_test[~te_ok] = 0.0``.
+    Accepts either single arrays ``(tr_emb, te_emb, te_ok)`` or sequences of
+    blocks (for ``concat`` mode with ``1/sqrt(M)`` L2-norm concatenation).
+    """
+    if isinstance(tr_emb, (list, tuple)):
+        tr_blocks = [np.asarray(b, dtype=np.float64) for b in tr_emb]
+        te_blocks = [np.asarray(b, dtype=np.float64) for b in te_emb]
+        te_ok_raw = list(te_ok)
+    else:
+        tr_blocks = [np.asarray(tr_emb, dtype=np.float64)]
+        te_blocks = [np.asarray(te_emb, dtype=np.float64)]
+        te_ok_raw = [te_ok]
+    if tr_ok is None:
+        tr_ok_list = [
+            np.isfinite(b).all(axis=1)
+            & (np.linalg.norm(np.where(np.isfinite(b), b, 0.0), axis=1) > 1e-6)
+            for b in tr_blocks
+        ]
+    elif isinstance(tr_ok, (list, tuple)) and len(tr_ok) == len(tr_blocks) \
+            and not isinstance(tr_ok[0], (bool, np.bool_)):
+        tr_ok_list = [
+            np.asarray(m, dtype=bool).ravel() & np.isfinite(b).all(axis=1)
+            for m, b in zip(tr_ok, tr_blocks)
+        ]
+    else:
+        m0 = np.asarray(tr_ok, dtype=bool).ravel()
+        tr_ok_list = [m0 & np.isfinite(b).all(axis=1) for b in tr_blocks]
+    te_ok_list = [
+        (np.isfinite(b).all(axis=1)
+         & (np.linalg.norm(np.where(np.isfinite(b), b, 0.0), axis=1) > 1e-6))
+        if m is None else (np.asarray(m, dtype=bool).ravel() & np.isfinite(b).all(axis=1))
+        for m, b in zip(te_ok_raw, te_blocks)
+    ]
+    tr_ok_joint = np.logical_and.reduce(tr_ok_list)
+    te_ok_joint = np.logical_and.reduce(te_ok_list)
+
+    y_arr = np.asarray(y, dtype=np.int64).ravel()
+    N = int(y_arr.size)
+    N_te = int(te_blocks[0].shape[0])
+    if nested_sa is None:
+        nested_sa = _build_nested_stage_a_folds(F, oof_d, y_arr, prompts, lam_alpha=LAM_ALPHA)
+    if oof_lp is None:
+        if nested_sa:
+            oof_lp = np.zeros((N, C), dtype=np.float64)
+            for f_info in nested_sa:
+                oof_lp[f_info["va5"]] = f_info["A_va5"]
+        else:
+            _, _, oof_lp = F["fit_simplex_global_temp"](
+                oof_d, y_arr, prompts, lam_alpha=LAM_ALPHA)
+    base_full_oof = np.asarray(oof_lp, dtype=np.float64)
+
+    Z_oof = np.zeros((N, C), dtype=np.float64)
+    fold_z: list[tuple[np.ndarray, np.ndarray]] = []
+    for f_info in nested_sa:
+        tr5 = f_info["tr5"]
+        va5 = f_info["va5"]
+        A_tr5_oof = f_info["A_tr5_oof"]
+        tr5_ok_l = [m[tr5] for m in tr_ok_list]
+        va5_ok_l = [m[va5] for m in tr_ok_list]
+        tr5_ok_j = tr_ok_joint[tr5]
+        va5_ok_j = tr_ok_joint[va5]
+        X_tr5, X_va5 = _prep_centered_l2_blocks(
+            [b[tr5] for b in tr_blocks], [b[va5] for b in tr_blocks],
+            tr_ok_list=tr5_ok_l, ev_ok_list=va5_ok_l)
+        W5 = _fit_emb_offset_W(X_tr5, A_tr5_oof, y_arr[tr5], lam_w=lam_w, row_mask=tr5_ok_j)
+        Z_va5 = np.zeros((len(va5), C), dtype=np.float64)
+        if va5_ok_j.any():
+            Z_va5[va5_ok_j] = X_va5[va5_ok_j] @ W5
+        Z_oof[va5] = Z_va5
+
+        Z_tr5 = np.zeros((len(tr5), C), dtype=np.float64)
+        for tr4, va4, A_tr4_oof in f_info["inner4"]:
+            idx_tr4 = tr5[tr4]
+            idx_va4 = tr5[va4]
+            tr4_ok_l = [m[idx_tr4] for m in tr_ok_list]
+            va4_ok_l = [m[idx_va4] for m in tr_ok_list]
+            tr4_ok_j = tr_ok_joint[idx_tr4]
+            va4_ok_j = tr_ok_joint[idx_va4]
+            X_tr4, X_va4 = _prep_centered_l2_blocks(
+                [b[idx_tr4] for b in tr_blocks], [b[idx_va4] for b in tr_blocks],
+                tr_ok_list=tr4_ok_l, ev_ok_list=va4_ok_l)
+            W4 = _fit_emb_offset_W(X_tr4, A_tr4_oof, y_arr[idx_tr4], lam_w=lam_w, row_mask=tr4_ok_j)
+            if va4_ok_j.any():
+                Z_tr5[va4[va4_ok_j]] = X_va4[va4_ok_j] @ W4
+        fold_z.append((Z_tr5, Z_va5))
+
+    Z_test = np.zeros((N_te, C), dtype=np.float64)
+    if tr_ok_joint.any() and te_ok_joint.any():
+        X_full, X_te_ok = _prep_centered_l2_blocks(
+            tr_blocks, [b[te_ok_joint] for b in te_blocks],
+            tr_ok_list=tr_ok_list,
+            ev_ok_list=[np.ones(int(te_ok_joint.sum()), dtype=bool) for _ in te_blocks])
+        W_full = _fit_emb_offset_W(X_full, base_full_oof, y_arr, lam_w=lam_w, row_mask=tr_ok_joint)
+        Z_test[te_ok_joint] = X_te_ok @ W_full
+    Z_test[~te_ok_joint] = 0.0
+    return {
+        "Z_oof": Z_oof,
+        "Z_test": Z_test,
+        "fold_z": fold_z,
+        "te_ok": te_ok_joint,
+        "dim_total": int(sum(int(b.shape[1]) for b in tr_blocks)),
+        "te_ok_count": int(te_ok_joint.sum()),
+        "te_total": int(N_te),
+    }
+
+
+def _apply_multi_orth_masked(base_test: np.ndarray, x_test: Sequence[np.ndarray],
+                             deltas_test: Sequence[np.ndarray], fit: dict,
+                             ok_masks: Sequence[np.ndarray]) -> np.ndarray:
+    """Apply multi-orthogonal residual while strictly zeroing R[:, :, k] where ~ok_masks[k]."""
+    A = np.asarray(base_test, dtype=np.float64)
+    n, n_cls = A.shape
+    K = len(deltas_test)
+    if K == 0:
+        return to_logprobs(A)
+    beta = np.asarray(fit["beta"], dtype=np.float64).ravel()
+    gamma = np.asarray(fit["gamma"], dtype=np.float64)
+    scales = np.asarray(fit["scales"], dtype=np.float64).ravel()
+    active = np.asarray(fit["active"], dtype=bool).ravel()
+    Xtr = (np.stack([centered(np.asarray(x, dtype=np.float64)) for x in x_test], axis=2)
+           if x_test else np.empty((n, n_cls, 0), dtype=np.float64))
+    adj = np.zeros((n, n_cls), dtype=np.float64)
+    for k in range(K):
+        bk = float(beta[k])
+        if bk == 0.0 or not active[k] or float(scales[k]) <= 1e-12:
+            continue
+        ok_k = np.asarray(ok_masks[k], dtype=bool).ravel()
+        if not ok_k.any():
+            continue
+        uk = centered(np.asarray(deltas_test[k], dtype=np.float64))
+        rk = uk / float(scales[k])
+        if Xtr.shape[2] > 0:
+            rk = rk - Xtr @ gamma[:, k]
+        adj[ok_k] += bk * rk[ok_k]
+    return to_logprobs(A + adj)
+
+
 def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
-                           train_ids, test_ids, extra_pairs=None):
+                           train_ids, test_ids, extra_pairs=None,
+                           embed_entries=None):
     """Multi-model Fisher-orthogonal Stage-2 residual on the frozen simplex.
 
     Collects every available Stage-2-minus-Stage-1 pair: the q38r4 pair
     (when its test delta exists, exactly as before) plus any Dec-2026
-    NextGen ``full_best - stage15_best`` pairs supplied via ``extra_pairs``
-    by ``stage2_readers`` (only built under ``NTLLM_PREFER_OOS=1`` when
-    both checkpoints/OOF files exist; each pair is single_lp if available
-    else lp).  Uses the multi-model cross-fitted fitter whenever
-    available, falling back to the single-delta fitter on the first pair
-    for older packages.  Applied only on a strict cross-fitted
-    balanced-NLL gain with ``np.any(beta > 0)``.  Absence is a loud no-op.
+    NextGen/encoder ``full_best - stage1_best`` pairs supplied via
+    ``extra_pairs`` by ``stage2_readers`` (only built under
+    ``NTLLM_PREFER_OOS=1``).  When ``NTLLM_STAGE3C_EMBED_RESID=1`` and
+    pure Stage-1 embeddings are supplied via ``embed_entries`` (filtered by
+    ``NTLLM_STAGE3C_EMBED_SOURCES``, default ``"gemma4"``), also fits
+    strictly leak-free Outer-5 x Inner-4 x Inner-3 nested embedding offset
+    probes and fuses them jointly via Fisher-orthogonal Stage-3c.  Uses the
+    multi-model cross-fitted fitter whenever available, falling back to the
+    single-delta fitter on the first pair for older packages.  Applied only
+    on a strict cross-fitted balanced-NLL gain with ``np.any(beta > 0)``.
+    Absence is a loud no-op.
     """
     if oof_lp is None or test_lp is None:
         log("stage3c", status="skipped-no-base"); return oof_lp, test_lp
@@ -2071,14 +2447,159 @@ def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
                     pairs.append((label, d_oof, d_test))
                 except Exception as exc:
                     log("stage3c", status="extra-pair-failed", err=repr(exc)[:140])
-        if not pairs:
-            log("stage3c", status="skipped-no-pairs"); return oof_lp, test_lp
+
         names = [k for k in oof_d if k in test_d]
         x_oof = [centered(oof_d[k]) for k in names]
         x_test = [centered(test_d[k]) for k in names]
         base_oof = np.asarray(oof_lp, dtype=np.float64)
         base_test = np.asarray(test_lp, dtype=np.float64)
+
+        # Optional 0-GPU nested Fisher-orthogonal embedding offset residual
+        embed_resid_on = os.environ.get("NTLLM_STAGE3C_EMBED_RESID", "0").strip() == "1"
+        emb_pairs_info: list[tuple[str, np.ndarray, np.ndarray, list[tuple[np.ndarray, np.ndarray]], np.ndarray]] = []
+        nested_sa: list[dict] = []
+        emb_mode = "separate"
+        lam_w = 1.0
+        t_emb0 = time.time()
+        if embed_resid_on and embed_entries and names:
+            emb_tokens = _embed_source_tokens()
+            try:
+                lam_w = float(os.environ.get("NTLLM_STAGE3C_EMBED_LAM", "1.0") or "1.0")
+                if not np.isfinite(lam_w) or lam_w <= 0.0:
+                    raise ValueError(f"bad lam_w={lam_w}")
+            except Exception:
+                log("stage3c", status="embed-bad-lam-fallback-1.0")
+                lam_w = 1.0
+            emb_mode = (os.environ.get("NTLLM_STAGE3C_EMBED_MODE", "separate") or "separate").strip().lower()
+            if emb_mode not in ("separate", "concat"):
+                log("stage3c", status="embed-bad-mode-fallback-separate", mode=emb_mode)
+                emb_mode = "separate"
+            matched = []
+            for e in embed_entries:
+                if not isinstance(e, dict) or not _embed_source_matches(str(e.get("name", "")), emb_tokens):
+                    continue
+                try:
+                    tr_e = np.asarray(e["tr_emb"], dtype=np.float64)
+                    te_e = np.asarray(e["te_emb"], dtype=np.float64)
+                    if (tr_e.ndim == 2 and te_e.ndim == 2
+                            and int(tr_e.shape[0]) == int(base_oof.shape[0])
+                            and int(te_e.shape[0]) == int(base_test.shape[0])
+                            and int(tr_e.shape[1]) > 0
+                            and int(tr_e.shape[1]) == int(te_e.shape[1])):
+                        matched.append(e)
+                    else:
+                        log("stage3c", reader=str(e.get("name", "")),
+                            status="embed-skipped-bad-shape",
+                            tr_shape=tr_e.shape, te_shape=te_e.shape)
+                except Exception as exc:
+                    log("stage3c", reader=str(e.get("name", "")),
+                        status="embed-skipped-invalid", err=repr(exc)[:120])
+            if not matched:
+                log("stage3c", status="embed-no-match", sources=emb_tokens,
+                    available=[str(e.get("name", "")) for e in embed_entries if isinstance(e, dict)])
+            else:
+                sa_oof_d = {k: oof_d[k] for k in names}
+                nested_sa = _build_nested_stage_a_folds(F, sa_oof_d, y, prompts, lam_alpha=LAM_ALPHA)
+                if emb_mode == "concat":
+                    g_name = (str(matched[0]["name"]) if len(matched) == 1
+                              else "emb_concat_" + "_".join(
+                                  str(e["name"]).removeprefix("emb_") for e in matched))
+                    groups = [(g_name, matched)]
+                else:
+                    groups = [(str(e["name"]), [e]) for e in matched]
+                for g_name, g_entries in groups:
+                    try:
+                        tr_list = [e["tr_emb"] for e in g_entries]
+                        te_list = [e["te_emb"] for e in g_entries]
+                        te_ok_list = [e.get("te_ok") for e in g_entries]
+                        tr_ok_vals = [e.get("tr_ok") for e in g_entries]
+                        tr_ok_arg = (tr_ok_vals if all(v is not None for v in tr_ok_vals)
+                                     else None)
+                        if len(g_entries) == 1:
+                            probe = _fit_nested_embed_offset_probe(
+                                F, sa_oof_d, y, prompts,
+                                tr_list[0], te_list[0], te_ok_list[0],
+                                lam_w=lam_w, oof_lp=base_oof, nested_sa=nested_sa,
+                                tr_ok=(tr_ok_arg[0] if tr_ok_arg is not None else None))
+                        else:
+                            probe = _fit_nested_embed_offset_probe(
+                                F, sa_oof_d, y, prompts,
+                                tr_list, te_list, te_ok_list,
+                                lam_w=lam_w, oof_lp=base_oof, nested_sa=nested_sa,
+                                tr_ok=tr_ok_arg)
+                        z_oof = probe["Z_oof"]
+                        z_test = probe["Z_test"]
+                        te_ok_j = probe["te_ok"]
+                        if not np.isfinite(z_oof).all() or not np.isfinite(z_test).all():
+                            log("stage3c", reader=g_name, status="embed-skipped-nonfinite")
+                            continue
+                        d_oof_z, _ = _rms_centered_delta(z_oof, np.zeros_like(z_oof), scale=1.0)
+                        d_test_z, _ = _rms_centered_delta(z_test, np.zeros_like(z_test), scale=1.0)
+                        d_test_z[~te_ok_j] = 0.0
+                        emb_pairs_info.append((g_name, d_oof_z, d_test_z, probe["fold_z"], te_ok_j))
+                        log("stage3c", reader=g_name, status="embed-probe-ok",
+                            dim=probe["dim_total"], mode=emb_mode, lam=lam_w,
+                            te_ok=f"{probe['te_ok_count']}/{probe['te_total']}")
+                    except Exception as exc:
+                        log("stage3c", reader=g_name, status="embed-probe-failed",
+                            err=repr(exc)[:140])
+
+        if not pairs and not emb_pairs_info:
+            log("stage3c", status="skipped-no-pairs"); return oof_lp, test_lp
         before = _balanced_nll(base_oof, y)
+        if use_multi and emb_pairs_info and nested_sa and ("fit_multi_orthogonal_stage2_residual" in F):
+            all_names = [p[0] for p in pairs] + [e[0] for e in emb_pairs_info]
+            y_arr = np.asarray(y, dtype=np.int64).ravel()
+            prompts_arr = np.asarray(prompts).ravel()
+            oof_after = np.zeros_like(base_oof)
+            fold_betas: list[np.ndarray] = []
+            for fi, f_info in enumerate(nested_sa):
+                tr5 = f_info["tr5"]
+                va5 = f_info["va5"]
+                A_tr5 = f_info["A_tr5_oof"]
+                A_va5 = f_info["A_va5"]
+                d_tr = [d[tr5] for _, d, _ in pairs] + [e[3][fi][0] for e in emb_pairs_info]
+                d_va = [d[va5] for _, d, _ in pairs] + [e[3][fi][1] for e in emb_pairs_info]
+                fit_tr = F["fit_multi_orthogonal_stage2_residual"](
+                    A_tr5, [x[tr5] for x in x_oof], d_tr, y_arr[tr5], prompts=prompts_arr[tr5])
+                fold_betas.append(np.asarray(fit_tr["beta"], dtype=np.float64).ravel())
+                oof_after[va5] = F["apply_multi_orthogonal_stage2_residual"](
+                    A_va5, [x[va5] for x in x_oof], d_va, fit_tr)
+            oof_after = to_logprobs(oof_after)
+            d_full_oof = [d for _, d, _ in pairs] + [e[1] for e in emb_pairs_info]
+            d_full_test = [d for _, _, d in pairs] + [e[2] for e in emb_pairs_info]
+            full = F["fit_multi_orthogonal_stage2_residual"](
+                base_oof, x_oof, d_full_oof, y_arr, prompts=prompts_arr)
+            beta = np.asarray(full.get("beta", []), dtype=np.float64).ravel() \
+                if isinstance(full, dict) else np.empty(0)
+            after = _balanced_nll(oof_after, y)
+            if not np.any(beta > 0) or not np.isfinite(after) or after >= before - 1e-12:
+                log("stage3c", status="skipped-no-cv-gain",
+                    beta=[round(float(b), 4) for b in beta],
+                    pairs=all_names,
+                    nll_before=round(float(before), 6), nll_after=round(float(after), 6))
+                return oof_lp, test_lp
+            te_ok_masks = ([np.ones(len(test_ids), dtype=bool) for _ in pairs]
+                           + [e[4] for e in emb_pairs_info])
+            if all(bool(m.all()) for m in te_ok_masks):
+                cand = to_logprobs(F["apply_multi_orthogonal_stage2_residual"](
+                    base_test, x_test, d_full_test, full))
+            else:
+                cand = _apply_multi_orth_masked(
+                    base_test, x_test, d_full_test, full, te_ok_masks)
+            write_submission(test_ids, cand, "stage3c-multi-orth-embed")
+            fold_b_mean = (np.mean(np.stack(fold_betas, axis=0), axis=0)
+                           if fold_betas else beta)
+            log("stage3c", status="ok-multi-embed",
+                beta=[round(float(b), 4) for b in beta],
+                beta_cv=[round(float(b), 4) for b in fold_b_mean],
+                pairs=all_names,
+                embed_mode=emb_mode, embed_lam=round(lam_w, 4),
+                nll_before=round(float(before), 6), nll_after=round(float(after), 6),
+                readers=len(names), embed_s=round(time.time() - t_emb0, 2))
+            return oof_after, cand
+        if emb_pairs_info:
+            pairs.extend((e[0], e[1], e[2]) for e in emb_pairs_info)
         if use_multi:
             fit = F["crossfit_multi_orthogonal_stage2_residual"](
                 base_oof, x_oof, [d for _, d, _ in pairs], y, prompts)
@@ -2132,16 +2653,49 @@ def stage3c_q38r4_residual(F, oof_d, test_d, oof_lp, test_lp, y, prompts,
         return oof_lp, test_lp
 
 
-def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
+def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None, embed_sink=None):
     """Exact infer_lora{,5}/t6a readers + optional ModernBERT/Gemma-4.
 
     ``resid_sink`` (optional list) collects NextGen ``full - stage15``
     single-or-lp OOF/test pairs for the Stage-3c multi-model residual;
     populated only under ``NTLLM_PREFER_OOS=1`` when both checkpoints and
     both OOF files exist (both checkpoints scored in one base load).
+    ``embed_sink`` (optional list) collects pure Stage-1 embeddings from
+    NextGen/encoder readers (and opt-in Qwen3-Embedding-8B) for the
+    Stage-3c nested Fisher-orthogonal embedding residual.
     """
     SCRATCH.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
+
+    def _maybe_collect_embed(emb_name: str, tr_npz: Path, te_npz: Path, tag: str) -> None:
+        if embed_sink is None:
+            return
+        try:
+            tr_E, tr_ok = _align_embeds(tr_npz, train_ids)
+            if tr_E is None or tr_ok is None or not tr_ok.any():
+                return
+            te_E, te_ok = _align_embeds(te_npz, test_ids)
+            if te_E is None or te_ok is None or int(tr_E.shape[1]) != int(te_E.shape[1]):
+                return
+            if not tr_ok.all():
+                log("stage2", reader=tag, status="embed-partial-train",
+                    emb_name=emb_name, tr_ok=f"{int(tr_ok.sum())}/{len(tr_ok)}")
+            if not te_ok.any():
+                log("stage2", reader=tag, status="embed-skipped-no-valid-test",
+                    emb_name=emb_name)
+                return
+            embed_sink.append({
+                "name": emb_name,
+                "tr_emb": tr_E,
+                "tr_ok": tr_ok,
+                "te_emb": te_E,
+                "te_ok": te_ok,
+            })
+            log("stage2", reader=tag, status="embed-collected",
+                emb_name=emb_name, dim=int(tr_E.shape[1]),
+                te_ok=f"{int(te_ok.sum())}/{len(te_ok)}")
+        except Exception as exc:
+            log("stage2", reader=tag, status="embed-failed", err=repr(exc)[:140])
     # Zero-train-exposure lexical readers first: pure CPU (~seconds), so
     # they reach the Stage-A simplex even if heavy GPU readers budget out.
     try:
@@ -2367,11 +2921,14 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
             return align_scores(outd / "logits.npz", test_ids)
 
         if dual_enc:
+            s1_out = SCRATCH / f"enc_{key}_s1_out"
             s1_oof = align_scores(stagea_oof_p, train_ids)
-            s1_test = _enc_score(stagea_ckpt, SCRATCH / f"enc_{key}_s1_out") \
+            s1_test = _enc_score(stagea_ckpt, s1_out) \
                 if s1_oof is not None else None
             if s1_oof is not None and s1_test is not None:
                 oof_d[f"enc_{key}"], test_d[f"enc_{key}"] = s1_oof, s1_test
+                _maybe_collect_embed(
+                    f"emb_{key}", stagea_oof_p, s1_out / "logits.npz", f"enc_{key}")
             else:
                 log("stage2", reader=f"enc_{key}",
                     status="stage1-not-admitted-missing-oof-or-test")
@@ -2389,11 +2946,15 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
                     s1_oof=s1_oof is not None, s2_oof=s2_oof is not None,
                     s1_test=s1_test is not None, s2_test=s2_test is not None)
         else:
+            s1_out = SCRATCH / f"enc_{key}_out"
             oof = align_scores(stagea_oof_p, train_ids)
-            lp = _enc_score(stagea_ckpt, SCRATCH / f"enc_{key}_out") \
+            lp = _enc_score(stagea_ckpt, s1_out) \
                 if oof is not None else None
             if oof is not None and lp is not None:
                 oof_d[f"enc_{key}"], test_d[f"enc_{key}"] = oof, lp
+                if Path(stagea_oof_p).name == "oof_s1_oos.npz":
+                    _maybe_collect_embed(
+                        f"emb_{key}", stagea_oof_p, s1_out / "logits.npz", f"enc_{key}")
     # Zero-exposure public ModernBERT-large (lightningv08 document-modernbert-07nov,
     # 235k x 2 ep external-only; standard HF AutoModelForSequenceClassification).
     if has_time(180) and os.environ.get("NTLLM_SKIP_PUB_MB", "0") != "1":
@@ -2635,6 +3196,9 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
                 if is_group_mode:
                     log("stage2", reader=name,
                         status="no-single-lp-group-lp-to-stageA-no-dual-residual")
+            if (Path(oof_path).name in ("oof_s1_oos.npz", "oof_s15_oos.npz")
+                    and str(cfg_ng.get("mode", "single")) != "causal_group"):
+                _maybe_collect_embed(f"emb_{name}", oof_path, primary_out, name)
         if full_dir is not None and resid_sink is not None and lp is not None:
             try:
                 full_lp, full_single = _align_dual_scores(
@@ -2666,11 +3230,54 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None):
             except Exception as exc:
                 log("stage2", reader=name, status="resid-pair-failed",
                     err=repr(exc)[:140])
+    # Optional opt-in Stage-1 Qwen3-Embedding-8B (loaded only when explicitly selected by filter)
+    if embed_sink is not None and _embed_source_matches("emb_qwen3_emb", _embed_source_tokens()):
+        try:
+            e_test_p = SCRATCH / "qwen3_emb_test.npy"
+            off_e_p = find_file("off_qwen3_emb_fp16.npz")
+            if e_test_p.is_file() and off_e_p is not None:
+                emb_meta_p = SCRATCH / "qwen3_emb_test.meta.json"
+                meta_ok = True
+                if emb_meta_p.is_file():
+                    try:
+                        em = json.loads(emb_meta_p.read_text())
+                        meta_ok = (int(em.get("n", -1)) == len(test_ids)
+                                   and em.get("ids_sha256") == _ids_sha256(test_ids))
+                    except Exception:
+                        meta_ok = False
+                if meta_ok:
+                    tr_E, tr_ok = _align_embeds(off_e_p, train_ids, key="emb_fp16")
+                    te_raw = np.load(e_test_p).astype(np.float64)
+                    if (tr_E is not None and tr_ok is not None and tr_ok.all()
+                            and te_raw.ndim == 2
+                            and te_raw.shape == (len(test_ids), int(tr_E.shape[1]))):
+                        te_fin = np.isfinite(te_raw).all(axis=1)
+                        te_norms = np.zeros(len(test_ids), dtype=np.float64)
+                        if te_fin.any():
+                            te_norms[te_fin] = np.linalg.norm(te_raw[te_fin], axis=1)
+                        te_ok = te_fin & (te_norms > 1e-6)
+                        te_E = np.zeros_like(te_raw)
+                        if te_ok.any():
+                            te_E[te_ok] = te_raw[te_ok]
+                            embed_sink.append({
+                                "name": "emb_qwen3_emb",
+                                "tr_emb": tr_E,
+                                "tr_ok": tr_ok,
+                                "te_emb": te_E,
+                                "te_ok": te_ok,
+                            })
+                            log("stage2", reader="qwen3_emb", status="embed-collected",
+                                emb_name="emb_qwen3_emb", dim=int(tr_E.shape[1]),
+                                te_ok=f"{int(te_ok.sum())}/{len(te_ok)}")
+        except Exception as exc:
+            log("stage2", reader="qwen3_emb", status="embed-failed", err=repr(exc)[:140])
     include_t6a = os.environ.get("NTLLM_INCLUDE_T6A", "0") == "1"
     run6a_lp = run_t6a(test_csv, test_ids) if (include_t6a and has_time(120)) else None
     if not include_t6a:
         log("stage2", reader="t6a", status="skipped-t6a-disabled")
-    log("stage2", readers=sorted(test_d), dual=sorted(dual_d), t6a=run6a_lp is not None)
+    log("stage2", readers=sorted(test_d), dual=sorted(dual_d),
+        embeds=([str(e.get("name", "")) for e in embed_sink] if embed_sink is not None else []),
+        t6a=run6a_lp is not None)
     return oof_d, test_d, run6a_lp, dual_d
 
 def stage3_simplex(F, oof_d, test_d, run6a_lp, y, prompts, test_ids):
@@ -7891,13 +8498,16 @@ def main(argv=None) -> None:
         return
     groups_df = stage1_groups(test_path, test_ids) if has_time(120) else None
     resid_pairs: list[dict] = []
+    embed_entries: list[dict] = []
+    embed_resid_on = os.environ.get("NTLLM_STAGE3C_EMBED_RESID", "0").strip() == "1"
     oof_d, test_d, run6a_lp, dual_d = stage2_readers(
-        test_path, train_ids, test_ids, resid_sink=resid_pairs)
+        test_path, train_ids, test_ids, resid_sink=resid_pairs,
+        embed_sink=(embed_entries if embed_resid_on else None))
     oof_lp, test_lp = stage3_simplex(F, oof_d, test_d, run6a_lp, y, prompts, test_ids)
     try:
         oof_lp, test_lp = stage3c_q38r4_residual(
             F, oof_d, test_d, oof_lp, test_lp, y, prompts, train_ids, test_ids,
-            extra_pairs=resid_pairs)
+            extra_pairs=resid_pairs, embed_entries=embed_entries)
         oof_lp, test_lp = stage3b_group_gate(F, dual_d, y, prompts, test_ids, oof_lp, test_lp)
         oof_lp, test_lp = stage_glm_and_kimi(F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
         # Clean pre-ATLAS base for the joint Stage-6/5b fusion; Stage 6
