@@ -43,6 +43,8 @@ __all__ = [
     "fit_joint_family_experts",
     "apply_joint_family_experts",
     "crossfit_joint_family_experts",
+    "apply_xfam_atlas18",
+    "crossfit_xfam_atlas18",
 ]
 
 
@@ -2514,3 +2516,352 @@ def crossfit_binary_branch_offset(base_lp, expert_lp, y, prompts,
             "fold_betas": fold_betas,
             "oof_nll": _multi_mean_nll(oof_lp, codes, w_full),
             "base_nll": float(base_nll)}
+
+
+# ----------------------------------------------------------------------
+# v58: 1-DOF Uncentered Mass-Preserving Cross-Family ATLAS-18 Fusion
+# ----------------------------------------------------------------------
+def _xfam_fam_of_col(family_cols, C):
+    fam_of = np.arange(int(C), dtype=np.int64)
+    if isinstance(family_cols, dict):
+        items = list(family_cols.values())
+    else:
+        items = list(family_cols)
+    for fi, cols in enumerate(items):
+        for c in cols:
+            fam_of[int(c)] = int(fi)
+    return fam_of
+
+
+def _xfam_route_top2(base_logp, scores, fam_of_col, tau):
+    order = np.argsort(-base_logp, axis=1)
+    c1 = order[:, 0].astype(np.int64)
+    c2 = order[:, 1].astype(np.int64)
+    rows = np.arange(base_logp.shape[0])
+    margin = base_logp[rows, c1] - base_logp[rows, c2]
+    diff_fam = fam_of_col[c1] != fam_of_col[c2]
+    fin = np.isfinite(scores[rows, c1]) & np.isfinite(scores[rows, c2])
+    elig = diff_fam & fin & (margin < float(tau))
+    return elig, c1, c2, margin
+
+
+def _xfam_route_top3(base_logp, scores, fam_of_col, tau):
+    order = np.argsort(-base_logp, axis=1)
+    t3 = order[:, :3].astype(np.int64)
+    rows = np.arange(base_logp.shape[0])
+    margin = base_logp[rows, t3[:, 0]] - base_logp[rows, t3[:, 1]]
+    f0, f1, f2 = fam_of_col[t3[:, 0]], fam_of_col[t3[:, 1]], fam_of_col[t3[:, 2]]
+    spans_2plus = ~((f0 == f1) & (f1 == f2))
+    fin3 = np.isfinite(scores[rows[:, None], t3]).all(axis=1)
+    elig = spans_2plus & fin3 & (margin < float(tau))
+    return elig, t3, margin
+
+
+def _xfam_apply_top2(base_logp, scores, elig, c1, c2, s0, se, beta):
+    out = np.asarray(base_logp, dtype=np.float64).copy()
+    if float(beta) <= 0.0 or float(se) <= 1e-12 or not np.any(elig):
+        return out
+    idx = np.flatnonzero(elig)
+    a, b = c1[idx], c2[idx]
+    z1, z2 = out[idx, a], out[idx, b]
+    L12 = np.logaddexp(z1, z2)
+    ell0 = z1 - z2
+    s_diff = scores[idx, a] - scores[idx, b]
+    ell_new = ell0 + (float(beta) * float(s0) / float(se)) * s_diff
+    out[idx, a] = L12 - np.logaddexp(0.0, -ell_new)
+    out[idx, b] = L12 - np.logaddexp(0.0, ell_new)
+    return out
+
+
+def _xfam_fit_top2_fold(base_logp, scores, elig, c1, c2, codes, w, l2=5.0):
+    n_el = int(elig.sum())
+    if n_el < 5:
+        return {"beta": 0.0, "eff_b": 0.0, "s0": 0.0, "se": 0.0, "n_elig": n_el}
+    idx = np.flatnonzero(elig)
+    a, b = c1[idx], c2[idx]
+    ell0 = base_logp[idx, a] - base_logp[idx, b]
+    s_diff = scores[idx, a] - scores[idx, b]
+    w_el = w[idx]
+    s0 = float(np.sqrt(float(np.sum(w_el * (0.25 * ell0 * ell0))) / float(w_el.sum())))
+    se = float(np.sqrt(float(np.sum(w_el * (0.25 * s_diff * s_diff))) / float(w_el.sum())))
+    if se <= 1e-12 or s0 <= 1e-12:
+        return {"beta": 0.0, "eff_b": 0.0, "s0": s0, "se": se, "n_elig": n_el}
+    y_el = codes[idx]
+    in_pair = (y_el == a) | (y_el == b)
+    if int(in_pair.sum()) < 3:
+        return {"beta": 0.0, "eff_b": 0.0, "s0": s0, "se": se, "n_elig": n_el}
+    t_p = (y_el[in_pair] == a[in_pair]).astype(np.float64)
+    ell0_p = ell0[in_pair]
+    sd_p = (s0 / se) * s_diff[in_pair]
+    w_p = w_el[in_pair]
+    l2_f = float(l2)
+
+    def _obj_grad(x):
+        bv = float(x[0])
+        ell = ell0_p + bv * sd_p
+        loss = float(np.sum(w_p * (np.logaddexp(0.0, ell) - t_p * ell)) + l2_f * bv * bv)
+        grad = float(np.sum(w_p * (expit(ell) - t_p) * sd_p) + 2.0 * l2_f * bv)
+        return loss, np.array([grad], dtype=np.float64)
+
+    res = minimize(
+        _obj_grad, np.array([0.0], dtype=np.float64), jac=True,
+        method="L-BFGS-B", bounds=[(0.0, 10.0)], options={"maxiter": 200, "ftol": 1e-13},
+    )
+    beta = float(np.clip(res.x[0], 0.0, 10.0))
+    return {"beta": beta, "eff_b": float(beta * s0 / se), "s0": s0, "se": se, "n_elig": n_el}
+
+
+def _xfam_apply_top3(base_logp, scores, elig, t3_cols, fam_of_col, s0, se, beta,
+                     pure_xfam_odds=True):
+    out = np.asarray(base_logp, dtype=np.float64).copy()
+    if float(beta) <= 0.0 or float(se) <= 1e-12 or not np.any(elig):
+        return out
+    idx = np.flatnonzero(elig)
+    scale = float(beta) * float(s0) / float(se)
+    if not pure_xfam_odds:
+        cols = t3_cols[idx]
+        z3 = out[idx[:, None], cols]
+        s3 = scores[idx[:, None], cols]
+        L3 = logsumexp(z3, axis=1, keepdims=True)
+        u_e = s3 - s3.mean(axis=1, keepdims=True)
+        out[idx[:, None], cols] = L3 + log_softmax(z3 + scale * u_e, axis=1)
+        return out
+    for r in idx.tolist():
+        cols = t3_cols[r]
+        z3 = out[r, cols]
+        s3 = scores[r, cols]
+        L3 = float(logsumexp(z3))
+        fams = [int(fam_of_col[int(c)]) for c in cols]
+        if len(set(fams)) == 3:
+            u_e = s3 - s3.mean()
+            out[r, cols] = L3 + log_softmax(z3 + scale * u_e)
+        else:
+            if fams[0] == fams[1]:
+                dup_i, solo_i = [0, 1], 2
+            elif fams[0] == fams[2]:
+                dup_i, solo_i = [0, 2], 1
+            else:
+                dup_i, solo_i = [1, 2], 0
+            z_dup = z3[dup_i]
+            L_dup = float(logsumexp(z_dup))
+            w_dup = np.exp(z_dup - L_dup)
+            s_dup = float(np.dot(w_dup, s3[dup_i]))
+            s_solo = float(s3[solo_i])
+            ell_new = (L_dup - float(z3[solo_i])) + scale * (s_dup - s_solo)
+            L_dup_new = L3 - float(np.logaddexp(0.0, -ell_new))
+            L_solo_new = L3 - float(np.logaddexp(0.0, ell_new))
+            out[r, cols[dup_i[0]]] = (z_dup[0] - L_dup) + L_dup_new
+            out[r, cols[dup_i[1]]] = (z_dup[1] - L_dup) + L_dup_new
+            out[r, cols[solo_i]] = L_solo_new
+    return out
+
+
+def _xfam_fit_top3_fold(base_logp, scores, elig, t3_cols, codes, w, fam_of_col,
+                        pure_xfam_odds=True, l2=5.0):
+    n_el = int(elig.sum())
+    if n_el < 5:
+        return {"beta": 0.0, "eff_b": 0.0, "s0": 0.0, "se": 0.0, "n_elig": n_el}
+    idx = np.flatnonzero(elig)
+    w_el = w[idx]
+    if not pure_xfam_odds:
+        cols_e = t3_cols[idx]
+        z3_e = base_logp[idx[:, None], cols_e]
+        s3_e = scores[idx[:, None], cols_e]
+        u0_e = z3_e - z3_e.mean(axis=1, keepdims=True)
+        ue_e = s3_e - s3_e.mean(axis=1, keepdims=True)
+        sq0 = np.mean(u0_e * u0_e, axis=1)
+        sqe = np.mean(ue_e * ue_e, axis=1)
+    else:
+        sq0 = np.zeros(idx.size, dtype=np.float64)
+        sqe = np.zeros(idx.size, dtype=np.float64)
+        for ii, r in enumerate(idx.tolist()):
+            cols = t3_cols[r]
+            z3 = base_logp[r, cols]
+            s3 = scores[r, cols]
+            fams = [int(fam_of_col[int(c)]) for c in cols]
+            if len(set(fams)) == 3:
+                u0 = z3 - z3.mean()
+                ue = s3 - s3.mean()
+                sq0[ii] = float(np.mean(u0 * u0))
+                sqe[ii] = float(np.mean(ue * ue))
+            else:
+                if fams[0] == fams[1]:
+                    dup_i, solo_i = [0, 1], 2
+                elif fams[0] == fams[2]:
+                    dup_i, solo_i = [0, 2], 1
+                else:
+                    dup_i, solo_i = [1, 2], 0
+                z_dup = z3[dup_i]
+                L_dup = float(logsumexp(z_dup))
+                w_dup = np.exp(z_dup - L_dup)
+                s_dup = float(np.dot(w_dup, s3[dup_i]))
+                d0 = L_dup - float(z3[solo_i])
+                de = s_dup - float(s3[solo_i])
+                sq0[ii] = 0.25 * d0 * d0
+                sqe[ii] = 0.25 * de * de
+    s0 = float(np.sqrt(float(np.sum(w_el * sq0)) / float(w_el.sum())))
+    se = float(np.sqrt(float(np.sum(w_el * sqe)) / float(w_el.sum())))
+    if se <= 1e-12 or s0 <= 1e-12:
+        return {"beta": 0.0, "eff_b": 0.0, "s0": s0, "se": se, "n_elig": n_el}
+    ratio = s0 / se
+    tri_z3, tri_u3, tri_pos, tri_w = [], [], [], []
+    bin_ell0, bin_sd, bin_t, bin_w = [], [], [], []
+    for r in idx.tolist():
+        cols = t3_cols[r]
+        yr = int(codes[r])
+        pos = -1
+        for j in range(3):
+            if int(cols[j]) == yr:
+                pos = j
+                break
+        if pos < 0:
+            continue
+        z3 = base_logp[r, cols]
+        s3 = scores[r, cols]
+        wr = float(w[r])
+        fams = [int(fam_of_col[int(c)]) for c in cols]
+        if (not pure_xfam_odds) or len(set(fams)) == 3:
+            tri_z3.append(z3)
+            tri_u3.append(ratio * (s3 - s3.mean()))
+            tri_pos.append(pos)
+            tri_w.append(wr)
+        else:
+            if fams[0] == fams[1]:
+                dup_i, solo_i = [0, 1], 2
+            elif fams[0] == fams[2]:
+                dup_i, solo_i = [0, 2], 1
+            else:
+                dup_i, solo_i = [1, 2], 0
+            z_dup = z3[dup_i]
+            L_dup = float(logsumexp(z_dup))
+            w_dup = np.exp(z_dup - L_dup)
+            s_dup = float(np.dot(w_dup, s3[dup_i]))
+            bin_ell0.append(L_dup - float(z3[solo_i]))
+            bin_sd.append(ratio * (s_dup - float(s3[solo_i])))
+            bin_t.append(1.0 if pos in dup_i else 0.0)
+            bin_w.append(wr)
+    if len(tri_pos) + len(bin_t) < 3:
+        return {"beta": 0.0, "eff_b": 0.0, "s0": s0, "se": se, "n_elig": n_el}
+    has_tri = len(tri_pos) > 0
+    has_bin = len(bin_t) > 0
+    if has_tri:
+        Z3 = np.asarray(tri_z3, dtype=np.float64)
+        U3 = np.asarray(tri_u3, dtype=np.float64)
+        P3 = np.asarray(tri_pos, dtype=np.int64)
+        W3 = np.asarray(tri_w, dtype=np.float64)
+        R3 = np.arange(len(P3))
+    if has_bin:
+        E0 = np.asarray(bin_ell0, dtype=np.float64)
+        SD = np.asarray(bin_sd, dtype=np.float64)
+        TB = np.asarray(bin_t, dtype=np.float64)
+        WB = np.asarray(bin_w, dtype=np.float64)
+    l2_f = float(l2)
+
+    def _obj_grad(x):
+        bv = float(x[0])
+        loss = l2_f * bv * bv
+        grad = 2.0 * l2_f * bv
+        if has_tri:
+            lp = log_softmax(Z3 + bv * U3, axis=1)
+            q = np.exp(lp)
+            loss += float(-np.sum(W3 * lp[R3, P3]))
+            grad += float(np.sum(W3 * (np.sum(q * U3, axis=1) - U3[R3, P3])))
+        if has_bin:
+            ell = E0 + bv * SD
+            loss += float(np.sum(WB * (np.logaddexp(0.0, ell) - TB * ell)))
+            grad += float(np.sum(WB * (expit(ell) - TB) * SD))
+        return float(loss), np.array([float(grad)], dtype=np.float64)
+
+    res = minimize(
+        _obj_grad, np.array([0.0], dtype=np.float64), jac=True,
+        method="L-BFGS-B", bounds=[(0.0, 10.0)], options={"maxiter": 200, "ftol": 1e-13},
+    )
+    beta = float(np.clip(res.x[0], 0.0, 10.0))
+    return {"beta": beta, "eff_b": float(beta * ratio), "s0": s0, "se": se, "n_elig": n_el}
+
+
+def apply_xfam_atlas18(base_lp, scores, fit, family_cols):
+    """Apply a fitted 1-DOF uncentered cross-family ATLAS-18 update (v58)."""
+    base_logp = _joint_parse_base(base_lp)
+    S = np.asarray(scores, dtype=np.float64)
+    if S.shape != base_logp.shape:
+        raise ValueError(f"scores shape {S.shape} != base_lp {base_logp.shape}")
+    C = base_logp.shape[1]
+    fam_of_col = _xfam_fam_of_col(family_cols, C)
+    mode = str(fit.get("mode", "top3_purexf"))
+    tau = float(fit.get("tau", 2.5))
+    s0, se, beta = float(fit["s0"]), float(fit["se"]), float(fit["beta"])
+    if mode == "top2":
+        elig, c1, c2, _ = _xfam_route_top2(base_logp, S, fam_of_col, tau)
+        return _xfam_apply_top2(base_logp, S, elig, c1, c2, s0, se, beta)
+    if mode in ("top3_purexf", "top3_3cls"):
+        elig, t3, _ = _xfam_route_top3(base_logp, S, fam_of_col, tau)
+        return _xfam_apply_top3(base_logp, S, elig, t3, fam_of_col, s0, se, beta,
+                                pure_xfam_odds=(mode == "top3_purexf"))
+    raise ValueError(f"Unknown xfam mode: {mode!r}")
+
+
+def crossfit_xfam_atlas18(base_lp, scores, y, prompts, family_cols, *,
+                          mode="top3_purexf", tau=2.5, l2=5.0, n_splits=5,
+                          class_balanced=True):
+    """Strict 5-fold prompt-grouped 1-DOF uncentered cross-family ATLAS-18 fusion.
+
+    Supports ``mode="top3_purexf"`` (v58 primary lock: updates only cross-family
+    odds inside eligible top-3 while strictly preserving intra-family odds and
+    top-3 mass) and ``mode="top2"`` (budget-conservative pairwise fallback).
+    """
+    base_logp = _joint_parse_base(base_lp)
+    n, C = base_logp.shape
+    S = np.asarray(scores, dtype=np.float64)
+    if S.shape != (n, C):
+        raise ValueError(f"scores shape {S.shape} != base_lp {(n, C)}")
+    codes = _encode_y(y, C)
+    fam_of_col = _xfam_fam_of_col(family_cols, C)
+    w_full = _balanced_weights(codes, C, bool(class_balanced))
+    base_nll = _multi_mean_nll(base_logp, codes, w_full)
+
+    def _fit_one(blp, sc, cd, wv):
+        if mode == "top2":
+            el, c1, c2, _ = _xfam_route_top2(blp, sc, fam_of_col, tau)
+            return _xfam_fit_top2_fold(blp, sc, el, c1, c2, cd, wv, l2=l2)
+        if mode in ("top3_purexf", "top3_3cls"):
+            el, t3, _ = _xfam_route_top3(blp, sc, fam_of_col, tau)
+            return _xfam_fit_top3_fold(blp, sc, el, t3, cd, wv, fam_of_col,
+                                       pure_xfam_odds=(mode == "top3_purexf"), l2=l2)
+        raise ValueError(f"Unknown xfam mode: {mode!r}")
+
+    full = _fit_one(base_logp, S, codes, w_full)
+    full_fit = {
+        "mode": str(mode), "tau": float(tau), "l2": float(l2),
+        "beta": float(full["beta"]), "eff_b": float(full["eff_b"]),
+        "s0": float(full["s0"]), "se": float(full["se"]),
+        "n_elig": int(full["n_elig"]),
+    }
+    folds = _group_folds(prompts, n, int(n_splits)) if prompts is not None else []
+    if not folds:
+        oof_lp = apply_xfam_atlas18(base_logp, S, full_fit, family_cols)
+        return {
+            "oof_lp": oof_lp, "fit": full_fit,
+            "beta": float(full["beta"]), "eff_b": float(full["eff_b"]),
+            "fold_betas": [], "fold_eff_b": [],
+            "oof_nll": _multi_mean_nll(oof_lp, codes, w_full),
+            "base_nll": float(base_nll),
+        }
+    oof_lp = np.empty_like(base_logp)
+    fold_betas, fold_eff_b = [], []
+    for train_idx, test_idx in folds:
+        tr, te = np.asarray(train_idx, dtype=np.int64), np.asarray(test_idx, dtype=np.int64)
+        w_tr = _balanced_weights(codes[tr], C, bool(class_balanced))
+        core_tr = _fit_one(base_logp[tr], S[tr], codes[tr], w_tr)
+        fit_tr = dict(full_fit, beta=core_tr["beta"], eff_b=core_tr["eff_b"],
+                      s0=core_tr["s0"], se=core_tr["se"])
+        oof_lp[te] = apply_xfam_atlas18(base_logp[te], S[te], fit_tr, family_cols)
+        fold_betas.append(float(core_tr["beta"]))
+        fold_eff_b.append(float(core_tr["eff_b"]))
+    return {
+        "oof_lp": oof_lp, "fit": full_fit,
+        "beta": float(full["beta"]), "eff_b": float(full["eff_b"]),
+        "fold_betas": fold_betas, "fold_eff_b": fold_eff_b,
+        "oof_nll": _multi_mean_nll(oof_lp, codes, w_full),
+        "base_nll": float(base_nll),
+    }

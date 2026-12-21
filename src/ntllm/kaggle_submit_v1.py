@@ -202,6 +202,11 @@ def ntllm_imports() -> dict:
             crossfit_binary_branch_offset)
     except Exception:
         apply_binary_branch_offset = binary_branch_route_mask = crossfit_binary_branch_offset = None  # noqa: F841
+    try:
+        from ntllm.offset_fusion import (  # noqa: F401, E402
+            apply_xfam_atlas18, crossfit_xfam_atlas18)
+    except Exception:
+        apply_xfam_atlas18 = crossfit_xfam_atlas18 = None  # noqa: F841
     from ntllm.trajectory_reader import (  # noqa: E402
         build_pair_channels, load_glm_cols4_tsv_pair, load_reader,
         multiclass_channels_from_clm, predict_logprobs)
@@ -4317,6 +4322,9 @@ def _center_family_delta(delta: np.ndarray, counts: np.ndarray) -> np.ndarray:
 def _atlas14_include_gemini() -> bool:
     return os.environ.get("NTLLM_ATLAS14_GEMINI", "0") == "1"
 
+def _find_atl8_oof() -> Path | None:
+    return find_file("train_atl8_18col_oof.npz") or find_file("train_atl8_oof.npz")
+
 def _atlas_train_delta(train_ids, *, include_a8: bool = True,
                        include_a14: bool = True) -> np.ndarray | None:
     """Centered (N,18) train delta matching active ATLAS sub-experts and test routing."""
@@ -4326,13 +4334,13 @@ def _atlas_train_delta(train_ids, *, include_a8: bool = True,
         if _atlas14_include_gemini() else (("Claude", "claude"), ("GPT", "gpt"))
     specs = []
     if include_a8:
-        specs.append(("train_atl8_oof.npz", (("Claude", "claude"), ("GPT", "gpt"))))
+        specs.append(("__atl8__", (("Claude", "claude"), ("GPT", "gpt"))))
     if include_a14:
         specs.append(("train_atl14_oof.npz", a14_fams))
     if not specs:
         return None
     for fname, fam_pairs in specs:
-        path = find_file(fname)
+        path = _find_atl8_oof() if fname == "__atl8__" else find_file(fname)
         if path is None:
             continue
         try:
@@ -4374,11 +4382,11 @@ def _atlas_train_channels(train_ids) -> dict[str, np.ndarray]:
     a14_fams = (("Claude", "claude"), ("Gemini", "gemini"), ("GPT", "gpt")) \
         if inc_gem else (("Claude", "claude"), ("GPT", "gpt"))
     specs = (
-        ("a8_gc", "train_atl8_oof.npz", (("Claude", "claude"), ("GPT", "gpt"))),
+        ("a8_gc", "__atl8__", (("Claude", "claude"), ("GPT", "gpt"))),
         (a14_key, "train_atl14_oof.npz", a14_fams),
     )
     for ch_name, fname, fam_pairs in specs:
-        path = find_file(fname)
+        path = _find_atl8_oof() if fname == "__atl8__" else find_file(fname)
         if path is None:
             continue
         arr18 = np.full((len(train_ids), C), np.nan, dtype=np.float64)
@@ -4659,7 +4667,7 @@ def stage6_atlas(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, test_lp,
                 rows_g=len(rows_g), rows_c=len(rows_c), rows_m=len(rows_m))
             return oof_out, out
         # JSON fallback ONLY when no train_atl*_oof.npz is attached at all.
-        if find_file("train_atl8_oof.npz") is not None \
+        if _find_atl8_oof() is not None \
                 or find_file("train_atl14_oof.npz") is not None:
             log("stage6", status="skipped-unaligned-atlas-oof-no-json-fallback")
             return oof_lp, test_lp
@@ -7019,6 +7027,242 @@ def _apply_post_f2_len_temp(oof_lp, test_lp, train_texts, test_texts, y, prompts
         return oof_lp, test_lp
 
 
+def _load_atl8_18col_train(train_ids) -> np.ndarray | None:
+    """Load zero-exposure 18-col atl8_stage1 scores [N, 18] aligned to train_ids."""
+    path = find_file("train_atl8_18col_oof.npz")
+    if path is None:
+        return None
+    try:
+        with _load_npz(path) as z:
+            if "scores" not in z.files:
+                return None
+            scores = np.asarray(z["scores"], dtype=np.float64)
+            if scores.ndim != 2 or scores.shape[1] != C:
+                return None
+            if "ids" in z.files:
+                ids = [str(x) for x in z["ids"].tolist()]
+                pos = {v: i for i, v in enumerate(ids)}
+                if any(t not in pos for t in train_ids):
+                    return None
+                scores = scores[[pos[t] for t in train_ids]]
+            elif scores.shape[0] != len(train_ids):
+                return None
+            if not np.isfinite(scores).all():
+                return None
+            return scores
+    except Exception as exc:
+        log("stage6xf", status="train-oof-load-failed", err=repr(exc)[:140])
+        return None
+
+
+def _seed_atl8_test_cache(n_test: int) -> tuple[np.ndarray, int]:
+    """Seed [n_test, 18] NaN matrix with already-scored Stage-6 ATLAS-8B GPT/Claude cells."""
+    scores_test = np.full((n_test, C), np.nan, dtype=np.float64)
+    cache_specs = (
+        (SCRATCH / "atlas_rows_g.npy", SCRATCH / "atlas8_out_g.npy", FAM_ATLAS["GPT"]),
+        (SCRATCH / "atlas_rows_c.npy", SCRATCH / "atlas8_out_c.npy", FAM_ATLAS["Claude"]),
+    )
+    for r_path, out_path, cols in cache_specs:
+        if not (r_path.exists() and out_path.exists()):
+            continue
+        try:
+            rows = np.load(r_path).astype(np.int64).ravel()
+            arr = np.load(out_path).astype(np.float64)
+            if len(rows) == 0:
+                continue
+            if arr.shape == (len(rows), C):
+                block = arr[:, cols]
+            elif arr.shape == (len(rows), len(cols)):
+                block = arr
+            elif arr.shape == (len(cols), len(rows)):
+                block = arr.T
+            else:
+                continue
+            valid_r = (rows >= 0) & (rows < n_test)
+            for local_i, r_idx in enumerate(rows.tolist()):
+                if not valid_r[local_i]:
+                    continue
+                for j, col_c in enumerate(cols):
+                    v = float(block[local_i, j])
+                    if np.isfinite(v):
+                        scores_test[r_idx, int(col_c)] = v
+        except Exception as exc:
+            log("stage6xf", status="cache-seed-warn", file=out_path.name, err=repr(exc)[:100])
+    for col_c in range(C):
+        rp = SCRATCH / f"atlas8_xf_rows_c{col_c}.npy"
+        op = SCRATCH / f"atlas8_xf_out_c{col_c}.npy"
+        if not (rp.exists() and op.exists()):
+            continue
+        try:
+            rows = np.load(rp).astype(np.int64).ravel()
+            arr = np.load(op).astype(np.float64).reshape(-1)
+            if rows.size == arr.size and rows.size > 0:
+                ok = (rows >= 0) & (rows < n_test) & np.isfinite(arr)
+                if ok.any():
+                    scores_test[rows[ok], col_c] = arr[ok]
+        except Exception:
+            pass
+    return scores_test, int(np.isfinite(scores_test).sum())
+
+
+def stage6xf_atlas18_prekimi(F, test_csv, train_ids, test_ids, y, prompts,
+                             cur_oof, cur_test):
+    """v58: 1-DOF Uncentered Pre-Kimi Cross-Family ATLAS-18 Fusion (Post-6t, Pre-6k).
+
+    Uses zero-exposure 18-col ``atl8_stage1`` (reusing cached Stage-6 GPT/Claude
+    passes so ~50% of gross passes are free). Default mode ``top3_purexf``
+    (``tau=2.5, l2=5.0``) updates only cross-family odds inside eligible top-3
+    while strictly preserving intra-family odds and top-3 mass. Under tight
+    remaining GPU budget, cleanly degrades to ``top2`` (``XF_ALL18_T25_UNC_PREKIMI``)
+    before fitting so train OOF and test deploy match identically.
+    """
+    tag = "stage6xf"
+    if os.environ.get("NTLLM_STAGE6XF_ATLAS18", "0").strip() != "1":
+        log(tag, status="skipped-disabled"); return cur_oof, cur_test
+    if cur_oof is None or cur_test is None:
+        log(tag, status="skipped-no-base"); return cur_oof, cur_test
+    if not (callable(F.get("crossfit_xfam_atlas18")) and callable(F.get("apply_xfam_atlas18"))):
+        log(tag, status="skipped-missing-fitters"); return cur_oof, cur_test
+    if os.environ.get("NTLLM_SKIP_ATLAS8", "0") == "1":
+        log(tag, status="skipped-atlas8-disabled"); return cur_oof, cur_test
+    scores_tr = _load_atl8_18col_train(train_ids)
+    if scores_tr is None:
+        log(tag, status="skipped-no-18col-oof"); return cur_oof, cur_test
+    script = find_file("atlas_member2.py")
+    w8 = find_file("atl8_stage1.safetensors")
+    base8 = base_for(["8b-base"], ["qwen-3", "8b"], ["8b"])
+    if script is None or w8 is None or base8 is None:
+        log(tag, status="skipped-missing-assets", script=bool(script), w8=bool(w8), base8=bool(base8))
+        return cur_oof, cur_test
+    try:
+        req_mode = os.environ.get("NTLLM_STAGE6XF_MODE", "top3_purexf").strip().lower()
+        if req_mode not in ("top3_purexf", "top2"):
+            req_mode = "top3_purexf"
+        tau = float(os.environ.get("NTLLM_STAGE6XF_TAU", "2.5"))
+        l2 = float(os.environ.get("NTLLM_STAGE6XF_L2", "5.0"))
+        n_test = len(test_ids)
+        cur_test_lp = to_logprobs(np.asarray(cur_test, dtype=np.float64))
+        cur_oof_lp = to_logprobs(np.asarray(cur_oof, dtype=np.float64))
+
+        fam_of_col = np.arange(C, dtype=np.int64)
+        for fi, cols in enumerate(FAM_ALL.values()):
+            for c in cols:
+                fam_of_col[int(c)] = fi
+
+        scores_test, n_seed = _seed_atl8_test_cache(n_test)
+
+        def _needed_by_col(mode_name: str):
+            order = np.argsort(-cur_test_lp, axis=1)
+            rows_all = np.arange(n_test, dtype=np.int64)
+            margin = cur_test_lp[rows_all, order[:, 0]] - cur_test_lp[rows_all, order[:, 1]]
+            if mode_name == "top2":
+                c1, c2 = order[:, 0], order[:, 1]
+                elig = (fam_of_col[c1] != fam_of_col[c2]) & (margin < tau)
+                req_cols = order[:, :2]
+            else:
+                f0, f1, f2 = fam_of_col[order[:, 0]], fam_of_col[order[:, 1]], fam_of_col[order[:, 2]]
+                elig = (~((f0 == f1) & (f1 == f2))) & (margin < tau)
+                req_cols = order[:, :3]
+            by_col: dict[int, list[tuple[float, int]]] = {c: [] for c in range(C)}
+            n_gross = n_cached = 0
+            for r in np.flatnonzero(elig).tolist():
+                mr = float(margin[r])
+                for col_c in req_cols[r].tolist():
+                    n_gross += 1
+                    if np.isfinite(scores_test[r, col_c]):
+                        n_cached += 1
+                    else:
+                        by_col[int(col_c)].append((mr, int(r)))
+            col_rows = {c: np.array([r for _, r in sorted(lst)], dtype=np.int64)
+                        for c, lst in by_col.items() if lst}
+            n_net = sum(int(v.size) for v in col_rows.values())
+            return elig, col_rows, n_gross, n_cached, n_net
+
+        mode = req_mode
+        elig_test, col_rows, n_gross, n_cached, n_net = _needed_by_col(mode)
+        if not elig_test.any():
+            log(tag, status="skipped-no-eligible-rows", mode=mode, tau=tau)
+            return cur_oof, cur_test
+
+        xf_res = _stage_reserve_s("NTLLM_XF_ATLAS18_RESERVE_S", 3600.0, 1200.0)
+        cap_s = remaining_s() - RESERVE_S - xf_res
+        est_s = n_net * 0.16 + 45.0
+        if mode == "top3_purexf" and n_net > 0 and cap_s < est_s and cap_s >= 180.0:
+            elig2, col_rows2, n_gross2, n_cached2, n_net2 = _needed_by_col("top2")
+            log(tag, status="downgraded-to-top2-budget", cap_s=round(cap_s),
+                est_top3_s=round(est_s), net_top3=n_net, net_top2=n_net2)
+            mode = "top2"
+            elig_test, col_rows, n_gross, n_cached, n_net = (
+                elig2, col_rows2, n_gross2, n_cached2, n_net2)
+
+        if n_net > 0:
+            if cap_s < 180.0:
+                log(tag, status="budget-skip-preserve-kimi", mode=mode,
+                    remaining_s=round(remaining_s()), reserve_s=round(xf_res),
+                    net_passes=n_net)
+                return cur_oof, cur_test
+            SCRATCH.mkdir(parents=True, exist_ok=True)
+            bud = int(max(60.0, cap_s - 60.0))
+            cmd = [sys.executable, "-u", str(script), str(test_csv), str(base8), str(w8),
+                   "--budget", str(bud), "--bs", "16", "--lchunk", "32"]
+            job_cols = sorted(col_rows.keys(), key=lambda c: (-int(col_rows[c].size), c))
+            job_outs = []
+            for c in job_cols:
+                rp = SCRATCH / f"atlas8_xf_rows_c{c}.npy"
+                op = SCRATCH / f"atlas8_xf_out_c{c}.npy"
+                np.save(rp, col_rows[c])
+                if op.exists():
+                    op.unlink()
+                cmd += ["--job", f"{rp}:{c}:{op}"]
+                job_outs.append((c, col_rows[c], op))
+            run_cmd(cmd, [op for _, _, op in job_outs], cap_s=cap_s)
+            for c, rows_c, op in job_outs:
+                if not op.exists():
+                    continue
+                try:
+                    arr = np.load(op).astype(np.float64).reshape(-1)
+                    if arr.size == rows_c.size:
+                        ok = np.isfinite(arr)
+                        if ok.any():
+                            scores_test[rows_c[ok], c] = arr[ok]
+                except Exception as exc:
+                    log(tag, status="collect-warn", col=c, err=repr(exc)[:100])
+
+        fit = F["crossfit_xfam_atlas18"](
+            cur_oof_lp, scores_tr, y, prompts, FAM_ALL,
+            mode=mode, tau=tau, l2=l2, n_splits=5, class_balanced=True)
+        beta = float(fit.get("beta", 0.0))
+        eff_b = float(fit.get("eff_b", 0.0))
+        oof_after = to_logprobs(np.asarray(fit["oof_lp"], dtype=np.float64))
+        before = float(fit.get("base_nll", _balanced_nll(cur_oof_lp, y)))
+        after = float(fit.get("oof_nll", _balanced_nll(oof_after, y)))
+        if not (np.isfinite(after) and np.isfinite(before) and after < before - 1e-12 and beta > 1e-4):
+            log(tag, status="skipped-no-cv-gain", mode=mode, tau=tau,
+                beta=round(beta, 5), eff_b=round(eff_b, 4),
+                nll_before=round(before, 6), nll_after=round(after, 6))
+            return cur_oof, cur_test
+
+        new_test = to_logprobs(F["apply_xfam_atlas18"](
+            cur_test_lp, scores_test, fit["fit"], FAM_ALL))
+        n_changed = int((np.max(np.abs(new_test - cur_test_lp), axis=1) > 1e-12).sum())
+        if n_changed == 0:
+            log(tag, status="skipped-no-test-updates", mode=mode, tau=tau,
+                elig_test=int(elig_test.sum()), net=n_net, cached=n_cached)
+            return cur_oof, cur_test
+        write_submission(test_ids, new_test, "stage6xf-atlas18-prekimi")
+        log(tag, status="ok", mode=mode, tau=tau, l2=l2,
+            beta=round(beta, 5), eff_b=round(eff_b, 4),
+            fold_eff_b=[round(x, 3) for x in fit.get("fold_eff_b", [])],
+            nll_before=round(before, 6), nll_after=round(after, 6),
+            dnll=round(after - before, 6),
+            elig_test=int(elig_test.sum()), applied_test=n_changed,
+            gross=n_gross, cached=n_cached, net=n_net, seed_cells=n_seed)
+        return oof_after, new_test
+    except Exception as exc:
+        log(tag, status="failed", err=repr(exc)[:180])
+        return cur_oof, cur_test
+
+
 def _kimi_binary_offset(lp: np.ndarray, kcol: int = KIMI_COL) -> np.ndarray:
     """Binary Kimi-vs-rest log-odds offset ``B_{i,k} - LSE_{c!=k} B_{ic}``."""
     lp = np.asarray(lp, dtype=np.float64)
@@ -8998,6 +9242,8 @@ def main(argv=None) -> None:
             F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
         oof_lp, test_lp = _apply_post_f2_len_temp(
             oof_lp, test_lp, train_texts, test_texts, y, prompts, test_ids=test_ids)
+        oof_lp, test_lp = stage6xf_atlas18_prekimi(
+            F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
         oof_lp, test_lp = stage6k_kimi(
             F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
     except Exception as exc:
