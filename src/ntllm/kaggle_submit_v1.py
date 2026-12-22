@@ -6178,18 +6178,27 @@ def _tagdiff_assets_for_pkg(pkg):
             _add(ad_p.parent)
     if traj_dir is not None and not is_bundled:
         _add(Path(traj_dir).parent)
-    for d in dirs:
-        h, e = d / "tagdiff_head.json", d / "tagdiff_zero_shot_eval.npz"
-        if h.is_file() and e.is_file():
-            return h, e
+    prefer_sa = os.environ.get("NTLLM_TAGDIFF_PREFER_STRAT_A", "0").strip() == "1"
+    pairs = (
+        (("tagdiff_head_strat_a.json", "tagdiff_zero_shot_eval_strat_a.npz"),
+         ("tagdiff_head.json", "tagdiff_zero_shot_eval.npz"))
+        if prefer_sa else
+        (("tagdiff_head.json", "tagdiff_zero_shot_eval.npz"),)
+    )
+    for h_name, e_name in pairs:
+        for d in dirs:
+            h, e = d / h_name, d / e_name
+            if h.is_file() and e.is_file():
+                return h, e
     slug = str(pkg.get("matched_slug") or "").lower()
     if slug and not is_bundled:
-        heads = [p for p in index_files()
-                 if p.name == "tagdiff_head.json" and slug in str(p).lower()]
-        for h in heads:
-            e = h.parent / "tagdiff_zero_shot_eval.npz"
-            if e.is_file():
-                return h, e
+        for h_name, e_name in pairs:
+            heads = [p for p in index_files()
+                     if p.name == h_name and slug in str(p).lower()]
+            for h in heads:
+                e = h.parent / e_name
+                if e.is_file():
+                    return h, e
     return None, None
 
 
