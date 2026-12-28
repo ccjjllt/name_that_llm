@@ -44,6 +44,7 @@ __all__ = [
     "soft_prior_normalizer_and_row_prior",
     "soft_em_injective_ba_decode",
     "soft_dp_pairwise_marginals",
+    "soft_dp_anchor_pairwise",
     "apply_conditional_swap_verifier",
 ]
 
@@ -1764,6 +1765,48 @@ def soft_dp_pairwise_marginals(u, b, rho):
                                weights=wts, minlength=C * C)
             Q[i, j] = flat.reshape(C, C)
     return Q
+
+
+def soft_dp_anchor_pairwise(u, b, rho, anchor_idx, anchor_cls, *, base_q=None):
+    """Exact pairwise joint $P(Y_i=a, Y_j=b)$ for arbitrary cluster size $k$ via 1 extra DP call.
+
+    Given anchor row ``i = anchor_idx`` and class ``a = anchor_cls``, adding
+    ``log(2)`` to ``u[i, a]`` doubles the weight of every assignment with
+    ``Y_i = a`` while leaving all other assignments unchanged. Hence:
+
+        $\\tilde Z = Z (1 + q_{ia})$,
+        $\\tilde q_{jb} = \\frac{q_{jb} + P(Y_i=a, Y_j=b)}{1 + q_{ia}}$,
+        $P(Y_i=a, Y_j=b) = (1 + q_{ia}) \\tilde q_{jb} - q_{jb}$.
+
+    Works for any cluster size ``k`` supported by :func:`soft_exact_marginals`
+    (including ``k = 18``), with exact machine precision (~1e-14).
+    Returns array ``P_joint`` of shape ``(k, C)`` where ``P_joint[j, b] = P(Y_i=a, Y_j=b)``.
+    """
+    u_arr = _validate_unary(u)
+    k, C = u_arr.shape
+    rho_f = _validate_soft_rho(rho)
+    b_arr = _validate_soft_b(b, C)
+    i = int(anchor_idx)
+    a = int(anchor_cls)
+    if not (0 <= i < k):
+        raise ValueError(f"anchor_idx {i} out of range [0, {k})")
+    if not (0 <= a < C):
+        raise ValueError(f"anchor_cls {a} out of range [0, {C})")
+    if base_q is None:
+        _, q = soft_exact_marginals(u_arr, b_arr, rho_f)
+    else:
+        q = np.asarray(base_q, dtype=np.float64)
+        if q.shape != (k, C):
+            raise ValueError(f"base_q must have shape ({k}, {C})")
+    u_pert = u_arr.copy()
+    u_pert[i, a] += math.log(2.0)
+    _, q_pert = soft_exact_marginals(u_pert, b_arr, rho_f)
+    p_joint = (1.0 + float(q[i, a])) * q_pert - q
+    p_joint = np.clip(p_joint, 0.0, 1.0)
+    # Diagonal row i is exact: P(Y_i=a, Y_i=b) = q[i, a] * 1[b == a]
+    p_joint[i, :] = 0.0
+    p_joint[i, a] = float(q[i, a])
+    return p_joint
 
 
 def apply_conditional_swap_verifier(u, b, rho, h, lam=0.0, *,

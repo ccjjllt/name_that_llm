@@ -320,9 +320,12 @@ def load_raw(path: Path):
         arr = np.asarray(z[key], dtype=np.float64)
         ids = [str(x) for x in z["ids"].tolist()] if "ids" in z.files else None
         cols = None
-        for k in ("labels", "classes", "label_names"):
+        for k in ("label_names", "classes", "labels", "label_names_"):
             if k in z.files:
-                cols = [str(x) for x in z[k].tolist()]; break
+                cand = [str(x) for x in z[k].tolist()]
+                if len(cand) == C and set(cand) == set(LABELS):
+                    cols = cand
+                    break
     return arr, ids, cols
 
 def _permute18(arr, ids, cols, target_ids: list[str]) -> np.ndarray | None:
@@ -330,7 +333,7 @@ def _permute18(arr, ids, cols, target_ids: list[str]) -> np.ndarray | None:
     arr = np.asarray(arr, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[1] != C or not np.isfinite(arr).all():
         return None
-    if cols is not None and set(cols) == set(LABELS) and list(cols) != list(LABELS):
+    if cols is not None and len(cols) == C and set(cols) == set(LABELS) and list(cols) != list(LABELS):
         arr = arr[:, [cols.index(s) for s in LABELS]]
     if ids is None:
         if arr.shape[0] != len(target_ids):
@@ -740,20 +743,73 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     SCRATCH.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     workdir.mkdir(parents=True, exist_ok=True)
-    if use_manifest_worker:
-        cmd = [sys.executable, "-u", str(script), "--base", str(emb),
-               "--assets", str(manifest.parent), "--query", str(test_csv),
-               "--out", str(emb_out), "--work", str(workdir)]
-        emb_mode = "qwen_groups_manifest"
-    else:
-        direct_script = workdir / "qwen_emb_worker.py"
-        direct_script.write_text(_QWEN_EMB_WORKER_SRC)
-        cmd = [sys.executable, "-u", str(direct_script), "--base", str(emb),
-               "--query", str(test_csv), "--out", str(emb_out)]
-        emb_mode = "direct_qwen_emb_8b"
-    if not run_cmd(cmd, [emb_out], cap_s=3600):
-        log("stage1", status="skipped-run-failed", mode=emb_mode); return None
-    E = np.load(emb_out).astype(np.float64)
+    use_soup50 = os.environ.get("NTLLM_USE_SOUP50_GROUPS", "0") == "1"
+    soup_adapter = None
+    if use_soup50:
+        try:
+            from ntllm import bicl_stage as _BS
+            if os.environ.get("NTLLM_OWN_EMB_ONLY", "0") == "1":
+                soup_adapter = _BS.find_input_file("adapter_model.safetensors", must_have=("ntl-own-prompt-emb-q8",))
+            else:
+                soup_adapter = (
+                    _BS.find_input_file("adapter_model.safetensors", must_have=("ntl-own-prompt-emb-q8",))
+                    if os.environ.get("NTLLM_PREFER_OWN_EMB", "0") == "1"
+                    else None
+                ) or _BS.find_input_file("adapter_model.safetensors", must_have=("prompt_emb_q8_soup50",))
+        except Exception:
+            soup_adapter = None
+    if use_soup50 and soup_adapter is not None:
+        try:
+            from ntllm import bicl_stage as _BS
+            res_emb = _BS.extract_base_and_soup50_embeddings(
+                test_csv, workdir / "soup50_emb", base_dir=emb, adapter_file=soup_adapter,
+            )
+            E = np.asarray(res_emb["base_eos_fp16"], dtype=np.float64)
+            E_soup = np.asarray(res_emb["soup50_mean_fp16"], dtype=np.float32)
+            if E_soup.ndim != 2 or E_soup.shape[0] != len(test_ids) or not np.isfinite(E_soup).all():
+                raise ValueError(f"bad E_soup shape/finiteness: {E_soup.shape}")
+            if not np.isfinite(E).all():
+                raise ValueError(f"bad E_base finiteness: {E.shape}")
+            E_base_f32 = E.astype(np.float32)
+            S_soup = E_soup @ E_soup.T
+            S_hyb75 = 0.75 * S_soup + 0.25 * (E_base_f32 @ E_base_f32.T)
+            del S_soup
+            thr_s = float(os.environ.get("NTLLM_SOUP50_THR", "0.625"))
+            thr_me = float(os.environ.get("NTLLM_HYB75_ME_THR", "0.78"))
+            me_floor = float(os.environ.get("NTLLM_HYB75_ME_FLOOR", "0.62"))
+            g_hyb75 = _BS.capped_agglo(S_hyb75, cap=18, thr=thr_s)
+            g_hyb75_me = _BS.capped_agglo(S_hyb75, cap=18, thr=thr_me, min_edge=me_floor)
+            del S_hyb75
+            np.save(SCRATCH / "soup50_emb_test.npy", E_soup.astype(np.float16))
+            np.save(SCRATCH / "hyb75_groups.npy", g_hyb75.astype(np.int64))
+            np.save(SCRATCH / "hyb75_me_groups.npy", g_hyb75_me.astype(np.int64))
+            (SCRATCH / "hyb75_groups.meta.json").write_text(json.dumps({
+                "n": len(test_ids), "ids_sha256": ids_sig,
+                "thr_raw": thr_s, "thr_me": thr_me, "me_floor": me_floor,
+            }))
+            emb_mode = "soup50_hyb75_dual"
+            log("stage1", status="soup50-hyb75-ok",
+                n_cl_hyb75=int(len(np.unique(g_hyb75))),
+                n_cl_hyb75_me=int(len(np.unique(g_hyb75_me))),
+                thr_raw=thr_s, thr_me=thr_me, me_floor=me_floor)
+        except Exception as exc:
+            log("stage1", status="soup50-failed-fallback-base", err=repr(exc)[:160])
+            use_soup50 = False
+    if not (use_soup50 and soup_adapter is not None):
+        if use_manifest_worker:
+            cmd = [sys.executable, "-u", str(script), "--base", str(emb),
+                   "--assets", str(manifest.parent), "--query", str(test_csv),
+                   "--out", str(emb_out), "--work", str(workdir)]
+            emb_mode = "qwen_groups_manifest"
+        else:
+            direct_script = workdir / "qwen_emb_worker.py"
+            direct_script.write_text(_QWEN_EMB_WORKER_SRC)
+            cmd = [sys.executable, "-u", str(direct_script), "--base", str(emb),
+                   "--query", str(test_csv), "--out", str(emb_out)]
+            emb_mode = "direct_qwen_emb_8b"
+        if not run_cmd(cmd, [emb_out], cap_s=3600):
+            log("stage1", status="skipped-run-failed", mode=emb_mode); return None
+        E = np.load(emb_out).astype(np.float64)
     if E.ndim != 2 or E.shape[0] != len(test_ids) or E.shape[1] <= 0:
         log("stage1", status="bad-emb-shape", shape=E.shape); return None
     if not np.isfinite(E).all():
@@ -3004,6 +3060,8 @@ def stage2_readers(test_csv, train_ids, test_ids, resid_sink=None, embed_sink=No
             log("stage2", reader=name, status="skipped-q25-disabled"); continue
         if otok == "q14_gfl" and os.environ.get("NTLLM_SKIP_Q14_GFL", "0") == "1":
             log("stage2", reader=name, status="skipped-q14-gfl-disabled"); continue
+        if otok == "q14_seth" and os.environ.get("NTLLM_SKIP_Q14_SETH", "0") == "1":
+            log("stage2", reader=name, status="skipped-q14-seth-disabled"); continue
         if otok == "q8_mix" and os.environ.get("NTLLM_SKIP_Q8_MIX", "0") == "1":
             log("stage2", reader=name, status="skipped-q8-mix-disabled"); continue
         if not has_time(120):
@@ -4035,6 +4093,23 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                  stats=np.asarray(st_vals, dtype=np.float64).reshape(-1, 3),
                  tail_from=np.int64(tail_k))
         os.replace(tmp_st, stats_p)
+        # Also persist exact live 37-feature GLM-5.3 matrix matching pb_train_int4_d9 for Stage-6r 5-LM waterfall!
+        try:
+            g37_names = [f"glm53:{k}" for k in pbfeat.F54] + [f"glm53:{k}" for k in pbfeat.X13]
+            g37_rows, g37_vals = [], []
+            for ridx in sorted(sg):
+                d1 = pbfeat.one(sg[ridx], len(texts[ridx]))
+                d2 = pbfeat.single_extra(sg[ridx])
+                g37_rows.append(int(ridx))
+                g37_vals.append([float(d1[k]) for k in pbfeat.F54] + [float(d2[k]) for k in pbfeat.X13])
+            np.savez(
+                work4 / "g37_live_test.npz",
+                rows=np.asarray(g37_rows, dtype=np.int64),
+                X=_clip_feats(np.asarray(g37_vals, dtype=np.float64)).astype(np.float32),
+                names=np.asarray(g37_names, dtype="U"),
+            )
+        except Exception as _g37e:
+            log("stage4", status="g37-live-save-warn", err=repr(_g37e)[:120])
         log("stage4", status="glm-int4-ok", joint_1pass=joint_1pass,
             routing=voi_routing,
             sg_rows=len(sg), stats_rows=len(st_rows),
@@ -4158,6 +4233,15 @@ def stage_glm_and_kimi(F, test_csv, train_ids, test_ids, y, prompts, oof_lp, tes
                                 raise ValueError("pbfeat.features size mismatch vs pbfeat.NAMES")
                             rows_x.append(vals)
                         Xpb = _clip_feats(np.stack(rows_x))
+                        try:
+                            np.savez(
+                                work4 / "pb115_live_test.npz",
+                                rows=np.asarray(matched, dtype=np.int64),
+                                X=Xpb.astype(np.float32),
+                                names=np.asarray(names, dtype="U"),
+                            )
+                        except Exception as _pbe:
+                            log("stage4", status="pb115-live-save-warn", err=repr(_pbe)[:120])
                         W_pb, pb_oof = F["fit_offset_stage"](cur_oof, Xtr, y, prompts,
                                                              allowed_cols=GLM_COLS, lam=0.01)
                         m = np.array(matched, dtype=np.int64)
@@ -8907,6 +8991,478 @@ def _soft_dp_oof_gate(F, oof_lp, y, prompts, rho, kappa, rho_d,
         return False
 
 
+def _v60_load_groups_and_sizes(groups_df, test_ids: list[str], prefer: str = "hyb75_me",
+                               test_csv: Path | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(groups_arr [N], cluster_sizes [N])` with ID-hash guard and decoupled mode support.
+
+    Modes:
+      - `hyb75_me`: zero-feedback min-edge guarded hyb75 (`thr=0.78, min_edge=0.62`, <=2.7% impurity at k=1..18!)
+      - `hyb75_inter_hv2`: intersection refinement `factorize(hyb75_me, Hybrid-V2)`
+      - `hyb75`: raw hyb75 (`thr=0.625`)
+      - `hybrid_v2`: pure Hybrid-V2 (`tau_avg=0.50, tau_min=0.15, pass2=True`)
+    """
+    n = len(test_ids)
+    ids_sig = _ids_sha256(test_ids)
+    meta_ok = True
+    mp = SCRATCH / "hyb75_groups.meta.json"
+    if mp.is_file():
+        try:
+            mj = json.loads(mp.read_text())
+            meta_ok = (int(mj.get("n", -1)) == n and mj.get("ids_sha256") == ids_sig)
+        except Exception:
+            meta_ok = False
+
+    def _load_npy_g(fname: str) -> np.ndarray | None:
+        if not meta_ok:
+            return None
+        gp = SCRATCH / fname
+        if gp.is_file():
+            try:
+                g = np.load(gp).astype(np.int64).ravel()
+                if g.size == n:
+                    return g
+            except Exception:
+                pass
+        return None
+
+    def _compute_hv2_g() -> np.ndarray | None:
+        if test_csv is None:
+            return None
+        try:
+            t_df = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
+            t_by_id = dict(zip(t_df["id"].astype(str), t_df["text"].fillna("").astype(str)))
+            ordered_texts = [t_by_id.get(tid, "") for tid in test_ids]
+            emb_p = SCRATCH / "qwen3_emb_test.npy"
+            v2_npz = _find_hybrid_v2_npz()
+            if not emb_p.is_file() or v2_npz is None:
+                return None
+            hyb_info: dict = {}
+            cl = _dp_hybrid_v2_clusters(
+                ordered_texts, test_ids, emb_p, v2_npz,
+                tau_avg=float(os.environ.get("NTLLM_HYBRID_TAU_AVG", "0.50")),
+                tau_min=float(os.environ.get("NTLLM_HYBRID_TAU_MIN", "0.15")),
+                cap=18, pass2=(os.environ.get("NTLLM_HYBRID_PASS2", "1") == "1"),
+                min_group_size=int(os.environ.get("NTLLM_SOFT_DP_MIN_GROUP", "3")),
+                info=hyb_info,
+            )
+            if hyb_info.get("effective_mode") != "hybrid_v2":
+                return None
+            g = np.empty(n, dtype=np.int64)
+            for gi, rr in enumerate(cl):
+                for r_i in rr:
+                    g[r_i] = gi
+            return g
+        except Exception as exc:
+            log("v60_groups", status="hv2-helper-failed", err=repr(exc)[:120])
+            return None
+
+    mode = str(prefer or "hyb75_me").strip().lower()
+    g_sel: np.ndarray | None = None
+    if mode == "hyb75_inter_hv2":
+        g_me = _load_npy_g("hyb75_me_groups.npy")
+        if g_me is None:
+            g_me = _load_npy_g("hyb75_groups.npy")
+        g_hv2 = _compute_hv2_g()
+        if g_me is not None and g_hv2 is not None:
+            from ntllm import bicl_stage as _BS
+            g_sel = _BS.refine_intersection_groups(g_me, g_hv2)
+        else:
+            g_sel = g_me if g_me is not None else g_hv2
+    elif mode == "hybrid_v2":
+        g_sel = _compute_hv2_g()
+    elif mode == "hyb75_me":
+        g_sel = _load_npy_g("hyb75_me_groups.npy")
+        if g_sel is None:
+            g_sel = _load_npy_g("hyb75_groups.npy")
+    else:
+        for fname in (("hyb75_groups.npy", "hyb75_me_groups.npy", "soup50_groups.npy")
+                      if mode == "hyb75" else ("soup50_groups.npy", "hyb75_me_groups.npy", "hyb75_groups.npy")):
+            g_sel = _load_npy_g(fname)
+            if g_sel is not None:
+                break
+
+    if g_sel is not None:
+        _, inv, cnts = np.unique(g_sel, return_inverse=True, return_counts=True)
+        return inv.astype(np.int64), cnts[inv].astype(np.int64)
+    if groups_df is not None:
+        gcol = "cluster_id" if "cluster_id" in groups_df else ("group_id" if "group_id" in groups_df else None)
+        if gcol is not None:
+            gmap = dict(zip(groups_df["id"].astype(str), groups_df[gcol].astype(str)))
+            if all(tid in gmap for tid in test_ids):
+                raw = [gmap[tid] for tid in test_ids]
+                _, inv, cnts = np.unique(raw, return_inverse=True, return_counts=True)
+                return inv.astype(np.int64), cnts[inv].astype(np.int64)
+    return np.arange(n, dtype=np.int64), np.ones(n, dtype=np.int64)
+
+
+def stage6b_run_bicl_early(test_csv: Path, test_ids: list[str], groups_df=None,
+                           base_lp: np.ndarray | None = None) -> dict | None:
+    """Run all mounted Bi-Cluster bidirectional panel readers with decoupled clustering & reliability metadata."""
+    if os.environ.get("NTLLM_USE_BICL", "0") != "1":
+        return None
+    if not has_time(1800):
+        log("stage6b_bicl", status="skipped-low-time", remaining_s=round(remaining_s()))
+        return None
+    try:
+        from ntllm import bicl_stage as BS
+        max_k = int(os.environ.get("NTLLM_BICL_MAX_K", "8"))
+        twin_w = float(os.environ.get("NTLLM_BICL_TWIN_W", "0.15"))
+        cvx_raw = os.environ.get("NTLLM_BICL_CONVEX_ALPHA", "").strip()
+        cvx_alpha = float(cvx_raw) if cvx_raw != "" else None
+        w_scheme = os.environ.get("NTLLM_BICL_WEIGHTS", "e11b").strip().lower()
+        cl_mode = os.environ.get("NTLLM_BICL_CLUSTER_MODE", "hyb75_me").strip().lower()
+        bicl_mode = os.environ.get("NTLLM_BICL_MODE", "public").strip().lower()
+        planned_names = (
+            list(BS.OWN_READER_SPECS.keys()) if bicl_mode == "own" else
+            list(BS.ALL_READER_SPECS.keys()) if bicl_mode == "all" else
+            list(BS.DEFAULT_READER_SPECS.keys())
+        )
+        specs = BS.discover_bicl_reader_specs(reader_names=planned_names, max_k=max_k)
+        if not specs:
+            log("stage6b_bicl", status="skipped-no-readers", mode=bicl_mode)
+            return None
+        groups, cluster_sz = _v60_load_groups_and_sizes(groups_df, test_ids, prefer=cl_mode, test_csv=test_csv)
+        deadline_ep = time.time() + max(0.0, remaining_s() - 2400.0)
+        work_bi = SCRATCH / "stage6b_bicl"
+        orth_parts = os.environ.get("NTLLM_BICL_ORTH_PARTS", "1") == "1"
+        n_orth_passes = max(1, int(os.environ.get("NTLLM_BICL_ORTH_PASSES", "1")))
+        res = BS.run_bicl_readers(
+            test_csv, groups, work_bi, reader_specs=specs, max_k=max_k,
+            deadline_epoch=deadline_ep, min_reader_reserve_s=600.0,
+            orthogonal_partitions=orth_parts, n_orth_passes=n_orth_passes,
+        )
+        if not res:
+            log("stage6b_bicl", status="skipped-all-failed")
+            return None
+        pub_w = {"bicl_phi4": 0.2191, "bicl_q14": 0.2367, "bicl_mistral": 0.2830, "bicl_gemma": 0.2612}
+        own_w_raw = {"own_phi4_v1": 0.34, "own_g4_12b_v1": 0.36, "own_q14_v1": 0.30}
+        if w_scheme == "e11b":
+            if bicl_mode == "all":
+                own_cap = float(np.clip(float(os.environ.get("NTLLM_BICL_OWN_TOTAL_W", "0.15")), 0.0, 1.0))
+                pub_present = [n for n in res if n in pub_w]
+                own_present = [n for n in res if n in own_w_raw]
+                if pub_present and own_present:
+                    p_tot = sum(pub_w[n] for n in pub_present)
+                    o_tot = sum(own_w_raw[n] for n in own_present)
+                    w_map = {n: (1.0 - own_cap) * pub_w[n] / p_tot for n in pub_present}
+                    w_map.update({n: own_cap * own_w_raw[n] / o_tot for n in own_present})
+                else:
+                    w_map = {**pub_w, **own_w_raw}
+            else:
+                w_map = {**pub_w, **own_w_raw}
+        elif w_scheme == "equal":
+            w_map = {n: 1.0 for n in planned_names}
+        else:
+            w_map = None
+        planned_for_cov = (
+            list(BS.DEFAULT_READER_SPECS.keys())
+            if (bicl_mode == "all" and any(n in pub_w for n in res))
+            else planned_names
+        )
+        bicl_lp, multi_frac, cov_q = BS.combine_bicl_reader_lps_with_meta(
+            res, weights=w_map, twin_w=twin_w, convex_head_alpha=cvx_alpha, planned_readers=planned_for_cov,
+        )
+        np.savez_compressed(
+            SCRATCH / "bicl_k8_out.npz",
+            lp=bicl_lp.astype(np.float32),
+            cluster_sz=cluster_sz.astype(np.int32),
+            multi_frac=multi_frac.astype(np.float32),
+            cov_q=np.float32(cov_q),
+            readers=np.asarray(sorted(res.keys()), dtype="U"),
+        )
+        log("stage6b_bicl", status="ok", readers=sorted(res.keys()), max_k=max_k,
+            cl_mode=cl_mode, twin_w=twin_w, convex_alpha=cvx_alpha, scheme=w_scheme, cov_q=round(cov_q, 4),
+            multi_rows=int((multi_frac >= 0.5).sum()), cl_ge2=int((cluster_sz >= 2).sum()),
+            remaining_s=round(remaining_s()))
+        # Safety checkpoint right after Bi-Cluster using reliability-scaled fusion!
+        if base_lp is not None:
+            bc = bicl_lp - bicl_lp.mean(axis=1, keepdims=True)
+            vc = to_logprobs(base_lp); vc = vc - vc.mean(axis=1, keepdims=True)
+            cov_m = cov_q ** 0.35 if cov_q > 0.0 else 0.0
+            w_bi = (1.0 - multi_frac) * (0.21 * cov_q) + multi_frac * (0.56 * cov_m)
+            w_v59 = (0.96 + 0.01 * multi_frac) - w_bi
+            ck = to_logprobs(w_v59[:, None] * vc + w_bi[:, None] * bc)
+            write_submission(test_ids, ck, "stage6b-bicl-early")
+        return {
+            "lp": bicl_lp,
+            "cluster_sz": cluster_sz,
+            "multi_frac": multi_frac,
+            "cov_q": cov_q,
+            "readers": sorted(res.keys()),
+        }
+    except Exception as exc:
+        log("stage6b_bicl", status="failed-keep-v59", err=repr(exc)[:180])
+        return None
+
+
+def stage6r_ref_lm_waterfall(test_csv: Path, train_ids: list[str], test_ids: list[str],
+                             y: np.ndarray, prompts: np.ndarray) -> dict | None:
+    """5-LM Cross-Lab Reference Causal Likelihood Waterfall (Phi-4 + Q14 + GLM + Flash + Kimi INT3)."""
+    if os.environ.get("NTLLM_USE_REF_LM_WATERFALL", "0") != "1":
+        return None
+    min_rem = float(os.environ.get("NTLLM_REFLM_MIN_REM_S", "1500"))
+    if remaining_s() < min_rem:
+        log("stage6r_reflm", status="skipped-low-time", remaining_s=round(remaining_s()), min_rem=min_rem)
+        return None
+    try:
+        from ntllm import bicl_stage as BS
+        from ntllm import ref_lm_waterfall as RWF
+
+        ref_tr_p4_p = find_file("ref_train_phi4_192.csv")
+        ref_tr_q14_p = find_file("ref_train_q14base_192.csv")
+        pb_tr_p = find_file("pb_train_int4_d9.parquet")
+        kimi_tr_p = find_file("train_kimi_int3_oof.npz")
+        pbfeat_p = find_file("pbfeat.py")
+        phi4_base = BS.find_model_dir(("phi-4",))
+        q14_base = BS.find_model_dir(("qwen", "14b-base"))
+        if not all((ref_tr_p4_p, ref_tr_q14_p, pb_tr_p, pbfeat_p, phi4_base, q14_base)):
+            log("stage6r_reflm", status="skipped-missing-assets",
+                p4_csv=bool(ref_tr_p4_p), q14_csv=bool(ref_tr_q14_p), pb=bool(pb_tr_p),
+                kimi=bool(kimi_tr_p), p4_m=bool(phi4_base), q14_m=bool(q14_base))
+            return None
+
+        work_r = SCRATCH / "stage6r_reflm"
+        work_r.mkdir(parents=True, exist_ok=True)
+        bs_ref = int(os.environ.get("NTLLM_REFLM_BS", "16"))
+
+        pbfeat = _load_pbfeat(pbfeat_p)
+        pb_df = pd.read_parquet(pb_tr_p)
+        pb_df["id"] = pb_df["id"].astype(str)
+        pb_df = pb_df.set_index("id").loc[train_ids]
+        pb_names = list(pbfeat.NAMES)
+        g37_names = [f"glm53:{k}" for k in pbfeat.F54] + [f"glm53:{k}" for k in pbfeat.X13]
+        X_pb115_tr = _clip_feats(pb_df[pb_names].to_numpy(dtype=np.float64))
+        X_g37_tr = _clip_feats(pb_df[g37_names].to_numpy(dtype=np.float64))
+
+        Nt = len(test_ids)
+        X_pb115_te = np.zeros((Nt, len(pb_names)), dtype=np.float64)
+        X_g37_te = np.zeros((Nt, len(g37_names)), dtype=np.float64)
+        m_pb115_te = np.zeros(Nt, dtype=bool)
+        m_glm_te = np.zeros(Nt, dtype=bool)
+        work4 = SCRATCH / "stage4_glm"
+        if (work4 / "pb115_live_test.npz").is_file():
+            with np.load(work4 / "pb115_live_test.npz", allow_pickle=False) as zp:
+                r_pb = np.asarray(zp["rows"], dtype=np.int64).ravel()
+                X_pb_raw = np.asarray(zp["X"], dtype=np.float64)
+                if (
+                    r_pb.size > 0
+                    and X_pb_raw.ndim == 2
+                    and X_pb_raw.shape == (r_pb.size, len(pb_names))
+                    and r_pb.min() >= 0
+                    and r_pb.max() < Nt
+                    and np.unique(r_pb).size == r_pb.size
+                ):
+                    ok_pb = np.isfinite(X_pb_raw).all(axis=1)
+                    if ok_pb.any():
+                        X_pb115_te[r_pb[ok_pb]] = X_pb_raw[ok_pb]
+                        m_pb115_te[r_pb[ok_pb]] = True
+                else:
+                    log("stage6r_reflm", status="warn-pb115-cache-invalid", n_rows=int(r_pb.size), shape=list(X_pb_raw.shape))
+        if (work4 / "g37_live_test.npz").is_file():
+            with np.load(work4 / "g37_live_test.npz", allow_pickle=False) as zg:
+                r_g = np.asarray(zg["rows"], dtype=np.int64).ravel()
+                X_g_raw = np.asarray(zg["X"], dtype=np.float64)
+                if (
+                    r_g.size > 0
+                    and X_g_raw.ndim == 2
+                    and X_g_raw.shape == (r_g.size, len(g37_names))
+                    and r_g.min() >= 0
+                    and r_g.max() < Nt
+                    and np.unique(r_g).size == r_g.size
+                ):
+                    ok_g = np.isfinite(X_g_raw).all(axis=1)
+                    if ok_g.any():
+                        X_g37_te[r_g[ok_g]] = X_g_raw[ok_g]
+                        m_glm_te[r_g[ok_g]] = True
+                else:
+                    log("stage6r_reflm", status="warn-g37-cache-invalid", n_rows=int(r_g.size), shape=list(X_g_raw.shape))
+
+        live_k = _load_kimi_live_train_data(kimi_tr_p, pb_tr_p, train_ids) if kimi_tr_p is not None else None
+        N_tr = len(train_ids)
+        m_kimi_tr = np.zeros(N_tr, dtype=bool)
+        X_k_tr = np.zeros((N_tr, 2), dtype=np.float64)
+        if live_k is not None:
+            m_kimi_tr[live_k["k_rows"]] = True
+            X_k_tr[live_k["k_rows"]] = live_k["X4"][:, :2]
+        else:
+            log("stage6r_reflm", status="warn-no-kimi-live-train-continue-glm")
+
+        m_kimi_te = np.zeros(Nt, dtype=bool)
+        X_k_te = np.zeros((Nt, 2), dtype=np.float64)
+        kout_p = work4 / "kimi_out.tsv"
+        if live_k is not None and kout_p.is_file():
+            for line in kout_p.read_text().splitlines():
+                if not line.strip() or "\t" not in line:
+                    continue
+                parts = line.split("\t")
+                try:
+                    ridx = int(parts[0].strip())
+                    vals = np.fromstring(parts[1], sep=" ", dtype=np.float64)
+                    if 0 <= ridx < Nt and vals.size > 0 and np.isfinite(vals).all():
+                        km = float(vals.mean())
+                        kt = float(vals[16:].mean()) if vals.size > 16 else km
+                        X_k_te[ridx] = [km, kt]
+                        m_kimi_te[ridx] = True
+                except Exception:
+                    continue
+
+        # Only score Phi-4 & Q14 on ROUTED rows (m_glm_te | m_pb115_te | m_kimi_te) -> ~2x faster with 0.000 loss!
+        m_need_ref = m_glm_te | m_pb115_te | m_kimi_te
+        if not m_need_ref.any():
+            log("stage6r_reflm", status="skipped-no-routed-glm-or-kimi")
+            return None
+        routed_ids = {test_ids[i] for i in np.flatnonzero(m_need_ref).tolist()}
+        te_full_df = pd.read_csv(test_csv, dtype={"id": str}, keep_default_na=False)
+        routed_csv = work_r / "routed_test_subset.csv"
+        te_full_df.loc[te_full_df["id"].astype(str).isin(routed_ids)].to_csv(routed_csv, index=False)
+        pkg_src_root = find_ntllm_src()
+        dp_reserve_s = 1200.0  # strictly protect Stage-7 Soft-DP budget (+6 pp)!
+
+        # Parity-verified BOS flags: Phi-4 MUST use add_bos=True (corr=0.999962),
+        # Qwen3-14B-Base MUST use add_bos=False (corr=1.000000)!
+        t_cap1 = remaining_s() - dp_reserve_s
+        if t_cap1 < 300.0:
+            log("stage6r_reflm", status="skipped-protect-dp", remaining_s=round(remaining_s()))
+            return None
+        df_p4_te = RWF.run_ref_lm_192_subprocess(
+            phi4_base, routed_csv, work_r / "ref_test_phi4_192.csv", work_r,
+            max_tok=192, add_bos=True, bs=bs_ref, src_root=pkg_src_root, timeout_s=t_cap1,
+        )
+        t_cap2 = remaining_s() - dp_reserve_s
+        if t_cap2 < 300.0:
+            log("stage6r_reflm", status="skipped-after-phi4-protect-dp", remaining_s=round(remaining_s()))
+            return None
+        df_q14_te = RWF.run_ref_lm_192_subprocess(
+            q14_base, routed_csv, work_r / "ref_test_q14base_192.csv", work_r,
+            max_tok=192, add_bos=False, bs=bs_ref, src_root=pkg_src_root, timeout_s=t_cap2,
+        )
+
+        X_p4_tr, p4_tr_ok = RWF.align_stat24(pd.read_csv(ref_tr_p4_p, dtype={"id": str}), train_ids)
+        X_q14_tr, q14_tr_ok = RWF.align_stat24(pd.read_csv(ref_tr_q14_p, dtype={"id": str}), train_ids)
+        ref_tr_ok = p4_tr_ok & q14_tr_ok
+        if int(ref_tr_ok.sum()) < 100:
+            log("stage6r_reflm", status="skipped-bad-train-reflm", ref_tr_ok=int(ref_tr_ok.sum()))
+            return None
+        X_p4_te, p4_ok = RWF.align_stat24(df_p4_te, test_ids)
+        X_q14_te, q14_ok = RWF.align_stat24(df_q14_te, test_ids)
+        ref_ok = p4_ok & q14_ok
+        m_glm_te &= ref_ok
+        m_pb115_te &= ref_ok
+        m_kimi_te &= ref_ok
+        if not (m_glm_te.any() or m_pb115_te.any() or m_kimi_te.any()):
+            log("stage6r_reflm", status="skipped-no-aligned-reflm")
+            return None
+
+        blk_tr = RWF.build_live_pb115_blocks(X_p4_tr, X_q14_tr, X_pb115_tr, X_g37_tr, X_k_tr, pb_names, g37_names)
+        blk_te = RWF.build_live_pb115_blocks(X_p4_te, X_q14_te, X_pb115_te, X_g37_te, X_k_te, pb_names, g37_names)
+        folds_tr: tuple = ()
+        m_kimi_tr_ok = m_kimi_tr & ref_tr_ok
+        has_kimi_live = bool(m_kimi_tr_ok.sum() >= 30 and m_kimi_te.any())
+
+        _, te_t2pb = RWF.fit_predict_18way_oof_and_test(blk_tr["t2_pb115"], y, folds_tr, C, tr_mask=ref_tr_ok, X_te=blk_te["t2_pb115"], te_mask=m_pb115_te)
+        _, te_t2g = RWF.fit_predict_18way_oof_and_test(blk_tr["t2_g37"], y, folds_tr, C, tr_mask=ref_tr_ok, X_te=blk_te["t2_g37"], te_mask=m_glm_te)
+        te_t3k = te_t4kg = te_t4kpb = None
+        te_k2 = te_k3 = te_k4 = np.zeros(Nt, dtype=np.float64)
+        if has_kimi_live:
+            _, te_t3k = RWF.fit_predict_18way_oof_and_test(blk_tr["t3_k_ref2"], y, folds_tr, C, tr_mask=m_kimi_tr_ok, X_te=blk_te["t3_k_ref2"], te_mask=m_kimi_te)
+            _, te_t4kg = RWF.fit_predict_18way_oof_and_test(blk_tr["t4_k_g37"], y, folds_tr, C, tr_mask=m_kimi_tr_ok, X_te=blk_te["t4_k_g37"], te_mask=(m_kimi_te & m_glm_te))
+            _, te_t4kpb = RWF.fit_predict_18way_oof_and_test(blk_tr["t4_k_pb115"], y, folds_tr, C, tr_mask=m_kimi_tr_ok, X_te=blk_te["t4_k_pb115"], te_mask=(m_kimi_te & m_pb115_te))
+            _, te_k2 = RWF.fit_predict_kimi_bin_llr(blk_tr["t3_k_ref2"], y, folds_tr, tr_mask=m_kimi_tr_ok, X_te=blk_te["t3_k_ref2"], te_mask=m_kimi_te, kimi_col=KIMI_COL)
+            _, te_k3 = RWF.fit_predict_kimi_bin_llr(blk_tr["t4_k_g37"], y, folds_tr, tr_mask=m_kimi_tr_ok, X_te=blk_te["t4_k_g37"], te_mask=(m_kimi_te & m_glm_te), kimi_col=KIMI_COL)
+            _, te_k4 = RWF.fit_predict_kimi_bin_llr(blk_tr["t4_k_pb115"], y, folds_tr, tr_mask=m_kimi_tr_ok, X_te=blk_te["t4_k_pb115"], te_mask=(m_kimi_te & m_pb115_te), kimi_col=KIMI_COL)
+
+        tier_ids = np.zeros(Nt, dtype=np.int64)
+        tier_ids[m_glm_te] = 5
+        if has_kimi_live:
+            tier_ids[m_kimi_te] = 1
+        tier_ids[m_pb115_te] = 2
+        if has_kimi_live:
+            tier_ids[m_kimi_te & m_glm_te] = 3
+            tier_ids[m_kimi_te & m_pb115_te] = 4
+        t_map = {1: te_t3k, 2: te_t2pb, 3: te_t4kg, 4: te_t4kpb, 5: te_t2g}
+        delta_5lm = np.zeros((Nt, C), dtype=np.float64)
+        for tid, arr in t_map.items():
+            if arr is None:
+                continue
+            m = (tier_ids == tid)
+            if m.any():
+                delta_5lm[m] = (arr - arr.mean(axis=1, keepdims=True))[m]
+        kimi_llr = (
+            np.where(
+                m_kimi_te & m_pb115_te, te_k4,
+                np.where(m_kimi_te & m_glm_te, te_k3, np.where(m_kimi_te, te_k2, 0.0)),
+            )
+            if has_kimi_live else np.zeros(Nt, dtype=np.float64)
+        )
+        valid_ref = (tier_ids > 0) | (m_kimi_te if has_kimi_live else False)
+        log("stage6r_reflm", status="ok", m_glm=int(m_glm_te.sum()), m_pb115=int(m_pb115_te.sum()),
+            m_kimi=int(m_kimi_te.sum() if has_kimi_live else 0),
+            m_5lm=int((m_kimi_te & m_pb115_te).sum() if has_kimi_live else 0),
+            valid_ref=int(valid_ref.sum()), remaining_s=round(remaining_s()))
+        return {"delta_5lm": delta_5lm, "kimi_llr": kimi_llr, "valid_ref": valid_ref}
+    except Exception as exc:
+        log("stage6r_reflm", status="failed-skip", err=repr(exc)[:180])
+        return None
+
+
+def stage6v60_fuse(test_ids: list[str], v59_lp: np.ndarray, bicl_out: dict | None,
+                   reflm_out: dict | None) -> np.ndarray:
+    """Zero-class-bias reliability-gated residual fusion of v59 + Bi-Cluster + 5-LM Reference Waterfall.
+
+    Uses actual reader-returned co-read fraction `multi_frac` (in [0, 1]) and completed-reader
+    weight coverage `cov_q` (in (0, 1]) so partial reader failures or singleton/un-co-read texts
+    smoothly fall back toward v59 rather than over-weighting degraded Bi-Cluster predictions.
+    """
+    if bicl_out is None and reflm_out is None:
+        return v59_lp
+    v59_c = to_logprobs(np.asarray(v59_lp, dtype=np.float64))
+    v59_c = v59_c - v59_c.mean(axis=1, keepdims=True)
+    if bicl_out is not None:
+        bi_c = to_logprobs(np.asarray(bicl_out["lp"], dtype=np.float64))
+        bi_c = bi_c - bi_c.mean(axis=1, keepdims=True)
+        sz = np.asarray(bicl_out["cluster_sz"], dtype=np.int64)
+        a_multi = np.asarray(
+            bicl_out["multi_frac"] if "multi_frac" in bicl_out else (sz >= 2).astype(np.float64),
+            dtype=np.float64,
+        )
+        a_multi = np.clip(a_multi, 0.0, 1.0)
+        cov_q = float(np.clip(bicl_out.get("cov_q", 1.0), 0.0, 1.0))
+        cov_m = cov_q ** 0.35 if cov_q > 0.0 else 0.0
+        w_bi = (1.0 - a_multi) * (0.21 * cov_q) + a_multi * (0.56 * cov_m)
+        w_v59 = (0.96 + 0.01 * a_multi) - w_bi
+        Z = w_v59[:, None] * v59_c + w_bi[:, None] * bi_c
+        mode = "v59+bicl"
+        if reflm_out is not None:
+            d5 = np.asarray(reflm_out["delta_5lm"], dtype=np.float64)
+            kl = np.asarray(reflm_out["kimi_llr"], dtype=np.float64)
+            if "valid_ref" in reflm_out:
+                has_ref = np.asarray(reflm_out["valid_ref"], dtype=bool)
+            else:
+                has_ref = (np.abs(d5).sum(axis=1) > 1e-9) | (np.abs(kl) > 1e-9)
+            if has_ref.any():
+                w_bi_r = (1.0 - a_multi) * (0.26 * cov_q) + a_multi * (0.62 * cov_m)
+                w_v59_r = (0.94 - 0.02 * a_multi) - w_bi_r
+                w_d5 = 0.14 + 0.11 * a_multi
+                w_kl = 0.59 - 0.14 * a_multi
+                Z_ref = w_v59_r[:, None] * v59_c + w_bi_r[:, None] * bi_c + w_d5[:, None] * d5
+                Z_ref[:, KIMI_COL] += w_kl * kl
+                Z = np.where(has_ref[:, None], Z_ref, Z)
+                mode = "v59+bicl+5lm_resid"
+        out = to_logprobs(Z)
+    else:
+        d5 = np.asarray(reflm_out["delta_5lm"], dtype=np.float64)
+        kl = np.asarray(reflm_out["kimi_llr"], dtype=np.float64)
+        Z = v59_c + 0.50 * d5
+        Z[:, KIMI_COL] += 0.35 * kl
+        out = to_logprobs(Z)
+        mode = "v59+5lm"
+    write_submission(test_ids, out, "stage6v60-fused")
+    log("stage6v60", status="ok", mode=mode,
+        cov_q=(round(float(bicl_out.get("cov_q", 1.0)), 4) if bicl_out else 0.0),
+        remaining_s=round(remaining_s()))
+    return out
+
+
 def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
               prompts=None, test_csv=None) -> np.ndarray:
     """Optional joint soft-collision EM DP decode (plain argmax by default).
@@ -8968,6 +9524,37 @@ def stage7_dp(F, groups_df, test_ids, test_lp, oof_lp=None, y=None,
     group_col = cl_mode
     hyb_pass2_merges = 0
     group_stab: list[float] | None = None
+    if cl_mode in ("hyb75_me", "hyb75", "soup50"):
+        cand_order = (
+            ("hyb75_me_groups.npy", "hyb75_groups.npy")
+            if cl_mode == "hyb75_me" else
+            ("hyb75_groups.npy", "hyb75_me_groups.npy", "soup50_groups.npy")
+            if cl_mode == "hyb75" else
+            ("soup50_groups.npy", "hyb75_me_groups.npy", "hyb75_groups.npy")
+        )
+        ids_sig_dp = _ids_sha256(test_ids)
+        mp_dp = SCRATCH / "hyb75_groups.meta.json"
+        meta_ok_dp = True
+        if mp_dp.is_file():
+            try:
+                mj_dp = json.loads(mp_dp.read_text())
+                meta_ok_dp = (int(mj_dp.get("n", -1)) == len(test_ids) and mj_dp.get("ids_sha256") == ids_sig_dp)
+            except Exception:
+                meta_ok_dp = False
+        gp = next((SCRATCH / fn for fn in cand_order if (SCRATCH / fn).is_file()), None) if meta_ok_dp else None
+        if gp is not None:
+            try:
+                g_arr = np.load(gp).astype(np.int64).ravel()
+                if g_arr.size == len(test_ids):
+                    buckets: dict[int, list[int]] = {}
+                    for i_r, cid in enumerate(g_arr.tolist()):
+                        buckets.setdefault(int(cid), []).append(i_r)
+                    rows_list = list(buckets.values())
+                    group_col = f"{gp.stem}"
+            except Exception as exc:
+                log("stage7", status="soup50-group-load-failed-fallback-hv2", err=repr(exc)[:120])
+        if rows_list is None:
+            cl_mode = "hybrid_v2"
     if cl_mode == "hybrid_v2":
         if test_csv is None:
             log("stage7", status="hybrid-v2-skipped-no-test-csv")
@@ -9115,6 +9702,10 @@ def _fast_commit_smoke(test_path, test_ids) -> None:
             gemma4_12b_base=bool(g4_12b), emb8_base=bool(emb8),
             bnb_wheels=len(bnb_whls), clm_pkgs=clms,
             budget_h=round(HARD_BUDGET_S / 3600, 2),
+            use_soup50=os.environ.get("NTLLM_USE_SOUP50_GROUPS", "0"),
+            use_bicl=os.environ.get("NTLLM_USE_BICL", "0"),
+            use_reflm=os.environ.get("NTLLM_USE_REF_LM_WATERFALL", "0"),
+            dp_cluster_mode=os.environ.get("NTLLM_DP_CLUSTER_MODE", "geom_tfidf"),
             skip_q8=os.environ.get("NTLLM_SKIP_Q8_MIX", "0"),
             skip_pub_mb=os.environ.get("NTLLM_SKIP_PUB_MB", "0"),
             skip_atlas14=os.environ.get("NTLLM_SKIP_ATLAS14", "0"),
@@ -9130,6 +9721,16 @@ def _fast_commit_smoke(test_path, test_ids) -> None:
             voi_routing=os.environ.get("NTLLM_VOI_ROUTING", "raw"),
             kimi_k2_fb=os.environ.get("NTLLM_KIMI_K2_FALLBACK", "0"),
             glm_pb37_fb=os.environ.get("NTLLM_GLM_PB37_FALLBACK", "0"))
+        if os.environ.get("NTLLM_USE_BICL", "0") == "1" or os.environ.get("NTLLM_USE_SOUP50_GROUPS", "0") == "1":
+            from ntllm import bicl_stage as _BS
+            _sp = _BS.discover_bicl_reader_specs(max_k=int(os.environ.get("NTLLM_BICL_MAX_K", "8")))
+            _sa = _BS.find_input_file("adapter_model.safetensors", must_have=("prompt_emb_q8_soup50",))
+            log("fast_commit_v60", soup50_adapter=bool(_sa),
+                bicl_readers=[s["name"] for s in _sp],
+                ref_phi4_csv=bool(find_file("ref_train_phi4_192.csv")),
+                ref_q14_csv=bool(find_file("ref_train_q14base_192.csv")),
+                pb_train=bool(find_file("pb_train_int4_d9.parquet")),
+                kimi_oof=bool(find_file("train_kimi_int3_oof.npz")))
     except Exception as exc:
         log("fast_commit", asset_probe_err=repr(exc)[:140])
     try:
@@ -9223,12 +9824,20 @@ def main(argv=None) -> None:
         test_path, train_ids, test_ids, resid_sink=resid_pairs,
         embed_sink=(embed_entries if (embed_resid_on or lda_resid_on) else None))
     oof_lp, test_lp = stage3_simplex(F, oof_d, test_d, run6a_lp, y, prompts, test_ids)
+    bicl_out = None
+    reflm_out = None
     try:
         oof_lp, test_lp = stage3c_q38r4_residual(
             F, oof_d, test_d, oof_lp, test_lp, y, prompts, train_ids, test_ids,
             extra_pairs=resid_pairs, embed_entries=embed_entries)
+        bicl_after_s4 = os.environ.get("NTLLM_BICL_AFTER_STAGE4", "1") == "1"
+        if not bicl_after_s4:
+            bicl_out = stage6b_run_bicl_early(test_path, test_ids, groups_df=groups_df, base_lp=test_lp)
         oof_lp, test_lp = stage3b_group_gate(F, dual_d, y, prompts, test_ids, oof_lp, test_lp)
         oof_lp, test_lp = stage_glm_and_kimi(F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
+        if bicl_after_s4:
+            # v60.1 P0 fix: protect Stage-4 (+3.57 pp GLM/Flash/PB115/CNN18) FIRST, then run all 4 BiCL readers!
+            bicl_out = stage6b_run_bicl_early(test_path, test_ids, groups_df=groups_df, base_lp=test_lp)
         # Clean pre-ATLAS base for the joint Stage-6/5b fusion; Stage 6
         # checkpoints its ATLAS-only submission first (budget-safe).
         joint_base_oof = None if oof_lp is None else np.asarray(oof_lp, dtype=np.float64).copy()
@@ -9255,8 +9864,85 @@ def main(argv=None) -> None:
             F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
         oof_lp, test_lp = stage6k_kimi(
             F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
+        reflm_out = stage6r_ref_lm_waterfall(test_path, train_ids, test_ids, y, prompts)
     except Exception as exc:
         log("stages3c-6k", status="failed-keep-checkpoint", err=repr(exc)[:160])
+    # v60 zero-bias cluster-size-aware fusion (runs even if an optional late stage errored!)
+    if test_lp is not None and (bicl_out is not None or reflm_out is not None):
+        try:
+            test_lp = stage6v60_fuse(test_ids, test_lp, bicl_out, reflm_out)
+        except Exception as exc:
+            log("stage6v60", status="failed-keep-checkpoint", err=repr(exc)[:160])
+    # Wave-4 opt-in target-grouped sibling specialists (Flash3 / GPT56, isolated per-specialist + strict Stage-7 DP budget guard!)
+    dp_res_s = float(os.environ.get("NTLLM_DP_RESERVE_S", "1200"))
+    if test_lp is not None and os.environ.get("NTLLM_USE_SIBLING_SPEC", "0") == "1" and has_time(dp_res_s + 300):
+        try:
+            from ntllm import sib_stage as SS
+            sib_cl_mode = os.environ.get("NTLLM_SIB_CLUSTER_MODE", os.environ.get("NTLLM_BICL_CLUSTER_MODE", "hyb75_me")).strip().lower()
+            sib_groups, _ = _v60_load_groups_and_sizes(groups_df, test_ids, prefer=sib_cl_mode, test_csv=test_path)
+            sib_work = SCRATCH / "stage6s_sib"
+            base_pre_sib = to_logprobs(test_lp)
+            sib_cvx_raw = os.environ.get("NTLLM_SIB_CONVEX_ALPHA", "").strip()
+            sib_cvx = float(sib_cvx_raw) if sib_cvx_raw != "" else None
+            # Flash3 family: run own Gemma-4-12B (`sib_flash3`) and opt-in public Phi-4 GemFlash (`sib_gemflash_pub`)
+            # on the SAME frozen `base_pre_sib` routing, then write back jointly (preserving exact family mass!).
+            flash_items = []
+            flash_names = []
+            for sname, env_g in (("sib_flash3", "NTLLM_SIB_FLASH3_GAMMA"), ("sib_gemflash_pub", "NTLLM_SIB_GEMFLASH_GAMMA")):
+                gamma_val = float(os.environ.get(env_g, "0.0"))
+                if gamma_val <= 0.0 or not has_time(dp_res_s + 240):
+                    continue
+                try:
+                    sout = SS.run_sibling_specialist(
+                        sname, test_path, base_pre_sib, sib_groups, sib_work,
+                        timeout_s=max(180.0, remaining_s() - dp_res_s),
+                    )
+                    if sout is not None:
+                        sp_cfg = SS.SIBLING_SPECS[sname]
+                        flash_items.append((sout, gamma_val, float(sp_cfg.get("twin_w", 0.15)), sib_cvx, False))
+                        flash_names.append(f"{sname}:{gamma_val:.3f}")
+                        log("stage6s_sib", specialist=sname, gamma=gamma_val, scored=int(sout["scored"].sum()),
+                            convex_alpha=sib_cvx, remaining_s=round(remaining_s()))
+                except Exception as exc_s:
+                    log("stage6s_sib", specialist=sname, status="failed-keep-prev", err=repr(exc_s)[:160])
+            if flash_items:
+                try:
+                    next_lp, n_wr = SS.apply_multi_sibling_writeback(
+                        test_lp, flash_items, SS.SIBLING_SPECS["sib_flash3"]["full_cols"],
+                        expected_ids=test_ids,
+                    )
+                    if n_wr > 0:
+                        test_lp = next_lp
+                        write_submission(test_ids, test_lp, "stage6s-flash3")
+                    log("stage6s_sib", family="flash3", specs=flash_names, written=n_wr,
+                        remaining_s=round(remaining_s()))
+                except Exception as exc_f:
+                    log("stage6s_sib", family="flash3", status="writeback-failed-keep-prev", err=repr(exc_f)[:160])
+
+            # GPT56 family: own Phi-4 specialist (`sib_gpt56`)
+            gpt_gamma = float(os.environ.get("NTLLM_SIB_GPT56_GAMMA", "0.0"))
+            if gpt_gamma > 0.0 and has_time(dp_res_s + 240):
+                try:
+                    sout = SS.run_sibling_specialist(
+                        "sib_gpt56", test_path, base_pre_sib, sib_groups, sib_work,
+                        timeout_s=max(180.0, remaining_s() - dp_res_s),
+                    )
+                    if sout is not None:
+                        sp_cfg = SS.SIBLING_SPECS["sib_gpt56"]
+                        next_lp, n_wr = SS.apply_sibling_writeback(
+                            test_lp, sout, sp_cfg["full_cols"], gamma=gpt_gamma,
+                            expected_ids=test_ids, twin_w=float(sp_cfg.get("twin_w", 0.15)),
+                            convex_head_alpha=sib_cvx,
+                        )
+                        if n_wr > 0:
+                            test_lp = next_lp
+                            write_submission(test_ids, test_lp, "stage6s-sib_gpt56")
+                        log("stage6s_sib", specialist="sib_gpt56", gamma=gpt_gamma, written=n_wr,
+                            convex_alpha=sib_cvx, remaining_s=round(remaining_s()))
+                except Exception as exc_s:
+                    log("stage6s_sib", specialist="sib_gpt56", status="failed-keep-prev", err=repr(exc_s)[:160])
+        except Exception as exc:
+            log("stage6s_sib", status="failed-setup", err=repr(exc)[:160])
     # Isolated Stage-7 Soft-DP block: an unexpected error in any earlier stage
     # (3c..6k) can never prevent Stage-7 from decoding the last valid test_lp.
     if test_lp is not None:
