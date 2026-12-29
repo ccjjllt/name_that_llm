@@ -615,3 +615,134 @@ def build_live_pb115_blocks(
         "t4_k_g37": np.hstack([X_t2_g37, X_kint3, kd_ref, kd_g37]),
         "t4_k_pb115": np.hstack([X_t2_pb, X_kint3, kd_ref, kd_gpb, kd_fla]),
     }
+
+
+LOO_DIFF_COLS_PB: tuple[str, ...] = (
+    "glm53:lp_mean", "glm53:lp_q50", "glm53:fdg", "glm53:bpc", "glm53:ent_mean", "glm53:top1",
+    "flash:lp_mean", "flash:lp_q50", "flash:fdg", "flash:bpc", "flash:ent_mean", "flash:top1",
+    "pair:lp_mean_diff", "pair:lp_q50_diff", "pair:fdg_diff", "pair:bpc_diff",
+)
+LOO_DIFF_COLS_G37: tuple[str, ...] = (
+    "glm53:lp_mean", "glm53:lp_q50", "glm53:fdg", "glm53:bpc", "glm53:ent_mean", "glm53:top1",
+)
+LOO_DIFF_COLS_REF: tuple[str, ...] = ("lp_mean", "fdg", "bpc", "ent_mean", "top1")
+
+
+def cluster_loo_diff(
+    X: np.ndarray,
+    groups: np.ndarray,
+    valid_mask: np.ndarray,
+    *,
+    shrink: bool = True,
+) -> np.ndarray:
+    """Zero-DOF Bayesian-shrunk leave-one-out prompt-panel contrast.
+
+    For each valid row `i` in cluster `C` of size `m` (counting valid peers),
+    computes `w_m * (x_i - mean_{j in C, j != i, valid[j]} x_j)` with
+    `w_m = (m - 1) / (m + 1)` when `shrink=True` (else `1.0`). Rows with no
+    other valid cluster peer (`m <= 1`) receive exact `0.0`.
+    """
+    X = np.asarray(X, dtype=np.float64)
+    groups = np.asarray(groups).ravel()
+    valid = np.asarray(valid_mask, dtype=bool).ravel()
+    out = np.zeros_like(X, dtype=np.float64)
+    if X.shape[0] == 0:
+        return out
+    buckets: dict[Any, list[int]] = {}
+    for i, (g, ok) in enumerate(zip(groups.tolist(), valid.tolist())):
+        if ok:
+            buckets.setdefault(g, []).append(i)
+    for idxs in buckets.values():
+        m = len(idxs)
+        if m < 2:
+            continue
+        arr = np.asarray(idxs, dtype=np.int64)
+        sub = X[arr]
+        tot = sub.sum(axis=0, keepdims=True)
+        loo_mean = (tot - sub) / float(m - 1)
+        w_m = float(m - 1) / float(m + 1) if shrink else 1.0
+        out[arr] = w_m * (sub - loo_mean)
+    return out
+
+
+def build_live_pb115_loo_blocks(
+    X_phi4: np.ndarray,
+    X_q14: np.ndarray,
+    X_pb115: np.ndarray,
+    X_g37: np.ndarray,
+    X_kint3: np.ndarray,
+    pb_names: Sequence[str],
+    g37_names: Sequence[str],
+    groups: np.ndarray,
+    *,
+    valid_pb: np.ndarray,
+    valid_g37: np.ndarray,
+    valid_kimi: np.ndarray,
+    base_blocks: dict[str, np.ndarray] | None = None,
+) -> dict[str, np.ndarray]:
+    """Append Bayesian-shrunk LOO panel contrasts to all live PB115/G37/Kimi tiers."""
+    base = base_blocks if base_blocks is not None else build_live_pb115_blocks(
+        X_phi4, X_q14, X_pb115, X_g37, X_kint3, pb_names, g37_names,
+    )
+    pb_l = list(pb_names)
+    g37_l = list(g37_names)
+    pb_k = [pb_l.index(c) for c in LOO_DIFF_COLS_PB if c in pb_l]
+    g37_k = [g37_l.index(c) for c in LOO_DIFF_COLS_G37 if c in g37_l]
+    ref_k = [_STAT24_IDX[c] for c in LOO_DIFF_COLS_REF]
+    i_gm_pb = pb_l.index("glm53:lp_mean")
+    i_fm_pb = pb_l.index("flash:lp_mean")
+    i_gm_g37 = g37_l.index("glm53:lp_mean")
+
+    X_core_ref2 = np.hstack([
+        X_phi4[:, ref_k],
+        X_q14[:, ref_k],
+        X_phi4[:, [_LP_MEAN_IDX]] - X_q14[:, [_LP_MEAN_IDX]],
+    ])
+    X_core_pb = np.hstack([
+        X_pb115[:, pb_k],
+        X_phi4[:, ref_k],
+        X_q14[:, ref_k],
+        X_pb115[:, [i_gm_pb]] - X_phi4[:, [_LP_MEAN_IDX]],
+        X_pb115[:, [i_fm_pb]] - X_phi4[:, [_LP_MEAN_IDX]],
+        X_pb115[:, [i_gm_pb]] - X_q14[:, [_LP_MEAN_IDX]],
+        X_pb115[:, [i_fm_pb]] - X_q14[:, [_LP_MEAN_IDX]],
+    ])
+    X_core_g37 = np.hstack([
+        X_g37[:, g37_k],
+        X_phi4[:, ref_k],
+        X_q14[:, ref_k],
+        X_g37[:, [i_gm_g37]] - X_phi4[:, [_LP_MEAN_IDX]],
+        X_g37[:, [i_gm_g37]] - X_q14[:, [_LP_MEAN_IDX]],
+    ])
+    X_core_k_ref2 = np.hstack([
+        X_core_ref2,
+        X_kint3,
+        X_kint3[:, [0]] - X_phi4[:, [_LP_MEAN_IDX]],
+        X_kint3[:, [0]] - X_q14[:, [_LP_MEAN_IDX]],
+    ])
+    X_core_k_g37 = np.hstack([
+        X_core_g37,
+        X_kint3,
+        X_kint3[:, [0]] - X_phi4[:, [_LP_MEAN_IDX]],
+        X_kint3[:, [0]] - X_q14[:, [_LP_MEAN_IDX]],
+        X_kint3[:, [0]] - X_g37[:, [i_gm_g37]],
+    ])
+    X_core_k_pb = np.hstack([
+        X_core_pb,
+        X_kint3,
+        X_kint3[:, [0]] - X_phi4[:, [_LP_MEAN_IDX]],
+        X_kint3[:, [0]] - X_q14[:, [_LP_MEAN_IDX]],
+        X_kint3[:, [0]] - X_pb115[:, [i_gm_pb]],
+    ])
+
+    v_pb = np.asarray(valid_pb, dtype=bool)
+    v_g37 = np.asarray(valid_g37, dtype=bool)
+    v_k = np.asarray(valid_kimi, dtype=bool)
+    return {
+        "t1_ref2": base["t1_ref2"],
+        "t2_pb115": np.hstack([base["t2_pb115"], cluster_loo_diff(X_core_pb, groups, v_pb, shrink=True)]),
+        "t2_g37": np.hstack([base["t2_g37"], cluster_loo_diff(X_core_g37, groups, v_g37, shrink=True)]),
+        "t3_k_ref2": np.hstack([base["t3_k_ref2"], cluster_loo_diff(X_core_k_ref2, groups, v_k, shrink=True)]),
+        "t4_k_g37": np.hstack([base["t4_k_g37"], cluster_loo_diff(X_core_k_g37, groups, v_k & v_g37, shrink=True)]),
+        "t4_k_pb115": np.hstack([base["t4_k_pb115"], cluster_loo_diff(X_core_k_pb, groups, v_k & v_pb, shrink=True)]),
+    }

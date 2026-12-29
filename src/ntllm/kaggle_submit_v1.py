@@ -5246,6 +5246,8 @@ def stage6s_sanpier_gpt4(F, train_csv, test_csv, train_ids, test_ids, y, prompts
     gate and global 5-fold OOF for final test-deploy (a4, b_sp) calibration.
     """
     tag = "stage6s"
+    if os.environ.get("NTLLM_SKIP_SANPIER", "0") == "1":
+        log(tag, status="skipped-sanpier-disabled"); return cur_oof, cur_test
     if cur_oof is None or cur_test is None:
         log(tag, status="skipped-no-base"); return cur_oof, cur_test
     if not has_time(420):
@@ -9196,8 +9198,14 @@ def stage6b_run_bicl_early(test_csv: Path, test_ids: list[str], groups_df=None,
 
 
 def stage6r_ref_lm_waterfall(test_csv: Path, train_ids: list[str], test_ids: list[str],
-                             y: np.ndarray, prompts: np.ndarray) -> dict | None:
-    """5-LM Cross-Lab Reference Causal Likelihood Waterfall (Phi-4 + Q14 + GLM + Flash + Kimi INT3)."""
+                             y: np.ndarray, prompts: np.ndarray,
+                             groups_df=None, oof_lp: np.ndarray | None = None) -> dict | None:
+    """5-LM Cross-Lab Reference Causal Likelihood Waterfall (Phi-4 + Q14 + GLM + Flash + Kimi INT3).
+
+    Supports zero-DOF Bayesian-shrunk LOO panel contrast (`w_m = (m-1)/(m+1)`) strictly gated to
+    blind clusters with `cluster_sz >= NTLLM_REFLM_LOO_MIN_CL` (default `5`), falling back to raw
+    single-passage models on singletons & sparse clusters (`k <= 4`) for zero sparse regression.
+    """
     if os.environ.get("NTLLM_USE_REF_LM_WATERFALL", "0") != "1":
         return None
     min_rem = float(os.environ.get("NTLLM_REFLM_MIN_REM_S", "1500"))
@@ -9359,17 +9367,39 @@ def stage6r_ref_lm_waterfall(test_csv: Path, train_ids: list[str], test_ids: lis
         m_kimi_tr_ok = m_kimi_tr & ref_tr_ok
         has_kimi_live = bool(m_kimi_tr_ok.sum() >= 30 and m_kimi_te.any())
 
-        _, te_t2pb = RWF.fit_predict_18way_oof_and_test(blk_tr["t2_pb115"], y, folds_tr, C, tr_mask=ref_tr_ok, X_te=blk_te["t2_pb115"], te_mask=m_pb115_te)
-        _, te_t2g = RWF.fit_predict_18way_oof_and_test(blk_tr["t2_g37"], y, folds_tr, C, tr_mask=ref_tr_ok, X_te=blk_te["t2_g37"], te_mask=m_glm_te)
-        te_t3k = te_t4kg = te_t4kpb = None
-        te_k2 = te_k3 = te_k4 = np.zeros(Nt, dtype=np.float64)
-        if has_kimi_live:
-            _, te_t3k = RWF.fit_predict_18way_oof_and_test(blk_tr["t3_k_ref2"], y, folds_tr, C, tr_mask=m_kimi_tr_ok, X_te=blk_te["t3_k_ref2"], te_mask=m_kimi_te)
-            _, te_t4kg = RWF.fit_predict_18way_oof_and_test(blk_tr["t4_k_g37"], y, folds_tr, C, tr_mask=m_kimi_tr_ok, X_te=blk_te["t4_k_g37"], te_mask=(m_kimi_te & m_glm_te))
-            _, te_t4kpb = RWF.fit_predict_18way_oof_and_test(blk_tr["t4_k_pb115"], y, folds_tr, C, tr_mask=m_kimi_tr_ok, X_te=blk_te["t4_k_pb115"], te_mask=(m_kimi_te & m_pb115_te))
-            _, te_k2 = RWF.fit_predict_kimi_bin_llr(blk_tr["t3_k_ref2"], y, folds_tr, tr_mask=m_kimi_tr_ok, X_te=blk_te["t3_k_ref2"], te_mask=m_kimi_te, kimi_col=KIMI_COL)
-            _, te_k3 = RWF.fit_predict_kimi_bin_llr(blk_tr["t4_k_g37"], y, folds_tr, tr_mask=m_kimi_tr_ok, X_te=blk_te["t4_k_g37"], te_mask=(m_kimi_te & m_glm_te), kimi_col=KIMI_COL)
-            _, te_k4 = RWF.fit_predict_kimi_bin_llr(blk_tr["t4_k_pb115"], y, folds_tr, tr_mask=m_kimi_tr_ok, X_te=blk_te["t4_k_pb115"], te_mask=(m_kimi_te & m_pb115_te), kimi_col=KIMI_COL)
+        def _fit_eval_tiers(b_tr: dict[str, np.ndarray], b_te: dict[str, np.ndarray],
+                            te_gate: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+            g_ok = np.ones(Nt, dtype=bool) if te_gate is None else np.asarray(te_gate, dtype=bool)
+            m_pb_g = m_pb115_te & g_ok
+            m_glm_g = m_glm_te & g_ok
+            m_k_g = m_kimi_te & g_ok
+            _, te_t2pb = RWF.fit_predict_18way_oof_and_test(b_tr["t2_pb115"], y, folds_tr, C, tr_mask=ref_tr_ok, X_te=b_te["t2_pb115"], te_mask=m_pb_g)
+            _, te_t2g = RWF.fit_predict_18way_oof_and_test(b_tr["t2_g37"], y, folds_tr, C, tr_mask=ref_tr_ok, X_te=b_te["t2_g37"], te_mask=m_glm_g)
+            te_t3k = te_t4kg = te_t4kpb = None
+            te_k2 = te_k3 = te_k4 = np.zeros(Nt, dtype=np.float64)
+            if has_kimi_live and m_k_g.any():
+                _, te_t3k = RWF.fit_predict_18way_oof_and_test(b_tr["t3_k_ref2"], y, folds_tr, C, tr_mask=m_kimi_tr_ok, X_te=b_te["t3_k_ref2"], te_mask=m_k_g)
+                _, te_t4kg = RWF.fit_predict_18way_oof_and_test(b_tr["t4_k_g37"], y, folds_tr, C, tr_mask=m_kimi_tr_ok, X_te=b_te["t4_k_g37"], te_mask=(m_k_g & m_glm_g))
+                _, te_t4kpb = RWF.fit_predict_18way_oof_and_test(b_tr["t4_k_pb115"], y, folds_tr, C, tr_mask=m_kimi_tr_ok, X_te=b_te["t4_k_pb115"], te_mask=(m_k_g & m_pb_g))
+                _, te_k2 = RWF.fit_predict_kimi_bin_llr(b_tr["t3_k_ref2"], y, folds_tr, tr_mask=m_kimi_tr_ok, X_te=b_te["t3_k_ref2"], te_mask=m_k_g, kimi_col=KIMI_COL)
+                _, te_k3 = RWF.fit_predict_kimi_bin_llr(b_tr["t4_k_g37"], y, folds_tr, tr_mask=m_kimi_tr_ok, X_te=b_te["t4_k_g37"], te_mask=(m_k_g & m_glm_g), kimi_col=KIMI_COL)
+                _, te_k4 = RWF.fit_predict_kimi_bin_llr(b_tr["t4_k_pb115"], y, folds_tr, tr_mask=m_kimi_tr_ok, X_te=b_te["t4_k_pb115"], te_mask=(m_k_g & m_pb_g), kimi_col=KIMI_COL)
+            t_map = {1: te_t3k, 2: te_t2pb, 3: te_t4kg, 4: te_t4kpb, 5: te_t2g}
+            d5 = np.zeros((Nt, C), dtype=np.float64)
+            for tid, arr in t_map.items():
+                if arr is None:
+                    continue
+                m = (tier_ids == tid) & g_ok
+                if m.any():
+                    d5[m] = (arr - arr.mean(axis=1, keepdims=True))[m]
+            k_llr = (
+                np.where(
+                    m_k_g & m_pb_g, te_k4,
+                    np.where(m_k_g & m_glm_g, te_k3, np.where(m_k_g, te_k2, 0.0)),
+                )
+                if (has_kimi_live and m_k_g.any()) else np.zeros(Nt, dtype=np.float64)
+            )
+            return d5, k_llr
 
         tier_ids = np.zeros(Nt, dtype=np.int64)
         tier_ids[m_glm_te] = 5
@@ -9379,26 +9409,56 @@ def stage6r_ref_lm_waterfall(test_csv: Path, train_ids: list[str], test_ids: lis
         if has_kimi_live:
             tier_ids[m_kimi_te & m_glm_te] = 3
             tier_ids[m_kimi_te & m_pb115_te] = 4
-        t_map = {1: te_t3k, 2: te_t2pb, 3: te_t4kg, 4: te_t4kpb, 5: te_t2g}
-        delta_5lm = np.zeros((Nt, C), dtype=np.float64)
-        for tid, arr in t_map.items():
-            if arr is None:
-                continue
-            m = (tier_ids == tid)
-            if m.any():
-                delta_5lm[m] = (arr - arr.mean(axis=1, keepdims=True))[m]
-        kimi_llr = (
-            np.where(
-                m_kimi_te & m_pb115_te, te_k4,
-                np.where(m_kimi_te & m_glm_te, te_k3, np.where(m_kimi_te, te_k2, 0.0)),
-            )
-            if has_kimi_live else np.zeros(Nt, dtype=np.float64)
+
+        loo_min_cl = int(os.environ.get("NTLLM_REFLM_LOO_MIN_CL", "5"))
+        use_loo_mask = np.zeros(Nt, dtype=bool)
+        if loo_min_cl > 0:
+            try:
+                cl_mode_r = os.environ.get("NTLLM_BICL_CLUSTER_MODE", "hyb75_me").strip().lower()
+                te_groups, te_csz = _v60_load_groups_and_sizes(groups_df, test_ids, prefer=cl_mode_r, test_csv=test_csv)
+                use_loo_mask = (te_csz >= loo_min_cl) & ((tier_ids > 0) | (m_kimi_te if has_kimi_live else False))
+            except Exception as exc_g:
+                log("stage6r_reflm", status="warn-loo-group-load-failed-use-raw", err=repr(exc_g)[:120])
+                te_groups = None
+                use_loo_mask = np.zeros(Nt, dtype=bool)
+        else:
+            te_groups = None
+
+        raw_gate = (~use_loo_mask) if use_loo_mask.any() else np.ones(Nt, dtype=bool)
+        delta_5lm, kimi_llr = (
+            _fit_eval_tiers(blk_tr, blk_te, te_gate=raw_gate)
+            if raw_gate.any()
+            else (np.zeros((Nt, C), dtype=np.float64), np.zeros(Nt, dtype=np.float64))
         )
+        n_loo_applied = 0
+        if use_loo_mask.any() and te_groups is not None:
+            # Match train LOO peer density to VOI top-45% routing when oof_lp is available (exact v60.11 parity!)
+            tr_pb_valid = ref_tr_ok.copy()
+            if oof_lp is not None and len(oof_lp) == N_tr:
+                p_oof_r = np.exp(to_logprobs(np.asarray(oof_lp, dtype=np.float64)))
+                voi_sc = p_oof_r[:, 9] + p_oof_r[:, 10] + 0.25 * p_oof_r[:, 0]
+                glm_tr_m = np.zeros(N_tr, dtype=bool)
+                glm_tr_m[np.argsort(-voi_sc)[:int(round(0.45 * N_tr))]] = True
+                tr_pb_valid = ref_tr_ok & glm_tr_m
+            blk_tr_loo = RWF.build_live_pb115_loo_blocks(
+                X_p4_tr, X_q14_tr, X_pb115_tr, X_g37_tr, X_k_tr, pb_names, g37_names, prompts,
+                valid_pb=tr_pb_valid, valid_g37=tr_pb_valid, valid_kimi=m_kimi_tr_ok, base_blocks=blk_tr,
+            )
+            blk_te_loo = RWF.build_live_pb115_loo_blocks(
+                X_p4_te, X_q14_te, X_pb115_te, X_g37_te, X_k_te, pb_names, g37_names, te_groups,
+                valid_pb=m_pb115_te, valid_g37=m_glm_te, valid_kimi=m_kimi_te, base_blocks=blk_te,
+            )
+            d5_loo, kl_loo = _fit_eval_tiers(blk_tr_loo, blk_te_loo, te_gate=use_loo_mask)
+            delta_5lm = np.where(use_loo_mask[:, None], d5_loo, delta_5lm)
+            kimi_llr = np.where(use_loo_mask, kl_loo, kimi_llr)
+            n_loo_applied = int(use_loo_mask.sum())
+
         valid_ref = (tier_ids > 0) | (m_kimi_te if has_kimi_live else False)
         log("stage6r_reflm", status="ok", m_glm=int(m_glm_te.sum()), m_pb115=int(m_pb115_te.sum()),
             m_kimi=int(m_kimi_te.sum() if has_kimi_live else 0),
             m_5lm=int((m_kimi_te & m_pb115_te).sum() if has_kimi_live else 0),
-            valid_ref=int(valid_ref.sum()), remaining_s=round(remaining_s()))
+            valid_ref=int(valid_ref.sum()), loo_min_cl=loo_min_cl, n_loo_applied=n_loo_applied,
+            remaining_s=round(remaining_s()))
         return {"delta_5lm": delta_5lm, "kimi_llr": kimi_llr, "valid_ref": valid_ref}
     except Exception as exc:
         log("stage6r_reflm", status="failed-skip", err=repr(exc)[:180])
@@ -9864,7 +9924,7 @@ def main(argv=None) -> None:
             F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
         oof_lp, test_lp = stage6k_kimi(
             F, test_path, train_ids, test_ids, y, prompts, oof_lp, test_lp)
-        reflm_out = stage6r_ref_lm_waterfall(test_path, train_ids, test_ids, y, prompts)
+        reflm_out = stage6r_ref_lm_waterfall(test_path, train_ids, test_ids, y, prompts, groups_df=groups_df, oof_lp=oof_lp)
     except Exception as exc:
         log("stages3c-6k", status="failed-keep-checkpoint", err=repr(exc)[:160])
     # v60 zero-bias cluster-size-aware fusion (runs even if an optional late stage errored!)
