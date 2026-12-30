@@ -21,17 +21,35 @@ import fcntl
 import json
 import os
 import signal
+import socket
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from colab_bridge.colab_client import ColabManager
 from colab_bridge.config import apply_proxy_env
 
 DEFAULT_GPUS = "G4,H100,A100:hm,A100,L4"
+DEFAULT_PROXY = "http://127.0.0.1:7897"
 ALLOWED_HIGH_GPUS = {"G4", "H100", "A100", "L4"}
+TRANSIENT_NET_MARKERS = (
+    "nameresolutionerror",
+    "connecttimeouterror",
+    "readtimeouterror",
+    "connectionerror",
+    "proxyerror",
+    "ssleoferror",
+    "sslerror",
+    "max retries exceeded",
+    "connection aborted",
+    "remotedisconnected",
+    "temporarily unavailable",
+    "timed out",
+    "nodename nor servname",
+)
 
 _STOP_REQUESTED = False
 
@@ -93,6 +111,38 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def _is_transient_net_error(exc: BaseException) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(m in msg for m in TRANSIENT_NET_MARKERS)
+
+
+def _configure_proxy(proxy_url: str | None) -> str | None:
+    """Apply explicit proxy if reachable (prevents oauth2 direct-connect timeouts)."""
+    candidate = (proxy_url or os.environ.get("COLAB_PROXY") or "").strip()
+    if candidate.lower() in {"none", "off", "direct"}:
+        candidate = ""
+    if candidate:
+        parsed = urlparse(candidate)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 7897
+        reachable = False
+        try:
+            with socket.create_connection((host, port), timeout=1.5):
+                reachable = True
+        except OSError:
+            reachable = False
+        if reachable:
+            os.environ["COLAB_PROXY"] = candidate
+            os.environ["HTTP_PROXY"] = candidate
+            os.environ["HTTPS_PROXY"] = candidate
+            os.environ["http_proxy"] = candidate
+            os.environ["https_proxy"] = candidate
+            apply_proxy_env(force_refresh=True)
+            return candidate
+    apply_proxy_env(force_refresh=True)
+    return os.environ.get("HTTPS_PROXY") or os.environ.get("COLAB_PROXY")
+
+
 def _check_idle(mgr: ColabManager, account: str) -> tuple[bool, dict[str, Any]]:
     ccu = mgr.get_ccu_info(account)
     active = int(getattr(ccu, "assignments_count", 0) or 0)
@@ -118,6 +168,8 @@ def main() -> int:
     parser.add_argument("--initial-delay", type=float, default=0.0, help="Initial sleep seconds before round 1")
     parser.add_argument("--max-hours", type=float, default=72.0, help="Max runtime hours before exiting (0 = unlimited)")
     parser.add_argument("--assign-retries", type=int, default=0, help="COLAB_CLI_ASSIGN_RETRIES per GPU attempt (default: 0)")
+    parser.add_argument("--proxy", default=DEFAULT_PROXY, help=f"Preferred HTTP proxy if reachable, or 'none' (default: {DEFAULT_PROXY})")
+    parser.add_argument("--once", action="store_true", help="Run at most one probing round and exit (0=grabbed, 1=not grabbed)")
     parser.add_argument("--log-file", type=Path, default=None, help="Optional append log path")
     parser.add_argument("--result-file", type=Path, default=None, help="Optional JSON path written on grab success")
     parser.add_argument("--lock-file", type=Path, default=None, help="Exclusive lock path to prevent duplicate grabbers")
@@ -129,7 +181,7 @@ def main() -> int:
 
     os.environ["COLAB_CLI_ASSIGN_RETRIES"] = str(max(0, args.assign_retries))
     os.environ.setdefault("COLAB_CLI_RETRY_BACKOFF", "3")
-    apply_proxy_env()
+    active_proxy = _configure_proxy(args.proxy)
 
     specs = _parse_gpu_specs(args.gpus)
 
@@ -152,7 +204,7 @@ def main() -> int:
         _log(
             f"Initialized grabber account={args.account} targets=[{spec_desc}] "
             f"interval={args.interval:.0f}s busy_interval={args.busy_interval:.0f}s "
-            f"assign_retries={args.assign_retries} | idle={is_idle} "
+            f"assign_retries={args.assign_retries} proxy={active_proxy or 'direct'} | idle={is_idle} "
             f"active={info['active_assignments']} balance={info['credits_balance']:.2f} CU "
             f"eligible={info['eligible_gpus']}",
             args.log_file,
@@ -179,9 +231,20 @@ def main() -> int:
                 is_idle, info = _check_idle(mgr, args.account)
                 consecutive_fatal = 0
             except Exception as exc:
+                if _is_transient_net_error(exc):
+                    refreshed = _configure_proxy(args.proxy)
+                    _log(
+                        f"Round #{round_idx} transient network error (sleep/offline safe, "
+                        f"proxy={refreshed or 'direct'}): {str(exc).splitlines()[0][:180]}",
+                        args.log_file,
+                    )
+                    if args.once:
+                        return 1
+                    _sleep_interruptible(args.busy_interval)
+                    continue
                 consecutive_fatal += 1
                 _log(f"Round #{round_idx} CCU check failed ({consecutive_fatal}/20): {exc}", args.log_file)
-                if consecutive_fatal >= 20:
+                if args.once or consecutive_fatal >= 20:
                     return 4
                 _sleep_interruptible(args.busy_interval)
                 continue
@@ -193,6 +256,8 @@ def main() -> int:
                     f"Next check in {args.busy_interval:.0f}s.",
                     args.log_file,
                 )
+                if args.once:
+                    return 1
                 _sleep_interruptible(args.busy_interval)
                 continue
 
@@ -284,6 +349,8 @@ def main() -> int:
                 f"balance={info['credits_balance']:.2f} CU | next in {wait_s:.0f}s.",
                 args.log_file,
             )
+            if args.once:
+                return 1
             _sleep_interruptible(wait_s)
 
         _log("Stop signal received; exiting cleanly.", args.log_file)
