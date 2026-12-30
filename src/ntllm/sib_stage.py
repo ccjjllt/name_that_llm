@@ -118,6 +118,8 @@ def apply_multi_sibling_writeback(
     expected_ids: Sequence[str] | None = None,
     min_panel_size: int = 2,
     write_only_argmax_in_fam: bool = True,
+    write_mass_thr: float | None = None,
+    gate_lp: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int]:
     """Simultaneous exact family-mass-preserving write-back for >=1 co-specialists on the same family.
 
@@ -125,14 +127,28 @@ def apply_multi_sibling_writeback(
     Combines `h_tot = sum_m gamma_m * g_{im} * h_{im}` BEFORE a single log-sum-exp normalization
     so sibling co-specialists (e.g. own Gemma-4-12B Flash3 + public Phi-4 GemFlash) never skew
     each other's write-gate or double-shift family probability mass.
+    Write-gate eligibility is computed strictly from frozen `gate_lp` (defaulting to `base_lp`)
+    to prevent cross-family order dependence.
     """
     out = sp_lsm(np.asarray(base_lp, dtype=np.float64), axis=1).copy()
+    gate_src = sp_lsm(np.asarray(gate_lp, dtype=np.float64), axis=1) if gate_lp is not None else out
     fcols = list(family_cols)
     N = len(out)
     K = len(fcols)
     h_tot = np.zeros((N, K), dtype=np.float64)
     any_written = np.zeros(N, dtype=bool)
-    base_argmax_ok = np.isin(out.argmax(axis=1), fcols) if write_only_argmax_in_fam else np.ones(N, dtype=bool)
+    argmax_ok = np.isin(gate_src.argmax(axis=1), fcols)
+    if write_only_argmax_in_fam:
+        if write_mass_thr is not None:
+            p_fam_gate = np.exp(gate_src)[:, fcols].sum(axis=1)
+            base_argmax_ok = argmax_ok | (p_fam_gate >= float(write_mass_thr))
+        else:
+            base_argmax_ok = argmax_ok
+    elif write_mass_thr is not None:
+        p_fam_gate = np.exp(gate_src)[:, fcols].sum(axis=1)
+        base_argmax_ok = p_fam_gate >= float(write_mass_thr)
+    else:
+        base_argmax_ok = np.ones(N, dtype=bool)
 
     for sib_out, gamma, twin_w, convex_head_alpha, use_member_gate in sib_items:
         if float(gamma) <= 0.0:
@@ -159,7 +175,8 @@ def apply_multi_sibling_writeback(
             blend = sp_lsm(plain + float(twin_w) * np.where(multi[:, None], cent, 0.0), axis=1)
         h_c = blend - blend.mean(axis=1, keepdims=True)
         idx = np.flatnonzero(wmask)
-        if use_member_gate and "mem" in sib_out:
+        has_mem_head = bool(np.asarray(sib_out.get("has_member", True)).item())
+        if use_member_gate and has_mem_head and "mem" in sib_out:
             mem = np.asarray(sib_out["mem"], dtype=np.float64)[idx]
             g_w = 1.0 / (1.0 + np.exp(-np.clip(mem, -20.0, 20.0)))
         else:
@@ -187,6 +204,8 @@ def apply_sibling_writeback(
     expected_ids: Sequence[str] | None = None,
     min_panel_size: int = 2,
     write_only_argmax_in_fam: bool = True,
+    write_mass_thr: float | None = None,
+    gate_lp: np.ndarray | None = None,
     use_member_gate: bool = False,
     twin_w: float = 0.15,
     convex_head_alpha: float | None = None,
@@ -199,6 +218,8 @@ def apply_sibling_writeback(
         expected_ids=expected_ids,
         min_panel_size=min_panel_size,
         write_only_argmax_in_fam=write_only_argmax_in_fam,
+        write_mass_thr=write_mass_thr,
+        gate_lp=gate_lp,
     )
 
 
@@ -256,8 +277,7 @@ def build_cluster_tokens(tok_ids_list, cfg, max_cluster_tokens):
 def attach_lora_hooks(model, adapter_file, scale):
     sd = load_file(adapter_file)
     mods = dict(model.named_modules())
-    is_gemma = "gemma" in type(model).__name__.lower()
-    dt = torch.float32 if is_gemma else torch.float16
+    dt = torch.float32
     n = 0
     for k in sorted(sd):
         if ".lora_A." not in k:
@@ -324,11 +344,16 @@ def main():
     dmap.update({f"{pre}layers.{i}": (first if i < nl // 2 else last) for i in range(nl)})
     del skel, txt_mod
 
+    bf16_ok = bool(
+        n_gpu and torch.cuda.get_device_capability(0)[0] >= 8
+        and torch.cuda.is_bf16_supported(including_emulation=False)
+    )
+    amp_dtype = torch.bfloat16 if bf16_ok else torch.float16
     qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                              bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True)
+                              bnb_4bit_compute_dtype=amp_dtype, bnb_4bit_use_double_quant=True)
     model = AutoModel.from_pretrained(
         spec["path"], config=mcfg, quantization_config=qcfg, device_map=dmap,
-        dtype=torch.float16, attn_implementation="sdpa", low_cpu_mem_usage=True, local_files_only=True,
+        dtype=amp_dtype, attn_implementation="sdpa", low_cpu_mem_usage=True, local_files_only=True,
     )
     if nested:
         for nm, _ in list(model.named_children()):
@@ -336,13 +361,16 @@ def main():
                 setattr(model, nm, None)
         model = model.language_model
         gc.collect(); torch.cuda.empty_cache()
+    for p in model.parameters():
+        if p.ndim == 1 and p.dtype in (torch.float16, torch.bfloat16):
+            p.data = p.data.to(torch.float32)
     model.eval()
     n_lora = attach_lora_hooks(model, str(ckpt / "adapter" / "adapter_model.safetensors"), float(cfg["alpha"]) / float(cfg["r"]))
     exp_pairs = int(spec.get("expected_lora_pairs", 0))
     if exp_pairs > 0:
         assert n_lora == exp_pairs, f"LoRA pair count mismatch: got {n_lora}, expected {exp_pairs}"
     is_gemma = "gemma" in type(model).__name__.lower()
-    stream_dt = torch.float32 if is_gemma else torch.float16
+    stream_dt = torch.float32 if is_gemma else amp_dtype
 
     read_layers = list(cfg["layers"])
     n_rl = len(read_layers)
@@ -387,7 +415,7 @@ def main():
     multi_all = np.zeros(N, dtype=bool)
     scored_all = np.zeros(N, dtype=bool)
     panel_sz_all = np.zeros(N, dtype=np.int64)
-    max_tok = int(spec.get("max_cluster_tokens", cfg.get("max_cluster_tokens", 1536)))
+    max_tok = int(cfg.get("max_cluster_tokens") or spec.get("max_cluster_tokens") or 1536)
 
     try:
         with torch.inference_mode():
@@ -403,7 +431,8 @@ def main():
                 _ACTIVE_CALLS = 0
                 _ACTIVE_MASK = torch.ones((1, 1, L, L), dtype=torch.bool, device=first_dev)
                 try:
-                    model(inputs_embeds=emb, position_ids=pos, use_cache=False)
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=bool(n_gpu)):
+                        model(inputs_embeds=emb, position_ids=pos, use_cache=False)
                 finally:
                     _ACTIVE_MASK = None
                 assert _ACTIVE_CALLS >= len(layers_mod), f"SDPA mask missed: {_ACTIVE_CALLS} < {len(layers_mod)}"
@@ -443,7 +472,8 @@ def main():
     tmp = a.out + ".tmp.npz"
     np.savez(tmp, ids=qdf["id"].astype(str).to_numpy().astype("U"),
              plain=plain_all, cent=cent_all, mem=mem_all, multi=multi_all,
-             scored=scored_all, panel_sz=panel_sz_all, seconds=float(time.time() - t0))
+             scored=scored_all, panel_sz=panel_sz_all, has_member=np.bool_(has_member),
+             seconds=float(time.time() - t0))
     os.replace(tmp, a.out)
     print(f"[sib_worker] {spec['name']} ok: panels={len(panels)}, scored={int(scored_all.sum())}, lora={n_lora}, {time.time()-t0:.1f}s", flush=True)
 

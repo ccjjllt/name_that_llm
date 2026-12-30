@@ -9156,10 +9156,11 @@ def stage6b_run_bicl_early(test_csv: Path, test_ids: list[str], groups_df=None,
             w_map = {n: 1.0 for n in planned_names}
         else:
             w_map = None
+        mounted_names = [s["name"] for s in specs]
         planned_for_cov = (
-            list(BS.DEFAULT_READER_SPECS.keys())
+            [n for n in BS.DEFAULT_READER_SPECS.keys() if n in mounted_names] or mounted_names
             if (bicl_mode == "all" and any(n in pub_w for n in res))
-            else planned_names
+            else mounted_names
         )
         bicl_lp, multi_frac, cov_q = BS.combine_bicl_reader_lps_with_meta(
             res, weights=w_map, twin_w=twin_w, convex_head_alpha=cvx_alpha, planned_readers=planned_for_cov,
@@ -9943,15 +9944,23 @@ def main(argv=None) -> None:
             sib_work = SCRATCH / "stage6s_sib"
             base_pre_sib = to_logprobs(test_lp)
             sib_cvx_raw = os.environ.get("NTLLM_SIB_CONVEX_ALPHA", "").strip()
-            sib_cvx = float(sib_cvx_raw) if sib_cvx_raw != "" else None
+            sib_cvx_def = float(sib_cvx_raw) if sib_cvx_raw != "" else None
+            def _opt_float(key: str, default: float | None) -> float | None:
+                v = os.environ.get(key, "").strip()
+                return float(v) if v != "" else default
             # Flash3 family: run own Gemma-4-12B (`sib_flash3`) and opt-in public Phi-4 GemFlash (`sib_gemflash_pub`)
             # on the SAME frozen `base_pre_sib` routing, then write back jointly (preserving exact family mass!).
             flash_items = []
             flash_names = []
-            for sname, env_g in (("sib_flash3", "NTLLM_SIB_FLASH3_GAMMA"), ("sib_gemflash_pub", "NTLLM_SIB_GEMFLASH_GAMMA")):
+            for sname, env_g, env_a, env_m in (
+                ("sib_flash3", "NTLLM_SIB_FLASH3_GAMMA", "NTLLM_SIB_FLASH3_ALPHA", "NTLLM_SIB_FLASH3_USE_MEM"),
+                ("sib_gemflash_pub", "NTLLM_SIB_GEMFLASH_GAMMA", "NTLLM_SIB_GEMFLASH_ALPHA", "NTLLM_SIB_GEMFLASH_USE_MEM"),
+            ):
                 gamma_val = float(os.environ.get(env_g, "0.0"))
                 if gamma_val <= 0.0 or not has_time(dp_res_s + 240):
                     continue
+                cvx_s = _opt_float(env_a, sib_cvx_def)
+                use_mem_s = os.environ.get(env_m, "0") == "1"
                 try:
                     sout = SS.run_sibling_specialist(
                         sname, test_path, base_pre_sib, sib_groups, sib_work,
@@ -9959,29 +9968,33 @@ def main(argv=None) -> None:
                     )
                     if sout is not None:
                         sp_cfg = SS.SIBLING_SPECS[sname]
-                        flash_items.append((sout, gamma_val, float(sp_cfg.get("twin_w", 0.15)), sib_cvx, False))
+                        flash_items.append((sout, gamma_val, float(sp_cfg.get("twin_w", 0.15)), cvx_s, use_mem_s))
                         flash_names.append(f"{sname}:{gamma_val:.3f}")
                         log("stage6s_sib", specialist=sname, gamma=gamma_val, scored=int(sout["scored"].sum()),
-                            convex_alpha=sib_cvx, remaining_s=round(remaining_s()))
+                            convex_alpha=cvx_s, use_mem=use_mem_s, remaining_s=round(remaining_s()))
                 except Exception as exc_s:
                     log("stage6s_sib", specialist=sname, status="failed-keep-prev", err=repr(exc_s)[:160])
             if flash_items:
                 try:
+                    f3_mass_thr = _opt_float("NTLLM_SIB_FLASH3_MASS_THR", None)
                     next_lp, n_wr = SS.apply_multi_sibling_writeback(
                         test_lp, flash_items, SS.SIBLING_SPECS["sib_flash3"]["full_cols"],
-                        expected_ids=test_ids,
+                        expected_ids=test_ids, write_mass_thr=f3_mass_thr, gate_lp=base_pre_sib,
                     )
                     if n_wr > 0:
                         test_lp = next_lp
                         write_submission(test_ids, test_lp, "stage6s-flash3")
                     log("stage6s_sib", family="flash3", specs=flash_names, written=n_wr,
-                        remaining_s=round(remaining_s()))
+                        mass_thr=f3_mass_thr, remaining_s=round(remaining_s()))
                 except Exception as exc_f:
                     log("stage6s_sib", family="flash3", status="writeback-failed-keep-prev", err=repr(exc_f)[:160])
 
             # GPT56 family: own Phi-4 specialist (`sib_gpt56`)
             gpt_gamma = float(os.environ.get("NTLLM_SIB_GPT56_GAMMA", "0.0"))
             if gpt_gamma > 0.0 and has_time(dp_res_s + 240):
+                gpt_cvx = _opt_float("NTLLM_SIB_GPT56_ALPHA", sib_cvx_def)
+                gpt_mem = os.environ.get("NTLLM_SIB_GPT56_USE_MEM", "0") == "1"
+                gpt_mass_thr = _opt_float("NTLLM_SIB_GPT56_MASS_THR", None)
                 try:
                     sout = SS.run_sibling_specialist(
                         "sib_gpt56", test_path, base_pre_sib, sib_groups, sib_work,
@@ -9992,13 +10005,15 @@ def main(argv=None) -> None:
                         next_lp, n_wr = SS.apply_sibling_writeback(
                             test_lp, sout, sp_cfg["full_cols"], gamma=gpt_gamma,
                             expected_ids=test_ids, twin_w=float(sp_cfg.get("twin_w", 0.15)),
-                            convex_head_alpha=sib_cvx,
+                            convex_head_alpha=gpt_cvx, use_member_gate=gpt_mem,
+                            write_mass_thr=gpt_mass_thr, gate_lp=base_pre_sib,
                         )
                         if n_wr > 0:
                             test_lp = next_lp
                             write_submission(test_ids, test_lp, "stage6s-sib_gpt56")
                         log("stage6s_sib", specialist="sib_gpt56", gamma=gpt_gamma, written=n_wr,
-                            convex_alpha=sib_cvx, remaining_s=round(remaining_s()))
+                            convex_alpha=gpt_cvx, use_mem=gpt_mem, mass_thr=gpt_mass_thr,
+                            remaining_s=round(remaining_s()))
                 except Exception as exc_s:
                     log("stage6s_sib", specialist="sib_gpt56", status="failed-keep-prev", err=repr(exc_s)[:160])
         except Exception as exc:
