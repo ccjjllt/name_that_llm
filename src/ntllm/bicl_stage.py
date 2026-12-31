@@ -538,7 +538,18 @@ def discover_bicl_reader_specs(
         base_spec = ALL_READER_SPECS.get(name)
         if base_spec is None:
             continue
-        meta_p = find_input_file("meta.json", must_have=(base_spec["ckpt_sub"],))
+        # Detect duplicate mounted checkpoints sharing the same ckpt_sub (e.g., accidental r1+r2 mount)
+        dup_hits: list[Path] = []
+        sub_l = str(base_spec["ckpt_sub"]).lower()
+        for root in INPUT_ROOTS:
+            if not root.exists():
+                continue
+            for p in sorted(root.rglob("meta.json")):
+                if p.is_file() and sub_l in str(p).lower():
+                    dup_hits.append(p)
+        if len(dup_hits) > 1:
+            print(f"[bicl_stage] WARN: {len(dup_hits)} checkpoints match {name} ({sub_l}); picking latest/sorted: {[str(x.parent) for x in dup_hits]}", flush=True)
+        meta_p = dup_hits[-1] if dup_hits else find_input_file("meta.json", must_have=(base_spec["ckpt_sub"],))
         if meta_p is None:
             continue
         base_d = find_model_dir(tuple(base_spec["base_must"]))
@@ -550,6 +561,15 @@ def discover_bicl_reader_specs(
         sp["path"] = str(base_d)
         sp["labels"] = list(LABELS)
         sp["max_k"] = int(max_k)
+        try:
+            meta_cfg = json.loads(meta_p.read_text(encoding="utf-8")).get("cfg", {})
+            if isinstance(meta_cfg, dict) and meta_cfg.get("max_cluster_tokens"):
+                mct = int(meta_cfg["max_cluster_tokens"])
+                sp["max_cluster_tokens"] = mct
+                if int(sp.get("pack_tokens", 0)) < mct:
+                    sp["pack_tokens"] = mct
+        except Exception:
+            pass
         found.append(sp)
     return found
 

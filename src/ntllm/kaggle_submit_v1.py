@@ -848,7 +848,25 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     else:
         log("stage1", status="emb-cache-skipped-id-mismatch", n_test=len(test_ids))
     S = En @ En.T
-    lab = _capped_agglo(S, cap=18, thr=0.7)
+    if use_soup50 and soup_adapter is None:
+        try:
+            from ntllm import bicl_stage as _BS
+            thr_me_fb = float(os.environ.get("NTLLM_HYB75_ME_THR", "0.78"))
+            me_floor_fb = float(os.environ.get("NTLLM_HYB75_ME_FLOOR", "0.62"))
+            g_base_me = _BS.capped_agglo(S.astype(np.float32), cap=18, thr=thr_me_fb, min_edge=me_floor_fb)
+            np.save(SCRATCH / "hyb75_me_groups.npy", g_base_me.astype(np.int64))
+            (SCRATCH / "hyb75_groups.meta.json").write_text(json.dumps({
+                "n": len(test_ids), "ids_sha256": ids_sig,
+                "mode": "base_only_me_fallback", "thr_me": thr_me_fb, "me_floor": me_floor_fb,
+            }))
+            lab = g_base_me
+            log("stage1", status="base-only-me-fallback-ok",
+                n_cl_base_me=int(len(np.unique(g_base_me))), thr_me=thr_me_fb, me_floor=me_floor_fb)
+        except Exception as exc_fb:
+            log("stage1", status="base-only-me-fallback-err", err=repr(exc_fb)[:140])
+            lab = _capped_agglo(S, cap=18, thr=0.7)
+    else:
+        lab = _capped_agglo(S, cap=18, thr=0.7)
     clusters: dict[int, list[int]] = {}
     for i, v in enumerate(np.asarray(lab).tolist()):
         clusters.setdefault(int(v), []).append(i)
@@ -9784,10 +9802,28 @@ def _fast_commit_smoke(test_path, test_ids) -> None:
             glm_pb37_fb=os.environ.get("NTLLM_GLM_PB37_FALLBACK", "0"))
         if os.environ.get("NTLLM_USE_BICL", "0") == "1" or os.environ.get("NTLLM_USE_SOUP50_GROUPS", "0") == "1":
             from ntllm import bicl_stage as _BS
-            _sp = _BS.discover_bicl_reader_specs(max_k=int(os.environ.get("NTLLM_BICL_MAX_K", "8")))
+            _bicl_mode = os.environ.get("NTLLM_BICL_MODE", "public").strip().lower()
+            if _bicl_mode == "own":
+                _want_r = list(_BS.OWN_READER_SPECS.keys())
+            elif _bicl_mode == "all":
+                _want_r = list(_BS.DEFAULT_READER_SPECS.keys()) + list(_BS.OWN_READER_SPECS.keys())
+            else:
+                _want_r = None
+            _sp = _BS.discover_bicl_reader_specs(reader_names=_want_r, max_k=int(os.environ.get("NTLLM_BICL_MAX_K", "8")))
             _sa = _BS.find_input_file("adapter_model.safetensors", must_have=("prompt_emb_q8_soup50",))
-            log("fast_commit_v60", soup50_adapter=bool(_sa),
+            _sa_own = _BS.find_input_file("adapter_model.safetensors", must_have=("ntl-own-prompt-emb-q8",))
+            _sib_sp = []
+            try:
+                from ntllm import sib_stage as _SS
+                _sib_sp = [s["name"] for s in _SS.discover_sib_specs()]
+            except Exception:
+                pass
+            log("fast_commit_v60", bicl_mode=_bicl_mode,
+                own_emb_only=os.environ.get("NTLLM_OWN_EMB_ONLY", "0"),
+                soup50_adapter=bool(_sa), own_emb_adapter=bool(_sa_own),
                 bicl_readers=[s["name"] for s in _sp],
+                use_sib=os.environ.get("NTLLM_USE_SIB_SPECIALISTS", "0"),
+                sib_specialists=_sib_sp,
                 ref_phi4_csv=bool(find_file("ref_train_phi4_192.csv")),
                 ref_q14_csv=bool(find_file("ref_train_q14base_192.csv")),
                 pb_train=bool(find_file("pb_train_int4_d9.parquet")),
