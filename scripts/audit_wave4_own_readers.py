@@ -339,6 +339,7 @@ def main() -> None:
     ap.add_argument("--phi4-v1-dir", default="runs/cache_audit/wave4/phi4_v1")
     ap.add_argument("--phi4-v2-dir", default="runs/cache_audit/wave4/phi4_r2")
     ap.add_argument("--q14-dir", default="")
+    ap.add_argument("--own3-only", action="store_true")
     ap.add_argument("--out-json", default="runs/v61_bicl_phi4_gpu/audit_wave4_own2_r2.json")
     ap.add_argument("--workers", type=int, default=6)
     args = ap.parse_args()
@@ -393,7 +394,8 @@ def main() -> None:
         tr_items.append(("own_q14_v1", q14_tr))
 
     for rlabel, d in tr_items:
-        part_a_tr[f"{rlabel}_k1"] = _metrics18(d["k1_plain"], y_tr)
+        if "k1_plain" in d:
+            part_a_tr[f"{rlabel}_k1"] = _metrics18(d["k1_plain"], y_tr)
         for pfx in ("k8", "me78"):
             if f"{pfx}_plain" not in d:
                 continue
@@ -426,7 +428,8 @@ def main() -> None:
 
     own_c50_va: dict[str, np.ndarray] = {}
     for rlabel, d in va_items:
-        part_a_va[f"{rlabel}_k1"] = _metrics18(d["k1_plain"], y_va)
+        if "k1_plain" in d:
+            part_a_va[f"{rlabel}_k1"] = _metrics18(d["k1_plain"], y_va)
         for hm in ("plain", "cent", "blend015", "convex50"):
             lp_v = _head_blend(d["k8_plain"], d["k8_cent"], d["k8_multi"], mode=hm)
             mv = _metrics18(lp_v, y_va)
@@ -489,12 +492,14 @@ def main() -> None:
     sgkf = StratifiedGroupKFold(n_splits=5)
     folds = list(sgkf.split(np.zeros(len(y_tr)), y_tr, p_tr))
 
-    stack_specs: dict[str, list[np.ndarray]] = {
-        "plus_phi4v2_2h": [u_tr_base, p2_tr_p, p2_tr_cz],
-        "plus_own2r2_c50": [u_tr_base, g4_tr_c50, p2_tr_c50],
-        "plus_own2r2_cent": [u_tr_base, g4_tr_cz, p2_tr_cz],
-        "plus_own2r2_4h": [u_tr_base, g4_tr_p, g4_tr_cz, p2_tr_p, p2_tr_cz],
-    }
+    stack_specs: dict[str, list[np.ndarray]] = {}
+    if not args.own3_only:
+        stack_specs.update({
+            "plus_phi4v2_2h": [u_tr_base, p2_tr_p, p2_tr_cz],
+            "plus_own2r2_c50": [u_tr_base, g4_tr_c50, p2_tr_c50],
+            "plus_own2r2_cent": [u_tr_base, g4_tr_cz, p2_tr_cz],
+            "plus_own2r2_4h": [u_tr_base, g4_tr_p, g4_tr_cz, p2_tr_p, p2_tr_cz],
+        })
     if has_q14 and q14_tr is not None:
         stack_specs["plus_q14v1_2h"] = [u_tr_base, q14_tr_p, q14_tr_cz]
         stack_specs["plus_own3_c50"] = [u_tr_base, g4_tr_c50, p2_tr_c50, q14_tr_c50]
@@ -516,29 +521,34 @@ def main() -> None:
             "w_std": [round(float(x), 4) for x in np.std(ws, axis=0)],
         }
 
-    # Zero-tuning CV-learned relative weights transferred to Vault (normalized to total share=0.20)
-    w_own2_cent_tr = np.array(stack_w_meta["plus_own2r2_cent"]["w_mean"][1:], dtype=np.float64)
-    w_own2_cent_rel = w_own2_cent_tr / max(w_own2_cent_tr.sum(), 1e-8)
-
     # === PART C: Zero-Tuning Read-Only Vault Blends on v60 ===
-    c_blends_pre: dict[str, np.ndarray] = {
-        "phi4v2_c50_w15": _lsm(0.85 * u_va_v60 + 0.15 * p2_va_c50),
-        "phi4v2_cent_w15": _lsm(0.85 * u_va_v60 + 0.15 * p2_va_cf),
-        "own2r2_c50_w15": _lsm(0.85 * u_va_v60 + 0.15 * own2_va_c50),
-        "own2r2_c50_w20": _lsm(0.80 * u_va_v60 + 0.20 * own2_va_c50),
-        "own2r2_c50_w25": _lsm(0.75 * u_va_v60 + 0.25 * own2_va_c50),
-        "own2r2_cent_w15": _lsm(0.85 * u_va_v60 + 0.15 * own2_va_cent),
-        "own2r2_cent_w20": _lsm(0.80 * u_va_v60 + 0.20 * own2_va_cent),
-        "own2r2_c2575_w20": _lsm(0.80 * u_va_v60 + 0.20 * own2_va_c2575),
-        "own2r2_cvcent_w20": _lsm(0.80 * u_va_v60 + 0.20 * _lsm(w_own2_cent_rel[0] * g4_va_cf + w_own2_cent_rel[1] * p2_va_cf)),
-    }
+    c_blends_pre: dict[str, np.ndarray] = {}
+    if not args.own3_only:
+        w_own2_cent_tr = np.array(stack_w_meta["plus_own2r2_cent"]["w_mean"][1:], dtype=np.float64)
+        w_own2_cent_rel = w_own2_cent_tr / max(w_own2_cent_tr.sum(), 1e-8)
+        c_blends_pre.update({
+            "phi4v2_c50_w15": _lsm(0.85 * u_va_v60 + 0.15 * p2_va_c50),
+            "phi4v2_cent_w15": _lsm(0.85 * u_va_v60 + 0.15 * p2_va_cf),
+            "own2r2_c50_w15": _lsm(0.85 * u_va_v60 + 0.15 * own2_va_c50),
+            "own2r2_c50_w20": _lsm(0.80 * u_va_v60 + 0.20 * own2_va_c50),
+            "own2r2_c50_w25": _lsm(0.75 * u_va_v60 + 0.25 * own2_va_c50),
+            "own2r2_cent_w15": _lsm(0.85 * u_va_v60 + 0.15 * own2_va_cent),
+            "own2r2_cent_w20": _lsm(0.80 * u_va_v60 + 0.20 * own2_va_cent),
+            "own2r2_c2575_w20": _lsm(0.80 * u_va_v60 + 0.20 * own2_va_c2575),
+            "own2r2_cvcent_w20": _lsm(0.80 * u_va_v60 + 0.20 * _lsm(w_own2_cent_rel[0] * g4_va_cf + w_own2_cent_rel[1] * p2_va_cf)),
+        })
     if has_q14 and q14_va is not None:
+        w3_tr = np.array(stack_w_meta["plus_own3_cent"]["w_mean"][1:], dtype=np.float64)
+        w3_rel = w3_tr / max(w3_tr.sum(), 1e-8)
+        own3_va_cvcent = _lsm(w3_rel[0] * g4_va_cf + w3_rel[1] * p2_va_cf + w3_rel[2] * q14_va_cf)
         c_blends_pre.update({
             "q14v1_c50_w15": _lsm(0.85 * u_va_v60 + 0.15 * q14_va_c50),
+            "q14v1_cent_w15": _lsm(0.85 * u_va_v60 + 0.15 * q14_va_cf),
             "own3_c50_w15": _lsm(0.85 * u_va_v60 + 0.15 * own3_va_c50),
             "own3_c50_w20": _lsm(0.80 * u_va_v60 + 0.20 * own3_va_c50),
-            "own3_c50_w25": _lsm(0.75 * u_va_v60 + 0.25 * own3_va_c50),
+            "own3_cent_w15": _lsm(0.85 * u_va_v60 + 0.15 * own3_va_cent),
             "own3_cent_w20": _lsm(0.80 * u_va_v60 + 0.20 * own3_va_cent),
+            "own3_cvcent_w15": _lsm(0.85 * u_va_v60 + 0.15 * own3_va_cvcent),
         })
 
     # === LAUNCH ALL EXACT SOFT-DP JOBS IN PARALLEL ===

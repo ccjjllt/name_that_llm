@@ -851,8 +851,9 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
     if use_soup50 and soup_adapter is None:
         try:
             from ntllm import bicl_stage as _BS
-            thr_me_fb = float(os.environ.get("NTLLM_HYB75_ME_THR", "0.78"))
-            me_floor_fb = float(os.environ.get("NTLLM_HYB75_ME_FLOOR", "0.62"))
+            # Calibrated raw base-embedding thresholds (0.72/0.58 -> ARI 0.920 vs shattered 0.798 at 0.78/0.62)
+            thr_me_fb = float(os.environ.get("NTLLM_BASE_ME_THR", "0.72"))
+            me_floor_fb = float(os.environ.get("NTLLM_BASE_ME_FLOOR", "0.58"))
             g_base_me = _BS.capped_agglo(S.astype(np.float32), cap=18, thr=thr_me_fb, min_edge=me_floor_fb)
             np.save(SCRATCH / "hyb75_me_groups.npy", g_base_me.astype(np.int64))
             (SCRATCH / "hyb75_groups.meta.json").write_text(json.dumps({
@@ -9137,18 +9138,25 @@ def stage6b_run_bicl_early(test_csv: Path, test_ids: list[str], groups_df=None,
             list(BS.ALL_READER_SPECS.keys()) if bicl_mode == "all" else
             list(BS.DEFAULT_READER_SPECS.keys())
         )
+        order_ov = [x.strip() for x in os.environ.get("NTLLM_BICL_READER_ORDER", "").split(",") if x.strip()]
+        if order_ov:
+            planned_names = [n for n in order_ov if n in planned_names] + [n for n in planned_names if n not in order_ov]
         specs = BS.discover_bicl_reader_specs(reader_names=planned_names, max_k=max_k)
         if not specs:
             log("stage6b_bicl", status="skipped-no-readers", mode=bicl_mode)
             return None
         groups, cluster_sz = _v60_load_groups_and_sizes(groups_df, test_ids, prefer=cl_mode, test_csv=test_csv)
-        deadline_ep = time.time() + max(0.0, remaining_s() - 2400.0)
-        work_bi = SCRATCH / "stage6b_bicl"
         orth_parts = os.environ.get("NTLLM_BICL_ORTH_PARTS", "1") == "1"
         n_orth_passes = max(1, int(os.environ.get("NTLLM_BICL_ORTH_PASSES", "1")))
+        # Reserve full downstream budget (ATLAS-8B + 5xCLM + Kimi-K3 + 5-LM + Soft-DP) so Stage-6b never starves them!
+        def_down_res = "8200" if bicl_mode == "all" else ("6500" if bicl_mode == "own" else "7600")
+        downstream_res_s = float(os.environ.get("NTLLM_BICL_DOWNSTREAM_RESERVE_S", def_down_res))
+        min_reader_res_s = float(os.environ.get("NTLLM_BICL_MIN_READER_RESERVE_S", str(900 * n_orth_passes)))
+        deadline_ep = time.time() + max(0.0, remaining_s() - downstream_res_s)
+        work_bi = SCRATCH / "stage6b_bicl"
         res = BS.run_bicl_readers(
             test_csv, groups, work_bi, reader_specs=specs, max_k=max_k,
-            deadline_epoch=deadline_ep, min_reader_reserve_s=600.0,
+            deadline_epoch=deadline_ep, min_reader_reserve_s=min_reader_res_s,
             orthogonal_partitions=orth_parts, n_orth_passes=n_orth_passes,
         )
         if not res:
@@ -9894,7 +9902,7 @@ def _fast_commit_smoke(test_path, test_ids) -> None:
                 own_emb_only=os.environ.get("NTLLM_OWN_EMB_ONLY", "0"),
                 soup50_adapter=bool(_sa), own_emb_adapter=bool(_sa_own),
                 bicl_readers=[s["name"] for s in _sp],
-                use_sib=os.environ.get("NTLLM_USE_SIB_SPECIALISTS", "0"),
+                use_sib=os.environ.get("NTLLM_USE_SIBLING_SPEC", "0"),
                 sib_specialists=_sib_sp,
                 ref_phi4_csv=bool(find_file("ref_train_phi4_192.csv")),
                 ref_q14_csv=bool(find_file("ref_train_q14base_192.csv")),
