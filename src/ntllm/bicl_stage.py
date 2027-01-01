@@ -809,6 +809,8 @@ def run_bicl_readers(
         PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
     )
     results: dict[str, dict[str, Any]] = {}
+    n_pub_done = 0
+    n_own_done = 0
     for sp in specs:
         name = str(sp["name"])
         rem_now = (deadline_epoch - time.time()) if deadline_epoch is not None else None
@@ -816,9 +818,11 @@ def run_bicl_readers(
             print(f"[bicl_stage] skip {name}: insufficient budget remaining ({rem_now:.0f}s)", flush=True)
             continue
         sp_mk = int(sp.get("max_k", max_k))
-        # Use dynamic completed-reader index (len(results)) so a skipped/failed reader
-        # never leaves a hole in the orthogonal Latin-square directions!
-        dir_idx = len(results)
+        # Assign orthogonal Latin-square directions independently per pool (Public vs Own) so
+        # custom NTLLM_BICL_READER_ORDER interleaving never causes direction collisions within Public4
+        # (restores 1.000 pair coverage on m=17..18) while offsetting Own (+2) from fast Pub (0,1).
+        is_own_reader = name in OWN_READER_SPECS
+        dir_idx = ((2 + n_own_done) % 4) if is_own_reader else (n_pub_done % 4)
         out_npz = wd / f"{name}_k{sp_mk}.npz"
         spec_clean = {k: v for k, v in sp.items() if not k.startswith("w_") and k not in ("ckpt_sub", "base_must")}
         spec_clean.setdefault("labels", list(LABELS))
@@ -887,6 +891,10 @@ def run_bicl_readers(
                     "multi": multi_al,
                     "seconds": float(z["seconds"]) if "seconds" in z.files else float(time.time() - t_r),
                 }
+                if is_own_reader:
+                    n_own_done += 1
+                else:
+                    n_pub_done += 1
             print(f"[bicl_stage] {name} ok in {time.time() - t_r:.1f}s (orth={orthogonal_partitions}, passes={n_passes}, dir={dir_idx})", flush=True)
         except Exception as exc:
             print(f"[bicl_stage] {name} FAILED: {exc}", flush=True)

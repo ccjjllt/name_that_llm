@@ -794,7 +794,7 @@ def stage1_groups(test_csv: Path, test_ids: list[str]) -> pd.DataFrame | None:
                 thr_raw=thr_s, thr_me=thr_me, me_floor=me_floor)
         except Exception as exc:
             log("stage1", status="soup50-failed-fallback-base", err=repr(exc)[:160])
-            use_soup50 = False
+            soup_adapter = None
     if not (use_soup50 and soup_adapter is not None):
         if use_manifest_worker:
             cmd = [sys.executable, "-u", str(script), "--base", str(emb),
@@ -9554,6 +9554,11 @@ def stage6v60_fuse(test_ids: list[str], v59_lp: np.ndarray, bicl_out: dict | Non
             np.asarray(bicl_out["multi_frac"] if "multi_frac" in bicl_out else (sz >= 2).astype(np.float64), dtype=np.float64),
             0.0, 1.0,
         )
+        # 0-DOF Bessel small-cluster precision ramp capped at native k>=6 calibration point:
+        # k=1->0, k=2->0.60, k=3->0.80, k=4->0.90, k=5->0.96, k>=6->1.000 (exact identity on full panels).
+        if os.environ.get("NTLLM_OWN_SMALL_CL_RAMP", "1") == "1":
+            g6 = np.minimum(1.0, 1.2 * np.maximum(sz - 1, 0).astype(np.float64) / np.maximum(sz, 1).astype(np.float64))
+            a_multi = a_multi * g6
         cov_q = float(np.clip(bicl_out.get("cov_q", 1.0), 0.0, 1.0))
         cov_m = cov_q ** 0.35 if cov_q > 0.0 else 0.0
         w_base_own = float(os.environ.get("NTLLM_OWN_ONLY_BASE_W", "0.853"))
@@ -9604,6 +9609,12 @@ def stage6v60_fuse(test_ids: list[str], v59_lp: np.ndarray, bicl_out: dict | Non
                 own_a_m = np.clip(
                     np.asarray(bicl_out.get("own_multi_frac", a_multi), dtype=np.float64), 0.0, 1.0,
                 )
+                if os.environ.get("NTLLM_OWN_SMALL_CL_RAMP", "1") == "1":
+                    g6_own = np.minimum(
+                        1.0,
+                        1.2 * np.maximum(sz - 1, 0).astype(np.float64) / np.maximum(sz, 1).astype(np.float64),
+                    )
+                    own_a_m = own_a_m * g6_own
                 own_cq = float(np.clip(bicl_out.get("own_cov_q", 1.0), 0.0, 1.0))
                 w_own_eff = w_own_final * own_a_m * (own_cq ** 0.35 if own_cq > 0.0 else 0.0)
                 out = to_logprobs((1.0 - w_own_eff)[:, None] * v60_c + w_own_eff[:, None] * own_c)
