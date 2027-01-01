@@ -9156,60 +9156,89 @@ def stage6b_run_bicl_early(test_csv: Path, test_ids: list[str], groups_df=None,
             return None
         pub_w = {"bicl_phi4": 0.2191, "bicl_q14": 0.2367, "bicl_mistral": 0.2830, "bicl_gemma": 0.2612}
         own_w_raw = {"own_phi4_v1": 0.34, "own_g4_12b_v1": 0.36, "own_q14_v1": 0.30}
-        if w_scheme == "e11b":
-            if bicl_mode == "all":
-                own_cap = float(np.clip(float(os.environ.get("NTLLM_BICL_OWN_TOTAL_W", "0.15")), 0.0, 1.0))
-                pub_present = [n for n in res if n in pub_w]
-                own_present = [n for n in res if n in own_w_raw]
-                if pub_present and own_present:
-                    p_tot = sum(pub_w[n] for n in pub_present)
-                    o_tot = sum(own_w_raw[n] for n in own_present)
-                    w_map = {n: (1.0 - own_cap) * pub_w[n] / p_tot for n in pub_present}
-                    w_map.update({n: own_cap * own_w_raw[n] / o_tot for n in own_present})
-                else:
-                    w_map = {**pub_w, **own_w_raw}
-            else:
-                w_map = {**pub_w, **own_w_raw}
-        elif w_scheme == "equal":
-            w_map = {n: 1.0 for n in planned_names}
-        else:
-            w_map = None
+        own_cvx_raw = os.environ.get("NTLLM_BICL_OWN_CONVEX_ALPHA", "1.0").strip()
+        own_cvx_alpha = float(own_cvx_raw) if own_cvx_raw != "" else cvx_alpha
+        pub_res = {n: r for n, r in res.items() if n in pub_w}
+        own_res = {n: r for n, r in res.items() if n in own_w_raw}
         mounted_names = [s["name"] for s in specs]
-        planned_for_cov = (
-            [n for n in BS.DEFAULT_READER_SPECS.keys() if n in mounted_names] or mounted_names
-            if (bicl_mode == "all" and any(n in pub_w for n in res))
-            else mounted_names
-        )
-        bicl_lp, multi_frac, cov_q = BS.combine_bicl_reader_lps_with_meta(
-            res, weights=w_map, twin_w=twin_w, convex_head_alpha=cvx_alpha, planned_readers=planned_for_cov,
-        )
-        np.savez_compressed(
-            SCRATCH / "bicl_k8_out.npz",
+        mounted_pub = [n for n in BS.DEFAULT_READER_SPECS.keys() if n in mounted_names]
+        mounted_own = [n for n in BS.OWN_READER_SPECS.keys() if n in mounted_names]
+
+        pub_w_use = ({n: 1.0 for n in pub_w} if w_scheme == "equal" else pub_w) if w_scheme in ("e11b", "equal") else None
+        own_w_use = ({n: 1.0 for n in own_w_raw} if w_scheme == "equal" else own_w_raw) if w_scheme in ("e11b", "equal") else None
+
+        own_lp = own_multi_frac = None
+        own_cov_q = 0.0
+        if own_res:
+            own_lp, own_multi_frac, own_cov_q = BS.combine_bicl_reader_lps_with_meta(
+                own_res, weights=own_w_use, twin_w=twin_w,
+                convex_head_alpha=own_cvx_alpha, planned_readers=(mounted_own or sorted(own_res.keys())),
+            )
+
+        is_own_only = (not pub_res) and (own_lp is not None)
+        if is_own_only:
+            bicl_lp, multi_frac, cov_q = own_lp, own_multi_frac, own_cov_q
+        else:
+            bicl_lp, multi_frac, cov_q = BS.combine_bicl_reader_lps_with_meta(
+                pub_res, weights=pub_w_use, twin_w=twin_w,
+                convex_head_alpha=cvx_alpha, planned_readers=(mounted_pub or sorted(pub_res.keys())),
+            )
+
+        save_kw = dict(
             lp=bicl_lp.astype(np.float32),
             cluster_sz=cluster_sz.astype(np.int32),
             multi_frac=multi_frac.astype(np.float32),
             cov_q=np.float32(cov_q),
+            is_own_only=np.bool_(is_own_only),
             readers=np.asarray(sorted(res.keys()), dtype="U"),
         )
-        log("stage6b_bicl", status="ok", readers=sorted(res.keys()), max_k=max_k,
-            cl_mode=cl_mode, twin_w=twin_w, convex_alpha=cvx_alpha, scheme=w_scheme, cov_q=round(cov_q, 4),
+        if own_lp is not None:
+            save_kw.update(
+                own_lp=own_lp.astype(np.float32),
+                own_multi_frac=own_multi_frac.astype(np.float32),
+                own_cov_q=np.float32(own_cov_q),
+                own_readers=np.asarray(sorted(own_res.keys()), dtype="U"),
+            )
+        np.savez_compressed(SCRATCH / "bicl_k8_out.npz", **save_kw)
+        log("stage6b_bicl", status="ok", mode=bicl_mode, is_own_only=is_own_only,
+            readers=sorted(res.keys()), pub_readers=sorted(pub_res.keys()), own_readers=sorted(own_res.keys()),
+            max_k=max_k, cl_mode=cl_mode, twin_w=twin_w, convex_alpha=cvx_alpha, own_convex_alpha=own_cvx_alpha,
+            scheme=w_scheme, cov_q=round(cov_q, 4), own_cov_q=round(own_cov_q, 4),
             multi_rows=int((multi_frac >= 0.5).sum()), cl_ge2=int((cluster_sz >= 2).sum()),
             remaining_s=round(remaining_s()))
         # Safety checkpoint right after Bi-Cluster using reliability-scaled fusion!
         if base_lp is not None:
-            bc = bicl_lp - bicl_lp.mean(axis=1, keepdims=True)
             vc = to_logprobs(base_lp); vc = vc - vc.mean(axis=1, keepdims=True)
+            bc = bicl_lp - bicl_lp.mean(axis=1, keepdims=True)
             cov_m = cov_q ** 0.35 if cov_q > 0.0 else 0.0
-            w_bi = (1.0 - multi_frac) * (0.21 * cov_q) + multi_frac * (0.56 * cov_m)
-            w_v59 = (0.96 + 0.01 * multi_frac) - w_bi
-            ck = to_logprobs(w_v59[:, None] * vc + w_bi[:, None] * bc)
+            if is_own_only:
+                w_b0 = float(os.environ.get("NTLLM_OWN_ONLY_BASE_W", "0.853"))
+                w_o0 = float(os.environ.get("NTLLM_OWN_ONLY_CENT_W", "0.436"))
+                w_b_row = 1.0 - (1.0 - w_b0) * multi_frac
+                w_o_row = (w_o0 * cov_m) * multi_frac
+                ck = to_logprobs(w_b_row[:, None] * vc + w_o_row[:, None] * bc)
+            else:
+                w_bi = (1.0 - multi_frac) * (0.21 * cov_q) + multi_frac * (0.56 * cov_m)
+                w_v59 = (0.96 + 0.01 * multi_frac) - w_bi
+                ck = to_logprobs(w_v59[:, None] * vc + w_bi[:, None] * bc)
+                if own_lp is not None:
+                    w_own_f = float(np.clip(float(os.environ.get("NTLLM_BICL_OWN_FINAL_W", "0.15")), 0.0, 0.5))
+                    oc = own_lp - own_lp.mean(axis=1, keepdims=True)
+                    w_oe = w_own_f * own_multi_frac * (own_cov_q ** 0.35 if own_cov_q > 0.0 else 0.0)
+                    ck_c = ck - ck.mean(axis=1, keepdims=True)
+                    ck = to_logprobs((1.0 - w_oe)[:, None] * ck_c + w_oe[:, None] * oc)
             write_submission(test_ids, ck, "stage6b-bicl-early")
         return {
             "lp": bicl_lp,
             "cluster_sz": cluster_sz,
             "multi_frac": multi_frac,
             "cov_q": cov_q,
+            "is_own_only": is_own_only,
+            "own_lp": own_lp,
+            "own_multi_frac": own_multi_frac,
+            "own_cov_q": own_cov_q,
             "readers": sorted(res.keys()),
+            "own_readers": sorted(own_res.keys()),
         }
     except Exception as exc:
         log("stage6b_bicl", status="failed-keep-v59", err=repr(exc)[:180])
@@ -9496,7 +9525,35 @@ def stage6v60_fuse(test_ids: list[str], v59_lp: np.ndarray, bicl_out: dict | Non
         return v59_lp
     v59_c = to_logprobs(np.asarray(v59_lp, dtype=np.float64))
     v59_c = v59_c - v59_c.mean(axis=1, keepdims=True)
-    if bicl_out is not None:
+    if bicl_out is not None and bicl_out.get("is_own_only"):
+        # Candidate B (100% Prize-Compliant Self-Trained): build v59 + 5-LM base, then stack
+        # pure-cent Own Bi-Cluster with official 5-fold CV weights (0.853 base + 0.436 own_cent;
+        # singletons fall back cleanly to 1.0 * base with zero singleton degradation).
+        Z_base = v59_c.copy()
+        mode = "v59+own_bicl"
+        if reflm_out is not None:
+            d5 = np.asarray(reflm_out["delta_5lm"], dtype=np.float64)
+            kl = np.asarray(reflm_out["kimi_llr"], dtype=np.float64)
+            Z_base = Z_base + 0.50 * d5
+            Z_base[:, KIMI_COL] += 0.35 * kl
+            mode = "v59+5lm+own_bicl_cent"
+        ub = to_logprobs(Z_base)
+        ub = ub - ub.mean(axis=1, keepdims=True)
+        own_c = to_logprobs(np.asarray(bicl_out["lp"], dtype=np.float64))
+        own_c = own_c - own_c.mean(axis=1, keepdims=True)
+        sz = np.asarray(bicl_out["cluster_sz"], dtype=np.int64)
+        a_multi = np.clip(
+            np.asarray(bicl_out["multi_frac"] if "multi_frac" in bicl_out else (sz >= 2).astype(np.float64), dtype=np.float64),
+            0.0, 1.0,
+        )
+        cov_q = float(np.clip(bicl_out.get("cov_q", 1.0), 0.0, 1.0))
+        cov_m = cov_q ** 0.35 if cov_q > 0.0 else 0.0
+        w_base_own = float(os.environ.get("NTLLM_OWN_ONLY_BASE_W", "0.853"))
+        w_own_cent = float(os.environ.get("NTLLM_OWN_ONLY_CENT_W", "0.436"))
+        w_b_row = 1.0 - (1.0 - w_base_own) * a_multi
+        w_o_row = (w_own_cent * cov_m) * a_multi
+        out = to_logprobs(w_b_row[:, None] * ub + w_o_row[:, None] * own_c)
+    elif bicl_out is not None:
         bi_c = to_logprobs(np.asarray(bicl_out["lp"], dtype=np.float64))
         bi_c = bi_c - bi_c.mean(axis=1, keepdims=True)
         sz = np.asarray(bicl_out["cluster_sz"], dtype=np.int64)
@@ -9528,6 +9585,21 @@ def stage6v60_fuse(test_ids: list[str], v59_lp: np.ndarray, bicl_out: dict | Non
                 Z = np.where(has_ref[:, None], Z_ref, Z)
                 mode = "v59+bicl+5lm_resid"
         out = to_logprobs(Z)
+        # Candidate A (v67): decoupled outer blend of self-trained Own Bi-Cluster onto v60
+        # (exact match to audited 0.85 * v60 + 0.15 * own_cent, zero singleton degradation).
+        if bicl_out.get("own_lp") is not None:
+            w_own_final = float(np.clip(float(os.environ.get("NTLLM_BICL_OWN_FINAL_W", "0.15")), 0.0, 0.5))
+            if w_own_final > 1e-6:
+                v60_c = out - out.mean(axis=1, keepdims=True)
+                own_c = to_logprobs(np.asarray(bicl_out["own_lp"], dtype=np.float64))
+                own_c = own_c - own_c.mean(axis=1, keepdims=True)
+                own_a_m = np.clip(
+                    np.asarray(bicl_out.get("own_multi_frac", a_multi), dtype=np.float64), 0.0, 1.0,
+                )
+                own_cq = float(np.clip(bicl_out.get("own_cov_q", 1.0), 0.0, 1.0))
+                w_own_eff = w_own_final * own_a_m * (own_cq ** 0.35 if own_cq > 0.0 else 0.0)
+                out = to_logprobs((1.0 - w_own_eff)[:, None] * v60_c + w_own_eff[:, None] * own_c)
+                mode = f"{mode}+own{int(round(w_own_final * 100))}"
     else:
         d5 = np.asarray(reflm_out["delta_5lm"], dtype=np.float64)
         kl = np.asarray(reflm_out["kimi_llr"], dtype=np.float64)

@@ -94,17 +94,17 @@ DEFAULT_READER_SPECS: dict[str, dict[str, Any]] = {
 # public bicl_gemma's 31B (410 pairs) check.
 OWN_READER_SPECS: dict[str, dict[str, Any]] = {
     "own_phi4_v1": {
-        "ckpt_sub": "ntl-bicl-phi4-14b-v1",
+        "ckpt_sub": "ntl-bicl-phi4-14b",
         "base_must": ("phi-4",),
         "temp": 1.0,
         "quant_4bit": True,
-        "max_cluster_tokens": 1280,
-        "pack_tokens": 1280,
+        "max_cluster_tokens": 1536,
+        "pack_tokens": 2048,
         "twin_w": 0.50,
         "w_rel": 0.34,
     },
     "own_g4_12b_v1": {
-        "ckpt_sub": "ntl-bicl-gemma4-12b-v1",
+        "ckpt_sub": "ntl-bicl-gemma4-12b",
         "base_must": ("gemma-4", "12b"),
         "temp": 1.0,
         "quant_4bit": True,
@@ -115,12 +115,12 @@ OWN_READER_SPECS: dict[str, dict[str, Any]] = {
         "w_rel": 0.36,
     },
     "own_q14_v1": {
-        "ckpt_sub": "ntl-bicl-qwen3-14b-v1",
+        "ckpt_sub": "ntl-bicl-qwen3-14b",
         "base_must": ("qwen", "14b-base"),
         "temp": 1.0,
         "quant_4bit": True,
-        "max_cluster_tokens": 1280,
-        "pack_tokens": 1280,
+        "max_cluster_tokens": 1536,
+        "pack_tokens": 2048,
         "twin_w": 0.50,
         "w_rel": 0.30,
     },
@@ -128,32 +128,43 @@ OWN_READER_SPECS: dict[str, dict[str, Any]] = {
 
 ALL_READER_SPECS: dict[str, dict[str, Any]] = {**DEFAULT_READER_SPECS, **OWN_READER_SPECS}
 
+INPUT_ROOTS: tuple[Path, ...] = (Path("/kaggle/input"),)
+
+
+def _input_roots() -> tuple[Path, ...]:
+    ov = os.environ.get("NTLLM_INPUT_ROOT", "").strip()
+    if ov:
+        p = Path(ov)
+        if p != Path("/kaggle/input"):
+            return (p, Path("/kaggle/input"))
+    return INPUT_ROOTS
+
 
 def find_input_file(filename: str, must_have: tuple[str, ...] = (), must_not: tuple[str, ...] = ()) -> Path | None:
-    inp = Path("/kaggle/input")
-    if not inp.exists():
-        return None
-    for p in sorted(inp.rglob(filename)):
-        if not p.is_file():
+    for inp in _input_roots():
+        if not inp.exists():
             continue
-        s = str(p).lower()
-        if all(m.lower() in s for m in must_have) and not any(x.lower() in s for x in must_not):
-            return p
+        for p in sorted(inp.rglob(filename)):
+            if not p.is_file():
+                continue
+            s = str(p).lower()
+            if all(m.lower() in s for m in must_have) and not any(x.lower() in s for x in must_not):
+                return p
     return None
 
 
 def find_model_dir(must_have: tuple[str, ...], must_not: tuple[str, ...] = ()) -> Path | None:
-    inp = Path("/kaggle/input")
-    if not inp.exists():
-        return None
-    for p in sorted(inp.rglob("config.json")):
-        if not p.is_file():
+    for inp in _input_roots():
+        if not inp.exists():
             continue
-        d = p.parent
-        s = str(d).lower()
-        if all(m.lower() in s for m in must_have) and not any(x.lower() in s for x in must_not):
-            if any(d.glob("*.safetensors")):
-                return d
+        for p in sorted(inp.rglob("config.json")):
+            if not p.is_file():
+                continue
+            d = p.parent
+            s = str(d).lower()
+            if all(m.lower() in s for m in must_have) and not any(x.lower() in s for x in must_not):
+                if any(d.glob("*.safetensors")):
+                    return d
     return None
 
 
@@ -285,13 +296,15 @@ def combine_bicl_reader_lps_with_meta(
     twin_w: float = 0.15,
     twin_w_map: dict[str, float] | None = None,
     convex_head_alpha: float | None = None,
+    convex_head_alpha_map: dict[str, float] | None = None,
     planned_readers: Sequence[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Weighted log-prob combination returning `(lp [N,18], multi_frac [N], cov_q in (0,1])`.
 
-    When ``convex_head_alpha`` is set in ``[0, 1]``, combines each reader's calibrated
-    ``plain`` and ``cent`` log-probs via the scale-preserving convex mix
-    ``(1 - alpha) * plain + alpha * cent`` on multi-passage rows (zero temperature inflation).
+    When ``convex_head_alpha`` (or per-reader ``convex_head_alpha_map[name]``) is set in
+    ``[0, 1]``, combines each reader's calibrated ``plain`` and ``cent`` log-probs via the
+    scale-preserving convex mix ``(1 - alpha) * plain + alpha * cent`` on multi-passage rows
+    (zero temperature inflation; ``alpha=1.0`` uses pure ``cent`` on multi-passage rows).
     """
     names = []
     for n, r in reader_outputs.items():
@@ -323,14 +336,15 @@ def combine_bicl_reader_lps_with_meta(
     acc = np.zeros((N, C), dtype=np.float64)
     multi_frac = np.zeros(N, dtype=np.float64)
     tw_src = twin_w_map or {}
-    use_cvx = (convex_head_alpha is not None)
-    a_cvx = float(np.clip(convex_head_alpha, 0.0, 1.0)) if use_cvx else 0.0
+    cvx_map = convex_head_alpha_map or {}
     for wi, n in zip(w, names):
         r = reader_outputs[n]
         plain = sp_lsm(np.asarray(r["plain"], dtype=np.float64), axis=1)
         cent = sp_lsm(np.asarray(r["cent"], dtype=np.float64), axis=1)
         multi = np.asarray(r["multi"], dtype=bool)
-        if use_cvx:
+        a_raw = cvx_map.get(n, convex_head_alpha)
+        if a_raw is not None:
+            a_cvx = float(np.clip(a_raw, 0.0, 1.0))
             z = sp_lsm(np.where(multi[:, None], (1.0 - a_cvx) * plain + a_cvx * cent, plain), axis=1)
         else:
             tw_n = float(tw_src.get(n, ALL_READER_SPECS.get(n, {}).get("twin_w", twin_w)))
@@ -541,7 +555,7 @@ def discover_bicl_reader_specs(
         # Detect duplicate mounted checkpoints sharing the same ckpt_sub (e.g., accidental r1+r2 mount)
         dup_hits: list[Path] = []
         sub_l = str(base_spec["ckpt_sub"]).lower()
-        for root in INPUT_ROOTS:
+        for root in _input_roots():
             if not root.exists():
                 continue
             for p in sorted(root.rglob("meta.json")):
